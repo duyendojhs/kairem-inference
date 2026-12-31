@@ -209,7 +209,10 @@ mod tests {
 
     #[test]
     fn rejects_nil_tenant_id() {
-        assert_eq!(TenantNamespace::try_new([0; 16]), Err(KeyError::NilTenantId));
+        assert_eq!(
+            TenantNamespace::try_new([0; 16]),
+            Err(KeyError::NilTenantId)
+        );
     }
 
     #[test]
