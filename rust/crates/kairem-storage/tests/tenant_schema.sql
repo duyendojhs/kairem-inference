@@ -17,19 +17,34 @@ DECLARE
     tenant_a constant uuid := '00000000-0000-0000-0000-000000000001';
     tenant_b constant uuid := '00000000-0000-0000-0000-000000000002';
     shared_id constant uuid := '00000000-0000-0000-0000-000000000003';
+    ledger_req_1 constant uuid := '00000000-0000-0000-0000-000000000101';
+    ledger_req_2 constant uuid := '00000000-0000-0000-0000-000000000102';
+    ledger_req_3 constant uuid := '00000000-0000-0000-0000-000000000103';
+    ledger_req_4 constant uuid := '00000000-0000-0000-0000-000000000104';
     auth_tenant_id uuid;
     auth_principal_id uuid;
+    persisted_cost bigint;
 BEGIN
     IF (
         SELECT count(*)
         FROM pg_class AS c
         JOIN pg_namespace AS n ON n.oid = c.relnamespace
         WHERE n.nspname = 'kairem'
-          AND c.relname IN ('tenants', 'memberships', 'gateway_keys', 'byok_keys')
+          AND c.relname IN ('tenants', 'memberships', 'gateway_keys', 'byok_keys', 'usage_ledger')
           AND c.relrowsecurity
           AND c.relforcerowsecurity
-    ) <> 4 THEN
+    ) <> 5 THEN
         RAISE EXCEPTION 'FORCE ROW LEVEL SECURITY missing on tenant tables';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_indexes
+        WHERE schemaname = 'kairem'
+          AND tablename = 'usage_ledger'
+          AND indexname = 'idx_usage_ledger_tenant_recorded'
+          AND indexdef LIKE '%(tenant_id, recorded_at DESC)%'
+    ) THEN
+        RAISE EXCEPTION 'usage_ledger tenant_recorded index missing or malformed';
     END IF;
     IF NOT EXISTS (
         SELECT 1
@@ -47,6 +62,7 @@ BEGIN
     END IF;
     IF EXISTS (SELECT FROM kairem.tenants)
         OR EXISTS (SELECT FROM kairem.gateway_keys)
+        OR EXISTS (SELECT FROM kairem.usage_ledger)
     THEN
         RAISE EXCEPTION 'tenant access without a verified context';
     END IF;
@@ -114,6 +130,94 @@ BEGIN
     END IF;
 
     PERFORM set_config('kairem.tenant_id', tenant_a::text, true);
+    -- Idempotent usage_ledger insert: duplicate request_id is ignored and preserves original cost.
+    INSERT INTO kairem.usage_ledger (
+        request_id, tenant_id, principal_id, model_id, provider_id,
+        status_code, input_tokens, output_tokens, cost_micro_usd
+    ) VALUES (
+        ledger_req_1, tenant_a, tenant_a, 'gpt-5', 'openai', 200, 120, 45, 3500
+    ) ON CONFLICT (request_id) DO NOTHING;
+    INSERT INTO kairem.usage_ledger (
+        request_id, tenant_id, principal_id, model_id, provider_id,
+        status_code, input_tokens, output_tokens, cost_micro_usd
+    ) VALUES (
+        ledger_req_1, tenant_a, tenant_a, 'gpt-5-retry', 'openai', 200, 999, 999, 999999
+    ) ON CONFLICT (request_id) DO NOTHING;
+    SELECT cost_micro_usd INTO persisted_cost
+    FROM kairem.usage_ledger
+    WHERE request_id = ledger_req_1;
+    IF (SELECT count(*) FROM kairem.usage_ledger) <> 1 OR persisted_cost <> 3500 THEN
+        RAISE EXCEPTION 'usage_ledger ON CONFLICT DO NOTHING did not preserve original row';
+    END IF;
+
+    -- Append-only privilege enforcement: UPDATE and DELETE must fail for kairem_runtime.
+    BEGIN
+        UPDATE kairem.usage_ledger SET cost_micro_usd = 0 WHERE request_id = ledger_req_1;
+        RAISE EXCEPTION 'usage_ledger UPDATE succeeded';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        DELETE FROM kairem.usage_ledger WHERE request_id = ledger_req_1;
+        RAISE EXCEPTION 'usage_ledger DELETE succeeded';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+
+    -- Cross-tenant INSERT blocked by RLS WITH CHECK.
+    BEGIN
+        INSERT INTO kairem.usage_ledger (
+            request_id, tenant_id, principal_id, model_id, provider_id,
+            status_code, input_tokens, output_tokens, cost_micro_usd
+        ) VALUES (
+            ledger_req_2, tenant_b, tenant_b, 'gpt-5', 'openai', 200, 10, 10, 100
+        );
+        RAISE EXCEPTION 'cross-tenant usage_ledger insert succeeded';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+
+    -- Failed subtransaction rollback leaves zero partial rows.
+    BEGIN
+        INSERT INTO kairem.usage_ledger (
+            request_id, tenant_id, principal_id, model_id, provider_id,
+            status_code, input_tokens, output_tokens, cost_micro_usd
+        ) VALUES (
+            ledger_req_3, tenant_a, tenant_a, 'gpt-5', 'openai', 200, 10, 10, 100
+        );
+        INSERT INTO kairem.usage_ledger (
+            request_id, tenant_id, principal_id, model_id, provider_id,
+            status_code, input_tokens, output_tokens, cost_micro_usd
+        ) VALUES (
+            ledger_req_4, tenant_a, tenant_a, 'gpt-5', 'openai', 99, 10, 10, 100
+        );
+        RAISE EXCEPTION 'invalid usage_ledger status succeeded';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    IF EXISTS (SELECT FROM kairem.usage_ledger WHERE request_id = ledger_req_3) THEN
+        RAISE EXCEPTION 'subtransaction rollback left partial usage_ledger row';
+    END IF;
+
+    -- Cross-tenant SELECT and request_id overwrite blocked under tenant_b context.
+    PERFORM set_config('kairem.tenant_id', tenant_b::text, true);
+    IF EXISTS (SELECT FROM kairem.usage_ledger) THEN
+        RAISE EXCEPTION 'cross-tenant usage_ledger visibility';
+    END IF;
+    INSERT INTO kairem.usage_ledger (
+        request_id, tenant_id, principal_id, model_id, provider_id,
+        status_code, input_tokens, output_tokens, cost_micro_usd
+    ) VALUES (
+        ledger_req_1, tenant_b, tenant_b, 'gpt-5', 'openai', 200, 1, 1, 1
+    ) ON CONFLICT (request_id) DO NOTHING;
+    IF EXISTS (SELECT FROM kairem.usage_ledger) THEN
+        RAISE EXCEPTION 'tenant_b inserted colliding request_id';
+    END IF;
+
+    PERFORM set_config('kairem.tenant_id', tenant_a::text, true);
+    SELECT cost_micro_usd INTO persisted_cost
+    FROM kairem.usage_ledger
+    WHERE request_id = ledger_req_1;
+    IF persisted_cost <> 3500 THEN
+        RAISE EXCEPTION 'tenant_a usage_ledger row altered after cross-tenant collision';
+    END IF;
+
     UPDATE kairem.gateway_keys
     SET revoked_at = now()
     WHERE tenant_id = tenant_a AND key_id = shared_id;
