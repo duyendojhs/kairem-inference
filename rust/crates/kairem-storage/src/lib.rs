@@ -2,4 +2,5 @@
 
 #![forbid(unsafe_code)]
 
+pub mod byok;
 pub mod redis;

@@ -7,6 +7,7 @@ version.workspace = true
 publish = false
 
 [dependencies]
+kairem-security = { path = "../kairem-security" }
 redis = { version = "1.8.6", default-features = false, features = ["tokio-comp"] }
 tokio = { version = "1", features = ["time"] }
 
