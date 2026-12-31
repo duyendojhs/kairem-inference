@@ -13,7 +13,7 @@ Kairem's current 20-agent layout (1 Director + 3 Team Leads + 10 Modular Workers
 
 ## 2. Modular Workers — Exclusive Non-Overlapping Path Ownership (Baseline: 10)
 
-All path globs mirror `.ai/ownership.json` and `docs/02-architecture/architecture.md` 100% with **zero overlap**. Shared chore manifests (`Cargo.toml`, `Cargo.lock`, `rust/Cargo.toml`, `rust/Cargo.lock`, `rust/.gitignore`, `rust/rust-toolchain.toml`, `rust/deny.toml`, `.env.example`, `.gitignore`, `.gitattributes`, `.editorconfig`, `README.md`, `LICENSE`) are updated exclusively via Lead-authorized chore PRs.
+All path globs mirror `.ai/ownership.json` and `docs/02-architecture/architecture.md` 100% with **zero overlap**. Shared chore manifests (`Cargo.toml`, `Cargo.lock`, `rust/Cargo.toml`, `rust/Cargo.lock`, `rust/.gitignore`, `rust/rust-toolchain.toml`, `rust/deny.toml`, `.env.example`, `.gitignore`, `.gitattributes`, `.editorconfig`, `README.md`, `CHANGELOG.md`, `LICENSE`) are updated exclusively via Lead-authorized chore PRs.
 
 | # | Worker ID | Tier | Team Lead | Exclusive Owned Paths (Strictly Disjoint) |
 | :--- | :--- | :--- | :--- | :--- |
