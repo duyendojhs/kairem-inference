@@ -1,6 +1,10 @@
-//! Streaming SSE frame observer with SIMD-accelerated delimiter scanning.
+//! Streaming SSE frame observer and UTF-8 safe incremental SSE decoder.
 
 #![forbid(unsafe_code)]
+
+mod decoder;
+
+pub use decoder::{SseDecoder, SseError, SseEvent, encode_sse_event};
 
 /// Zero-retention, allocation-free SSE wire-frame boundary observer (ADR-002, I-01, I-07).
 ///

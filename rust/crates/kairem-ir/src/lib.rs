@@ -2,6 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+mod canonical;
+
+pub use canonical::{
+    CanonicalRequest, CanonicalResponse, CodecError, ContentBlock, Dialect, FinishReason, Message,
+    ProtocolCodec, RawJson, Role, StreamEvent, ToolDef, Usage,
+};
+
 /// Describes a request route between ingress and egress protocol dialects
 /// along with active transformation flags (ADR-002, I-05).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
