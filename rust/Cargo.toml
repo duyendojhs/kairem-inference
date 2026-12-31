@@ -50,3 +50,7 @@ path = "tests/invariants/i03_tenant_isolation.rs"
 [[test]]
 name = "i04_ssrf_guard"
 path = "tests/invariants/i04_ssrf_guard.rs"
+
+[[test]]
+name = "i10_audit_chain"
+path = "tests/invariants/i10_audit_chain.rs"

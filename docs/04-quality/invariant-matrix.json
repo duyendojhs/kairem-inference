@@ -11,7 +11,7 @@
     {"id": "I-07", "title": "1-Byte SSE Chunk & UTF-8 Safety", "status": "planned", "target_sprint": "S2", "verifier": "rust/tests/invariants/i07_sse_utf8.rs", "self_test": false},
     {"id": "I-08", "title": "Immediate Abort Propagation", "status": "planned", "target_sprint": "S2", "verifier": "rust/tests/invariants/i08_abort_propagation.rs", "self_test": false},
     {"id": "I-09", "title": "Bounded Retry & Circuit Breaker", "status": "planned", "target_sprint": "S3", "verifier": "rust/tests/invariants/i09_retry_breaker.rs", "self_test": false},
-    {"id": "I-10", "title": "Idempotent & Tamper-Evident Usage/Audit Hash Chain", "status": "planned", "target_sprint": "S1", "verifier": "rust/tests/invariants/i10_audit_chain.rs", "self_test": false},
+    {"id": "I-10", "title": "Idempotent & Tamper-Evident Usage/Audit Hash Chain", "status": "active", "coverage": "full", "verifier": ["rust/tests/invariants/i10_audit_chain.rs", "rust/crates/kairem-storage/tests/tenant_schema.sql"], "self_test": true},
     {"id": "I-11", "title": "Local Node Outbound-Only & Least Privilege", "status": "planned", "target_sprint": "S4", "verifier": "rust/tests/invariants/i11_node_outbound.rs", "self_test": false},
     {"id": "I-12", "title": "Offline Deterministic PR Tests", "status": "planned", "target_sprint": "S1", "verifier": "rust/tests/invariants/i12_offline_deterministic.rs", "self_test": false},
     {"id": "I-13", "title": "Zero Silent Skips", "status": "active", "coverage": "partial", "pending_parts": ["S1: enforce JUnit XML zero-skip check on Rust, Python, and Frontend test suites"], "verifier": "scripts/ci/check_no_skips.py", "self_test": true},
