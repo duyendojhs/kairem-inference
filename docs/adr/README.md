@@ -15,7 +15,7 @@ This directory holds immutable Architecture Decision Records for **Kairem Univer
 | [ADR-007](ADR-007-outbound-local-node-tunnel.md) | Outbound Local Node Tunnel Architecture | Accepted | 2026-12-31 | `I-03`, `I-08`, `I-11` |
 | [ADR-008](ADR-008-ssrf-defense.md) | SSRF & DNS Rebinding Defense-in-Depth | Accepted | 2026-12-31 | `I-04` |
 | [ADR-009](ADR-009-audit-hash-chain.md) | Tamper-Evident Usage Ledger & Keyed Audit Hash Chain | Accepted | 2026-12-31 | `I-10` |
-| [ADR-010](ADR-010-edge-vps-topology.md) | Cloudflare Edge & VPS Docker Compose Deployment Topology | Accepted | 2026-12-31 | `I-04`, `I-11`, `I-16` |
+| [ADR-010](ADR-010-edge-vps-topology.md) | Cloudflare Edge & VPS Docker Compose Deployment Topology | Accepted | 2026-12-31 | `I-04`, `I-11` |
 | [ADR-011](ADR-011-path-filtered-cicd.md) | Smart Path-Filtered CI/CD & Supply-Chain Hardening | Accepted | 2026-12-31 | `I-12`, `I-13`, `I-16` |
 | [ADR-012](ADR-012-test-the-tests-and-rust-oracle.md) | Test-the-Tests & Rust-vs-Python Reference Oracle | Accepted | 2026-12-31 | `I-13`, `I-14`, `I-15`, `I-19` |
 

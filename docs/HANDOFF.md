@@ -12,8 +12,8 @@
 | Security, Privacy & Contribution Charters | `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md` | Merged (`main`) |
 | Requirements, Use Cases (`UC-01..UC-06`) & MVP Acceptance | `docs/01-requirements/` | Merged (`main`) |
 | 13-Crate Modular Architecture, Canonical IR, Sequences & Matrix | `docs/02-architecture/` | Merged (`main`) |
-| Complete ADR Set (`ADR-001..ADR-012`) & Index | `docs/adr/` | Batch 1 merged; Batch 2 in PR (#6) |
-| End-to-End Traceability Matrix | `docs/traceability.md` | Authored in PR (#6) |
+| Complete ADR Set (`ADR-001..ADR-012`) & Index | `docs/adr/` | Batch 1 merged; Batch 2 in PR #17 (Issue #6) |
+| End-to-End Traceability Matrix | `docs/traceability.md` | Authored in PR #17 (Issue #6) |
 | AI Harness & 20-Agent Operating Protocols | `AGENTS.md`, `.ai/` | Merged (`main`) |
 | Docker Compose Skeleton & Self-Tested Env Validator | `compose.yml`, `compose.prod.yml`, `scripts/ci/verify_compose_env.py` | Merged (`main`) |
 
@@ -24,7 +24,7 @@
   - `https://app.kairem.com` — Tenant dashboard, chat workspace, BYOK vault, routing DSL, analytics (`Next.js`).
   - `https://api.kairem.com` — Multi-protocol universal inference API (`kairem-gateway`).
 - **Reserved Scale Subdomains:** `tunnel.kairem.com`, `staging-api.kairem.com`, `status.kairem.com`, `docs.kairem.com`.
-- **Origin Posture:** VPS runs Docker Compose (`compose.yml` + `compose.prod.yml`) behind `cloudflared`; PostgreSQL 16 and Redis 7 remain strictly internal with zero public host ports (`ADR-010`).
+- **Origin Posture:** VPS runs Docker Compose (`compose.yml` for dev; standalone `compose.prod.yml` for production, validated via `docker compose --env-file .env.example -f compose.prod.yml config -q`) behind `cloudflared`; PostgreSQL 16 and Redis 7 remain strictly internal with zero public host ports, and non-root/resource-limit container hardening is targeted for S6 (`ADR-010`).
 
 ## 3. Active Repository Structure
 

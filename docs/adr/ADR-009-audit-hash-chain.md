@@ -11,8 +11,8 @@ Kairem tracks tenant token spend, BYOK key mutations, and policy changes across 
 ## Decision
 
 1. **Idempotent Usage Ledger:** Persist every billable inference event in PostgreSQL 16 keyed by unique `request_id` using **`ON CONFLICT (request_id) DO NOTHING`** so retry replays and WAL recovery flushes remain strictly idempotent (`I-10`).
-2. **Append-Only Keyed HMAC-SHA256 Audit Chain:** Link security and billing audit records sequentially using **`entry_mac = HMAC-SHA256(KAIREM_AUDIT_HMAC_SECRET, prev_mac || canonical_record_bytes)`** enforced by append-only DB roles (no `UPDATE`/`DELETE` grants for runtime writers).
-3. **Signed Head Anchor:** Periodically emit and persist a signed head anchor `(seq_no, head_mac, timestamp, anchor_sig)` to an independent verification sink so offline auditors can detect truncation or full-table replay.
+2. **Append-Only Keyed HMAC-SHA256 Audit Chain:** Link security and billing audit records sequentially using **`entry_mac = HMAC-SHA256(KAIREM_AUDIT_HMAC_SECRET, prev_mac || canonical_record_bytes)`** enforced by append-only DB roles (no `UPDATE`/`DELETE` grants for runtime writers). Canonical record bytes explicitly include **`seq_no`** and **`hmac_key_version`**, and the genesis entry binds **`prev_mac` to `32` zero bytes**.
+3. **Signed Head Anchor (Separated Key):** Periodically emit and persist a signed head anchor `(seq_no, head_mac, timestamp, anchor_sig)` using a **dedicated anchor signing key strictly separated from `KAIREM_AUDIT_HMAC_SECRET`** and store it in an independent verification sink so offline auditors can detect truncation or full-table replay.
 4. **Pseudonymized Tenant Tombstones:** Upon tenant deletion or GDPR erasure, replace tenant PII references with deterministic **pseudonymized `tenant_id` tombstones** rather than deleting ledger/audit rows, preserving cryptographic chain continuity without retaining deleted tenant data.
 
 ## Alternatives Rejected

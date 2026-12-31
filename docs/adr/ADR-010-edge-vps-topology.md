@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-31
-- **Linked Invariants:** `I-04`, `I-11`, `I-16`
+- **Linked Invariants:** `I-04`, `I-11`
 
 ## Context
 
@@ -13,8 +13,8 @@ Kairem requires global edge TLS termination, DDoS protection, and clean multi-su
 1. **Cloudflare Edge + Tunnel (`I-04`, `I-11`):**
    - Route `kairem.com` (public/docs), `app.kairem.com` (control plane & chat), and `api.kairem.com` (universal inference API) through **Cloudflare Proxied DNS** with **SSL/TLS Full (Strict)** and **Cloudflare Tunnel (`cloudflared`)** so the origin VPS exposes zero public inbound application or database ports.
    - Reserve scale subdomains **`tunnel.kairem.com`**, **`staging-api.kairem.com`**, **`status.kairem.com`**, and **`docs.kairem.com`** for future dedicated surfaces.
-2. **VPS Docker Compose First:** Run `kairem-gateway`, PostgreSQL 16, Redis 7, and Next.js on a hardened VPS via **`compose.yml`** (local/dev) and **`compose.prod.yml`** (production overlay: non-root users, internal-only DB/Redis networks, resource limits, health checks).
-3. **Kubernetes Deferral Trigger (`I-16`):** Explicitly defer Kubernetes/Helm orchestration until fleet scale reaches **`>= 3–5` dedicated GPU nodes**, while keeping all services stateless 12-factor containers so migration remains straightforward when triggered.
+2. **VPS Docker Compose First:** Run `kairem-gateway`, PostgreSQL 16, Redis 7, and Next.js on a VPS via **`compose.yml`** (local/dev) and **standalone `compose.prod.yml`** (production with internal-only DB/Redis networks and health checks; non-root users and resource limits are scheduled **S6 hardening targets**, not yet present in S0 `compose.prod.yml`).
+3. **Kubernetes Deferral Trigger:** Explicitly defer Kubernetes/Helm orchestration until fleet scale reaches **`>= 3–5` dedicated GPU nodes**, while keeping all services stateless 12-factor containers so migration remains straightforward when triggered.
 
 ## Alternatives Rejected
 
@@ -29,4 +29,4 @@ Kairem requires global edge TLS termination, DDoS protection, and clean multi-su
 ## Verification Gate
 
 - `python scripts/ci/verify_compose_env.py --self-test` validating environment variable contracts and positive/negative cases.
-- `docker compose -f compose.yml -f compose.prod.yml config` confirming valid merged config with zero public host-port bindings for PostgreSQL or Redis.
+- `docker compose --env-file .env.example -f compose.prod.yml config -q` confirming valid standalone production config with zero public host-port bindings for PostgreSQL or Redis.
