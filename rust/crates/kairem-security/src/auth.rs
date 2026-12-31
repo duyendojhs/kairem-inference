@@ -257,6 +257,12 @@ mod tests {
         assert_ne!(key, ActiveKey::new(digest, tenant, uuid(4)).unwrap());
         assert!(DigestKey(digest) == DigestKey(digest));
         assert!(DigestKey(digest) != DigestKey([0x5B; 32]));
+
+        let mut hasher_a = std::collections::hash_map::DefaultHasher::new();
+        DigestKey(digest).hash(&mut hasher_a);
+        let mut hasher_b = std::collections::hash_map::DefaultHasher::new();
+        DigestKey([0x5B; 32]).hash(&mut hasher_b);
+        assert_ne!(hasher_a.finish(), hasher_b.finish());
     }
 
     #[test]

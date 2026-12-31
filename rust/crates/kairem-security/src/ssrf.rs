@@ -661,6 +661,10 @@ mod tests {
 
         let revalidating =
             SsrfPolicy::strict().with_redirect_policy(RedirectPolicy::Revalidate { max_hops: 2 });
+        assert_eq!(
+            revalidating.redirect_policy(),
+            RedirectPolicy::Revalidate { max_hops: 2 }
+        );
 
         let rel_hop = revalidating
             .validate_redirect(&initial, "/v2/chat?ok=1", 0, &resolver)
