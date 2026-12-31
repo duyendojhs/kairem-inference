@@ -1,50 +1,50 @@
 # 20-Agent Modular Organization Protocol
 
-Kairem operates a strict **20-agent hierarchy** (1 Director + 3 Team Leads + 10 Modular Workers + 6 Independent Adversarial Supervisors) enforcing zero path overlap and zero self-approval.
+Kairem operates a strict **20-agent hierarchy** (1 Director + 3 Team Leads + 10 Modular Workers + 6 Independent Adversarial Supervisors) governed by the machine-readable single source of truth [`.ai/ownership.json`](../ownership.json).
 
 ## 1. Leadership Layer (1 Director + 3 Team Leads)
 
 | Role ID | Tier | Responsibility |
 | :--- | :--- | :--- |
-| `dir-kairem` | `pro` | **Director (1):** Sprint orchestration, frozen contract/ADR approval, P0 escalation owner, final merge authority |
+| `dir-kairem` | `pro` | **Director (1):** Sprint orchestration, contract/ADR approval, P0 escalation owner, final merge authority |
 | `lead-spec-sec` | `inherit` | **Team Lead:** Contracts, ADRs, requirements, privacy, security, and threat-model alignment |
-| `lead-core-data` | `inherit` | **Team Lead:** Rust gateway/node crates, Canonical IR, 2-tier key pool, Postgres/Redis Lua, Python ML/Oracle |
-| `lead-app-ops` | `inherit` | **Team Lead:** Next.js surfaces, Docker Compose/VPS infra, path-filtered CI/CD, meta-tests (`I-12..I-16`) |
+| `lead-core-data` | `inherit` | **Team Lead:** 13 Rust crates (`rust/crates/kairem-*`), Postgres/Redis Lua, `ml/`, `benchmarks/` |
+| `lead-app-ops` | `inherit` | **Team Lead:** `frontend/`, Docker Compose/VPS infra, path-filtered CI/CD, meta-tests (`I-12..I-16`) |
 
 ## 2. 10 Modular Workers — Exclusive Non-Overlapping Path Ownership
 
-No two workers may own or concurrently edit the same path. Unlisted or newly added paths (and shared root manifests `Cargo.toml`, `Cargo.lock`, `.env.example`, `README.md`) are unassigned by default and edited exclusively via a Lead-authorized chore PR.
+All path globs mirror `.ai/ownership.json` and `docs/02-architecture/architecture.md` 100% with **zero overlap**. Shared chore manifests (`Cargo.toml`, `Cargo.lock`, `rust/Cargo.toml`, `rust/Cargo.lock`, `.env.example`, `.gitignore`, `.gitattributes`, `.editorconfig`, `README.md`, `LICENSE`) are updated exclusively via Lead-authorized chore PRs.
 
 | # | Worker ID | Tier | Team Lead | Exclusive Owned Paths (Strictly Disjoint) |
 | :--- | :--- | :--- | :--- | :--- |
 | 1 | `wrk-contract` | `inherit` | `lead-spec-sec` | `docs/BUILD-CONTRACT.md`, `PRIVACY.md`, `SECURITY.md`, `CONTRIBUTING.md`, `AGENTS.md`, `.ai/**` |
 | 2 | `wrk-arch` | `inherit` | `lead-spec-sec` | `docs/01-requirements/**`, `docs/02-architecture/**` |
 | 3 | `wrk-adr` | `inherit` | `lead-spec-sec` | `docs/adr/**`, `docs/traceability.md`, `docs/HANDOFF.md` |
-| 4 | `wrk-rust-core` | `inherit` | `lead-core-data` | `crates/kairem-core/**`, `crates/kairem-ir/**`, `crates/kairem-crypto/**`, `crates/kairem-auth/**`, `crates/kairem-router/**`, `crates/kairem-ledger/**`, `crates/kairem-store/**`, `migrations/**` |
-| 5 | `wrk-rust-net` | `inherit` | `lead-core-data` | `crates/kairem-gateway/**`, `crates/kairem-node/**`, `crates/kairem-providers/**`, `crates/kairem-ssrf/**`, `crates/kairem-sse/**`, `crates/kairem-pool/**` |
-| 6 | `wrk-py-oracle` | `inherit` | `lead-core-data` | `python/**`, `oracle/**`, `benchmarks/**` |
-| 7 | `wrk-web-fe` | `inherit` | `lead-app-ops` | `apps/web/**`, `apps/dashboard/**`, `packages/ui/**` |
+| 4 | `wrk-rust-core` | `inherit` | `lead-core-data` | `rust/crates/kairem-ir/**`, `rust/crates/kairem-sse/**`, `rust/crates/kairem-security/**`, `rust/crates/kairem-profiles/**`, `rust/crates/kairem-registry/**`, `rust/crates/kairem-storage/**`, `rust/crates/kairem-router/**`, `rust/migrations/**` |
+| 5 | `wrk-rust-net` | `inherit` | `lead-core-data` | `rust/crates/kairem-proto-openai/**`, `rust/crates/kairem-proto-anthropic/**`, `rust/crates/kairem-proto-gemini/**`, `rust/crates/kairem-proto-ollama/**`, `rust/crates/kairem-gateway/**`, `rust/crates/kairem-node/**` |
+| 6 | `wrk-py-oracle` | `inherit` | `lead-core-data` | `ml/**`, `benchmarks/**` |
+| 7 | `wrk-web-fe` | `inherit` | `lead-app-ops` | `frontend/**` |
 | 8 | `wrk-infra` | `flash` | `lead-app-ops` | `compose.yml`, `compose.prod.yml`, `infra/**`, `scripts/ci/verify_compose_env.py` |
-| 9 | `wrk-metatest` | `inherit` | `lead-app-ops` | `docs/04-quality/**`, `scripts/verify.sh`, `scripts/verify.ps1`, `scripts/ci/check_governance.py`, `scripts/ci/check_invariants.py`, `scripts/ci/check_action_shas.py`, `scripts/ci/check_single_owner.py`, `scripts/ci/check_no_skips.py` |
+| 9 | `wrk-metatest` | `inherit` | `lead-app-ops` | `docs/04-quality/**`, `.githooks/**`, `scripts/verify.sh`, `scripts/verify.ps1`, `scripts/ci/run_checks.py`, `scripts/ci/check_governance.py`, `scripts/ci/check_invariants.py`, `scripts/ci/check_action_shas.py`, `scripts/ci/check_single_owner.py`, `scripts/ci/check_no_skips.py`, `scripts/ci/check_path_ownership.py`, `scripts/ci/check_docs_consistency.py` |
 | 10 | `wrk-cicd` | `inherit` | `lead-app-ops` | `.github/**`, `scripts/ci/check_ci_gate_logic.py` |
 
-## 3. 6 Independent Adversarial Supervisors (`inherit`, Read-Only on Worker Branches)
+## 3. 6 Independent Adversarial Supervisors (Read-Only on Worker Branches)
 
-Supervisors never author the code they review and never waive invariants.
+Supervisors never author the code they review and never waive invariants. **Every review verdict MUST be posted as a PR comment** using `.ai/templates/review-verdict.md` with `file:line` citations, and **every P1 finding MUST open a tracked GitHub Issue** linked in the review comment.
 
-| # | Supervisor ID | Adversarial Audit Focus |
-| :--- | :--- | :--- |
-| 1 | `rev-sec` | ZPR, BYOK crypto/isolation, auth/mTLS isolation, SSRF IP-pinning, HMAC audit chain (`I-01..I-04`, `I-10`, `I-11`, `I-18` crypto) |
-| 2 | `rev-arch` | Contract supremacy, crate DAG boundaries, zero-DOM fast-path, Canonical IR (`I-05`, `I-06`, `I-16`) |
-| 3 | `rev-stream` | 1-byte SSE/UTF-8 chunk safety, `< 50ms` abort propagation, pre-first-byte retries (`I-07..I-09`) |
-| 4 | `rev-spend` | 2-tier key pool, fail-closed pre-flight budget reservation, capability parity (`I-17`, `I-18` parity) |
-| 5 | `rev-perf` | Python Reference Oracle `100%` parity + `>= 2.0x` RPS, `<= 1/3` p99 & RSS (`I-19`) |
-| 6 | `rev-qa` | Offline deterministic PR tests, zero skips, `invariant-matrix.json`, `--self-test`/`cargo-mutants` (`I-12..I-15`) |
+| # | Supervisor ID | Tier | Adversarial Audit Focus |
+| :--- | :--- | :--- | :--- |
+| 1 | `rev-sec` | `pro` | ZPR, BYOK crypto, auth/mTLS isolation, SSRF IP-pinning, fail-closed spend, HMAC audit (`I-01..I-04`, `I-10`, `I-11`, `I-17`, `I-18`) |
+| 2 | `rev-arch` | `pro` | Contract compliance, 13-crate DAG boundaries, Canonical IR, fast-path, 1-byte SSE/abort/retry (`I-05..I-09`, `I-16`) |
+| 3 | `rev-test` | `inherit` | Offline deterministic PR tests, zero skips, `invariant-matrix.json`, `--self-test` & `cargo-mutants` (`I-12..I-15`) |
+| 4 | `rev-perf` | `inherit` | Rust-vs-Python Reference Oracle `100%` parity + `>= 2.0x` RPS, `<= 1/3` p99 & RSS (`I-05`, `I-19`) |
+| 5 | `rev-ci` | `flash` | 40-char Action SHA pinning, path filters, CI/Security Gate logic, Compose validation (`I-12`, `I-15`, `I-16`) |
+| 6 | `rev-docs` | `flash` | ADR/traceability/contract cross-doc consistency, English-only & single-owner `@duyendojhs` (`I-14`, `I-16`) |
 
 ## 4. 3-Tier Escalation Matrix
 
 | Severity | Trigger Examples | Action & Escalation Path |
 | :--- | :--- | :--- |
-| **P2 (Minor)** | Doc inconsistency, missing edge-case test, style/hygiene nit | Supervisor requests fixup -> Assigned Worker pushes fixup commit on same PR -> Supervisor re-verifies |
-| **P1 (High)** | Contract gap, security hardening flaw, race condition, broken gate | Supervisor blocks PR (`REQUEST_CHANGES`) -> Open/link Bug Issue + notify responsible Team Lead -> Worker fixes with regression test -> Supervisor re-reviews |
+| **P2 (Minor)** | Doc inconsistency, missing edge-case test, style/hygiene nit | Supervisor posts PR comment requesting fixup -> Worker pushes fixup commit on same PR -> Supervisor re-verifies |
+| **P1 (High)** | Contract gap, security flaw, race condition, broken gate | Supervisor blocks PR (`REQUEST_CHANGES`), **opens a tracked GitHub Bug Issue**, notifies Team Lead -> Worker fixes with regression test -> Supervisor re-reviews |
 | **P0 (Critical)** | Invariant breach (`I-01..I-19`), secret/prompt leak, unintended spend bypass, unauthorized path edit | Immediate PR Block + branch freeze -> Escalate directly to Director (`dir-kairem`) for containment, root-cause ADR/remediation, and explicit unblock approval |

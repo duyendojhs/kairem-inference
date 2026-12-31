@@ -1,33 +1,41 @@
 # AI Harness Operating Rules (`.ai/AGENTS.md`)
 
-This harness governs all AI agents collaborating on `duyendojhs/kairem-inference`.
+This harness governs all AI agents collaborating on `duyendojhs/kairem-inference`. The machine-readable single source of truth for all 20 roles and path globs is [`.ai/ownership.json`](ownership.json).
 
-## 1. Workflow Playbooks (`.ai/workflows/*`)
+## 1. Prompts, Templates & Workflows
 
-| Playbook | Purpose | When Mandatory |
+| Asset | Purpose |
+| :--- | :--- |
+| `.ai/ownership.json` | Machine-readable 20-role roster, model tiers, disjoint worker globs, `shared_chore_paths` |
+| `.ai/prompts/{director,worker,supervisor}.md` | DRY role bootstrap prompts (Director, Modular Worker, Independent Supervisor) |
+| `.ai/templates/review-verdict.md` | Mandatory PR review comment schema (Verdict, SHA, `file:line` checks, P0/P1/P2, Bug Issues) |
+| `.ai/workflows/org-20-agents.md` | 20-agent hierarchy, path ownership, 3-tier escalation matrix, review audit rules |
+| `.ai/workflows/be-delusional.md` | Anti-laziness, negative-case, 1-byte SSE fuzz, SSRF IP-pinning, fail-closed budget rigor |
+| `.ai/workflows/aim-100x.md` | 100x architecture bar ($O(N)$ IR, zero-copy `Bytes`, `EVALSHA`, KV-cache affinity) |
+| `.ai/workflows/rust-perf-audit.md` | Mandatory `I-19` Rust-vs-Python Reference Oracle perf diagnostic playbook |
+
+## 2. Engineering Skill Playbooks (`.ai/skills/*`)
+
+| Skill Path | Focus | Skill Path | Focus |
+| :--- | :--- | :--- | :--- |
+| `.ai/skills/planning/SKILL.md` | Scoped sprint/PR decomposition | `.ai/skills/systematic-debugging/SKILL.md` | Root-cause repro & minimal fix |
+| `.ai/skills/tdd-invariants/SKILL.md` | Red-green tests mapped to `I-01..I-19` | `.ai/skills/cicd-hardening/SKILL.md` | SHA-pinned workflows & single gates |
+| `.ai/skills/rust-hotpath/SKILL.md` | Zero-DOM `Bytes`, `dhat-rs`, Tokio perf | `.ai/skills/security-threat-audit/SKILL.md` | STRIDE, BYOK crypto, SSRF pinning |
+| `.ai/skills/protocol-adapter/SKILL.md` | OpenAI/Anthropic/Gemini/Ollama codecs | `.ai/skills/ui-ux-pro/SKILL.md` | Next.js `kairem.com` & `app.kairem.com` |
+| `.ai/skills/adversarial-review/SKILL.md` | Evidence-backed PR review & P0/P1/P2 | `.ai/skills/incident-handoff/SKILL.md` | Freeze, triage, and `HANDOFF.md` sync |
+
+## 3. Forbidden Edits Without Explicit Director Authorization
+
+Agents must **never** modify the following without explicit `dir-kairem` authorization and a superseding ADR per `docs/BUILD-CONTRACT.md` §5:
+- `docs/BUILD-CONTRACT.md`, `PRIVACY.md`, `SECURITY.md`, or weakening `docs/04-quality/invariant-matrix.json` / CI gates / adding skips (`I-13`).
+- Any file outside the worker's assigned globs in `.ai/ownership.json` (or `shared_chore_paths` without a Lead-authorized chore PR).
+
+## 4. Model-Tier Token Discipline & Zero Idle Waste
+
+| Tier | Assigned Roles (per `.ai/ownership.json`) | Allowed Work Scope |
 | :--- | :--- | :--- |
-| `.ai/workflows/org-20-agents.md` | 20-agent hierarchy, exclusive path ownership, 3-tier escalation matrix | Every sprint task and review |
-| `.ai/workflows/be-delusional.md` | Anti-laziness, negative-case, fuzz, SSRF, and fail-closed verification rigor | Every implementation & test PR |
-| `.ai/workflows/aim-100x.md` | 100x architecture bar ($O(N)$ IR, zero-copy `Bytes`, `EVALSHA`, KV affinity) | Every design, ADR, and core PR |
-| `.ai/workflows/rust-perf-audit.md` | Mandatory `I-19` Rust-vs-Python Reference Oracle perf diagnostic playbook | Any `I-19` parity/RPS/p99/RSS breach |
+| `pro` | `dir-kairem`, `rev-sec`, `rev-arch` | Strategic orchestration, P0 escalation, security/architecture adversarial sign-off |
+| `inherit` | 3 Team Leads, 9 Core Workers, `rev-test`, `rev-perf` | Specs, ADRs, 13 Rust crates, Python/Next.js, meta-tests, CI gates, test/perf audits |
+| `flash` | `wrk-infra`, `rev-ci`, `rev-docs` | Compose/env infra, CI workflow & cross-doc audits, bounded mechanical chores |
 
-## 2. Forbidden Edits Without Explicit Director Authorization
-
-Agents must **never** modify the following without explicit authorization from Director (`dir-kairem`) and a superseding ADR per `docs/BUILD-CONTRACT.md` §5:
-- `docs/BUILD-CONTRACT.md` (frozen v1.0 invariants `I-01..I-19` and sprint gates).
-- `PRIVACY.md` and `SECURITY.md` (privacy and cryptographic security commitments).
-- Weakening or removing entries in `docs/04-quality/invariant-matrix.json`, CI gates, or adding skips (`I-13`).
-- Any path outside the worker's assigned row in `.ai/workflows/org-20-agents.md`.
-
-## 3. Model-Tier Token Discipline & Cost Rules
-
-| Tier | Assigned Roles | Allowed Work Scope |
-| :--- | :--- | :--- |
-| `pro` | Director (`dir-kairem`) only | Strategic architecture, cross-team conflict resolution, ADR/contract approval, P0 escalations |
-| `inherit` | 3 Team Leads, 9 Core Workers, 6 Supervisors | Specs, ADRs, Rust/Python/Next.js code, meta-tests, CI gates, adversarial reviews |
-| `flash` | Bounded Infra/Mechanical Workers (`wrk-infra`, mechanical chores) | Compose/env skeletons, deterministic config validators, bounded scaffolding |
-
-### Zero Idle Waste Rules
-- **No Polling Loops:** Use event-driven completion or single-shot commands; never spin-wait or sleep-poll.
-- **Scoped Reads Only:** Read only files required by the task brief and reading order; avoid whole-repo scans.
-- **Compact Handoffs:** Report strictly `Status (DONE/BLOCKED/NEEDS_CONTEXT)`, `Branch`, `PR URL`, `Commit SHAs`, `Files Changed`, and `Exact Verification Output`. Stop immediately and escalate when blocked.
+- **Zero Idle Waste:** No polling loops; read only scoped files; hand off compactly (`Status`, `Branch`, `PR URL`, `SHAs`, `Files`, `Exact Verification Output`) and stop immediately on block.
