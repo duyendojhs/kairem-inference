@@ -372,7 +372,14 @@ name = "kairem-gateway"
 version = "0.1.0"
 dependencies = [
  "http",
+ "kairem-ir",
+ "kairem-proto-anthropic",
+ "kairem-proto-gemini",
+ "kairem-proto-ollama",
+ "kairem-proto-openai",
  "kairem-security",
+ "kairem-sse",
+ "tokio",
  "tracing",
 ]
 
