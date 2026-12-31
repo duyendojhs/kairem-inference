@@ -14,9 +14,9 @@ concurrency:
 
 jobs:
   nightly-verify:
-    name: Nightly Governance, Meta & Compose Suite
+    name: Nightly Governance, Meta, Compose & Benchmark Smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,17 +33,72 @@ jobs:
           set -euo pipefail
           python3 scripts/ci/run_checks.py --self-test
           python3 scripts/ci/run_checks.py --mode all
-          ruff check --select F,E71,E72,E9,B,W scripts/ci
+          ruff check --select F,E71,E72,E9,B,W scripts/ci benchmarks/rust-vs-python
+          python3 benchmarks/rust-vs-python/mutation_gate.py --self-test
+          python3 benchmarks/rust-vs-python/smoke.py --self-test
           python3 scripts/ci/run_checks.py --mode mutation
           docker compose --env-file .env.example -f compose.yml config -q
           docker compose --env-file .env.example -f compose.prod.yml config -q
-      # Early S1 plug-in / mandatory S5 exit gate (I-15): cargo-mutants on kairem-security, kairem-ir, kairem-sse.
-      # Early S1 plug-in / mandatory S5 exit gate (I-19): Rust-vs-Python benchmark suite (benchmarks/rust-vs-python/).
+      - name: Load pinned Rust toolchain
+        working-directory: rust
+        run: rustc -Vv
+      - name: Restore Rust workspace cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          save-if: false
+      - name: Build and run offline B1/B3 Rust-vs-Python benchmark smoke (I-19)
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo build --release --frozen --example bench_smoke
+          python3 ../benchmarks/rust-vs-python/smoke.py --samples 2000
       # Sprint S6 plug-in: Scheduled 62-provider live health and protocol conformance probe.
+
+  rust-mutation:
+    name: Rust Mutation Floor (${{ matrix.crate }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [kairem-ir, kairem-sse, kairem-security]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Load pinned Rust toolchain
+        working-directory: rust
+        run: rustc -Vv
+      - name: Restore Rust workspace cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          save-if: false
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
+        with:
+          tool: cargo-mutants@27.1.0
+          fallback: none
+      - name: Fetch locked workspace dependencies
+        working-directory: rust
+        run: cargo fetch --locked
+      - name: Require >= 80% mutation kill rate
+        working-directory: rust
+        env:
+          CARGO_NET_OFFLINE: "true"
+          CRATE: ${{ matrix.crate }}
+        run: python3 ../benchmarks/rust-vs-python/mutation_gate.py "$CRATE" --min-kill-rate 80
 
   notify-failure:
     name: Report Nightly Failure
-    needs: [nightly-verify]
+    needs: [nightly-verify, rust-mutation]
     if: ${{ failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
