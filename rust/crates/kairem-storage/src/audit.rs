@@ -2,11 +2,12 @@
 
 use kairem_security::Uuid;
 use kairem_security::audit::{
-    AuditEntry, AuditError, AuditEventInput, AuditHmacKey, AuditKeyring, GENESIS_PREV_MAC,
+    AnchorSigningKey, AuditEntry, AuditError, AuditEventInput, AuditHmacKey, AuditKeyring,
+    GENESIS_PREV_MAC, MAX_PG_BIGINT, SignedHeadAnchor,
 };
 use kairem_security::auth::TenantContext;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const TENANT_DOMAIN: &[u8] = b"tenant";
 const PRINCIPAL_DOMAIN: &[u8] = b"principal";
@@ -190,6 +191,99 @@ impl AuditChainStore for InMemoryAuditChain {
     }
 }
 
+/// Independent verification sink storing signed head anchors decoupled from [`AuditChainStore`].
+pub trait AnchorStore {
+    fn persist_anchor(&self, anchor: SignedHeadAnchor) -> Result<(), AuditError>;
+    fn list_anchors(&self) -> Vec<SignedHeadAnchor>;
+    fn latest_anchor(&self) -> Option<SignedHeadAnchor>;
+}
+
+/// Thread-safe in-memory [`AnchorStore`] decoupled from [`InMemoryAuditChain`].
+#[derive(Clone, Default)]
+pub struct InMemoryAnchorStore {
+    anchors: Arc<Mutex<Vec<SignedHeadAnchor>>>,
+}
+
+impl InMemoryAnchorStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for InMemoryAnchorStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self
+            .anchors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        f.debug_struct("InMemoryAnchorStore")
+            .field("anchors", &count)
+            .finish()
+    }
+}
+
+impl AnchorStore for InMemoryAnchorStore {
+    fn persist_anchor(&self, anchor: SignedHeadAnchor) -> Result<(), AuditError> {
+        if anchor.seq_no() == 0 || anchor.seq_no() > MAX_PG_BIGINT {
+            return Err(AuditError::InvalidSeqNo);
+        }
+        let mut guard = self
+            .anchors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(last) = guard.last() {
+            if anchor.seq_no() < last.seq_no() {
+                return Err(AuditError::AnchorRegression {
+                    prev_seq: last.seq_no(),
+                    next_seq: anchor.seq_no(),
+                });
+            }
+            if anchor.seq_no() == last.seq_no() {
+                if anchor.head_mac() != last.head_mac() {
+                    return Err(AuditError::AnchorHeadMismatch {
+                        seq_no: anchor.seq_no(),
+                    });
+                }
+                return Ok(());
+            }
+        }
+        guard.push(anchor);
+        Ok(())
+    }
+
+    fn list_anchors(&self) -> Vec<SignedHeadAnchor> {
+        self.anchors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn latest_anchor(&self) -> Option<SignedHeadAnchor> {
+        self.anchors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last()
+            .cloned()
+    }
+}
+
+/// Verifies the current chain head, signs a head anchor, and persists it to an independent [`AnchorStore`].
+pub fn emit_and_store_anchor<C: AuditChainStore, A: AnchorStore>(
+    chain: &C,
+    anchor_store: &A,
+    signer: &AnchorSigningKey,
+    timestamp_ms: u64,
+) -> Result<Option<SignedHeadAnchor>, AuditError> {
+    let Some((head_seq, head_mac)) = chain.verify_all()? else {
+        return Ok(None);
+    };
+    let anchor = signer.sign_head(head_seq, head_mac, timestamp_ms)?;
+    anchor_store.persist_anchor(anchor.clone())?;
+    Ok(Some(anchor))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +450,68 @@ mod tests {
         let dbg = format!("{store:?}");
         assert!(dbg.contains("InMemoryAuditChain"));
         assert!(dbg.contains("entries: 3"));
+    }
+
+    #[test]
+    fn independent_anchor_store_enforces_monotonicity_and_verifies_offline_snapshot() {
+        use kairem_security::audit::{AnchorVerifierRing, verify_audit_snapshot};
+
+        let (ctx_a, _) = verified_tenants();
+        let keyring = test_keyring();
+        let chain = InMemoryAuditChain::new(keyring.clone());
+        let anchor_store = InMemoryAnchorStore::new();
+        let signer = AnchorSigningKey::from_seed(1, Zeroizing::new([0x99u8; 32])).unwrap();
+
+        // Empty chain emits no anchor.
+        assert_eq!(
+            emit_and_store_anchor(&chain, &anchor_store, &signer, 100),
+            Ok(None)
+        );
+        assert!(anchor_store.latest_anchor().is_none());
+
+        chain
+            .append(&ctx_a, "byok.create", Uuid::from_u128(1), 100)
+            .unwrap();
+        let a1 = emit_and_store_anchor(&chain, &anchor_store, &signer, 150)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a1.seq_no(), 1);
+        assert_eq!(anchor_store.latest_anchor(), Some(a1.clone()));
+
+        // Re-persisting the same head is idempotent; conflicting head_mac at same seq_no fails.
+        assert_eq!(anchor_store.persist_anchor(a1.clone()), Ok(()));
+        assert_eq!(anchor_store.list_anchors().len(), 1);
+        let mut forked = a1.clone();
+        forked.head_mac[0] ^= 0xFF;
+        assert_eq!(
+            anchor_store.persist_anchor(forked),
+            Err(AuditError::AnchorHeadMismatch { seq_no: 1 })
+        );
+
+        chain
+            .append(&ctx_a, "byok.revoke", Uuid::from_u128(1), 200)
+            .unwrap();
+        let a2 = emit_and_store_anchor(&chain, &anchor_store, &signer, 250)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a2.seq_no(), 2);
+
+        // Regressing seq_no is rejected.
+        assert_eq!(
+            anchor_store.persist_anchor(a1),
+            Err(AuditError::AnchorRegression {
+                prev_seq: 2,
+                next_seq: 1,
+            })
+        );
+
+        let verifier_ring = AnchorVerifierRing::new(signer.verifying_key());
+        let snapshot = chain.read_only_snapshot();
+        let anchors = anchor_store.list_anchors();
+        assert_eq!(
+            verify_audit_snapshot(&keyring, &verifier_ring, &snapshot, &anchors),
+            Ok(Some((2, snapshot[1].entry_mac())))
+        );
+        assert!(format!("{anchor_store:?}").contains("anchors: 2"));
     }
 }

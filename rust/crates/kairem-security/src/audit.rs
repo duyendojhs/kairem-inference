@@ -1,6 +1,7 @@
 //! Append-only keyed HMAC-SHA256 audit hash chain and pseudonymized references (ADR-009, I-10).
 
 use ring::hmac;
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use std::collections::BTreeMap;
 use std::fmt;
 use subtle::ConstantTimeEq;
@@ -18,6 +19,7 @@ pub const MAX_PG_BIGINT: u64 = i64::MAX as u64;
 
 const RECORD_DOMAIN: &[u8] = b"kairem.audit.record.v1";
 const PSEUDONYM_DOMAIN: &[u8] = b"kairem.audit.pseudonym.v1";
+const ANCHOR_DOMAIN: &[u8] = b"kairem.audit.anchor.v1";
 
 /// Errors returned during audit key management, sealing, verification, or storage append.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +36,13 @@ pub enum AuditError {
     BrokenChainLink { seq_no: u64 },
     MacMismatch { seq_no: u64 },
     TransactionAborted,
+    InvalidAnchorKey,
+    AnchorKeyReuseForbidden,
+    AnchorSignatureInvalid,
+    AnchorOutOfBounds { anchor_seq: u64, chain_len: u64 },
+    AnchorHeadMismatch { seq_no: u64 },
+    AnchorRegression { prev_seq: u64, next_seq: u64 },
+    UnknownAnchorKeyVersion(u32),
 }
 
 impl fmt::Display for AuditError {
@@ -61,6 +70,32 @@ impl fmt::Display for AuditError {
                 write!(f, "audit entry MAC verification failed at seq_no {seq_no}")
             }
             Self::TransactionAborted => f.write_str("audit append transaction aborted"),
+            Self::InvalidAnchorKey => {
+                f.write_str("audit anchor signing or verifying key is invalid")
+            }
+            Self::AnchorKeyReuseForbidden => {
+                f.write_str("audit anchor signing key must be distinct from audit HMAC key")
+            }
+            Self::AnchorSignatureInvalid => {
+                f.write_str("audit head anchor Ed25519 signature invalid")
+            }
+            Self::AnchorOutOfBounds {
+                anchor_seq,
+                chain_len,
+            } => write!(
+                f,
+                "audit head anchor seq_no {anchor_seq} exceeds chain length {chain_len}"
+            ),
+            Self::AnchorHeadMismatch { seq_no } => {
+                write!(f, "audit head anchor MAC mismatch at seq_no {seq_no}")
+            }
+            Self::AnchorRegression { prev_seq, next_seq } => write!(
+                f,
+                "audit head anchor seq_no regressed from {prev_seq} to {next_seq}"
+            ),
+            Self::UnknownAnchorKeyVersion(v) => {
+                write!(f, "unknown audit anchor key version {v}")
+            }
         }
     }
 }
@@ -452,6 +487,268 @@ impl fmt::Debug for AuditKeyring {
     }
 }
 
+/// Ed25519 signed head anchor stored independently of the audit table (ADR-009, I-10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedHeadAnchor {
+    pub seq_no: u64,
+    pub head_mac: [u8; 32],
+    pub timestamp_ms: u64,
+    pub signer_key_version: u32,
+    pub signature: [u8; 64],
+}
+
+impl SignedHeadAnchor {
+    pub fn seq_no(&self) -> u64 {
+        self.seq_no
+    }
+
+    pub fn head_mac(&self) -> [u8; 32] {
+        self.head_mac
+    }
+
+    pub fn timestamp_ms(&self) -> u64 {
+        self.timestamp_ms
+    }
+
+    pub fn signer_key_version(&self) -> u32 {
+        self.signer_key_version
+    }
+
+    pub fn signature(&self) -> [u8; 64] {
+        self.signature
+    }
+}
+
+/// Canonical domain-separated bytes signed by [`AnchorSigningKey`] per ADR-009.
+pub fn canonical_anchor_bytes(
+    seq_no: u64,
+    head_mac: &[u8; 32],
+    timestamp_ms: u64,
+    signer_key_version: u32,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(ANCHOR_DOMAIN.len() + 8 + 32 + 8 + 4);
+    buf.extend_from_slice(ANCHOR_DOMAIN);
+    buf.extend_from_slice(&seq_no.to_be_bytes());
+    buf.extend_from_slice(head_mac);
+    buf.extend_from_slice(&timestamp_ms.to_be_bytes());
+    buf.extend_from_slice(&signer_key_version.to_be_bytes());
+    buf
+}
+
+/// Public Ed25519 key used by offline auditors to verify [`SignedHeadAnchor`]s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnchorVerifyingKey {
+    version: u32,
+    public_key: [u8; 32],
+}
+
+impl AnchorVerifyingKey {
+    pub fn new(version: u32, public_key: [u8; 32]) -> Result<Self, AuditError> {
+        if version == 0 {
+            return Err(AuditError::InvalidKeyVersion);
+        }
+        if bool::from(public_key.ct_eq(&[0u8; 32])) {
+            return Err(AuditError::InvalidAnchorKey);
+        }
+        Ok(Self {
+            version,
+            public_key,
+        })
+    }
+
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        self.public_key
+    }
+
+    pub fn verify_anchor(&self, anchor: &SignedHeadAnchor) -> Result<(), AuditError> {
+        if anchor.signer_key_version != self.version {
+            return Err(AuditError::UnknownAnchorKeyVersion(
+                anchor.signer_key_version,
+            ));
+        }
+        if anchor.seq_no == 0 || anchor.seq_no > MAX_PG_BIGINT {
+            return Err(AuditError::InvalidSeqNo);
+        }
+        if anchor.timestamp_ms > MAX_PG_BIGINT {
+            return Err(AuditError::TimestampOutOfRange);
+        }
+        let canonical = canonical_anchor_bytes(
+            anchor.seq_no,
+            &anchor.head_mac,
+            anchor.timestamp_ms,
+            anchor.signer_key_version,
+        );
+        UnparsedPublicKey::new(&ED25519, &self.public_key)
+            .verify(&canonical, &anchor.signature)
+            .map_err(|_| AuditError::AnchorSignatureInvalid)
+    }
+}
+
+/// Dedicated Ed25519 head-anchor signing key strictly separated from `AuditHmacKey` (ADR-009).
+pub struct AnchorSigningKey {
+    version: u32,
+    key_pair: Ed25519KeyPair,
+    public_key: [u8; 32],
+}
+
+impl AnchorSigningKey {
+    pub fn from_seed(version: u32, seed: Zeroizing<[u8; 32]>) -> Result<Self, AuditError> {
+        if version == 0 {
+            return Err(AuditError::InvalidKeyVersion);
+        }
+        if bool::from(seed.ct_eq(&[0u8; 32])) {
+            return Err(AuditError::InvalidAnchorKey);
+        }
+        let key_pair = Ed25519KeyPair::from_seed_unchecked(seed.as_ref())
+            .map_err(|_| AuditError::InvalidAnchorKey)?;
+        let mut public_key = [0u8; 32];
+        public_key.copy_from_slice(key_pair.public_key().as_ref());
+        Ok(Self {
+            version,
+            key_pair,
+            public_key,
+        })
+    }
+
+    /// Constructs a signing key while enforcing ADR-009 cryptographic key separation from `audit_hmac_key`.
+    pub fn from_seed_distinct_from(
+        version: u32,
+        seed: Zeroizing<[u8; 32]>,
+        audit_hmac_key: &AuditHmacKey,
+    ) -> Result<Self, AuditError> {
+        if bool::from(seed.ct_eq(audit_hmac_key.key.as_ref())) {
+            return Err(AuditError::AnchorKeyReuseForbidden);
+        }
+        Self::from_seed(version, seed)
+    }
+
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        self.public_key
+    }
+
+    pub fn verifying_key(&self) -> AnchorVerifyingKey {
+        AnchorVerifyingKey {
+            version: self.version,
+            public_key: self.public_key,
+        }
+    }
+
+    pub fn sign_head(
+        &self,
+        seq_no: u64,
+        head_mac: [u8; 32],
+        timestamp_ms: u64,
+    ) -> Result<SignedHeadAnchor, AuditError> {
+        if seq_no == 0 || seq_no > MAX_PG_BIGINT {
+            return Err(AuditError::InvalidSeqNo);
+        }
+        if timestamp_ms > MAX_PG_BIGINT {
+            return Err(AuditError::TimestampOutOfRange);
+        }
+        if bool::from(head_mac.ct_eq(&GENESIS_PREV_MAC)) {
+            return Err(AuditError::AnchorHeadMismatch { seq_no });
+        }
+        let canonical = canonical_anchor_bytes(seq_no, &head_mac, timestamp_ms, self.version);
+        let sig = self.key_pair.sign(&canonical);
+        let mut signature = [0u8; 64];
+        signature.copy_from_slice(sig.as_ref());
+        Ok(SignedHeadAnchor {
+            seq_no,
+            head_mac,
+            timestamp_ms,
+            signer_key_version: self.version,
+            signature,
+        })
+    }
+}
+
+impl fmt::Debug for AnchorSigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnchorSigningKey")
+            .field("version", &self.version)
+            .finish()
+    }
+}
+
+/// Multi-version Ed25519 verifying keyring supporting anchor key rotation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnchorVerifierRing {
+    keys: BTreeMap<u32, AnchorVerifyingKey>,
+}
+
+impl AnchorVerifierRing {
+    #[must_use]
+    pub fn new(initial: AnchorVerifyingKey) -> Self {
+        let mut keys = BTreeMap::new();
+        keys.insert(initial.version(), initial);
+        Self { keys }
+    }
+
+    pub fn add_key(&mut self, key: AnchorVerifyingKey) -> Result<(), AuditError> {
+        let version = key.version();
+        if self.keys.contains_key(&version) {
+            return Err(AuditError::DuplicateKeyVersion);
+        }
+        self.keys.insert(version, key);
+        Ok(())
+    }
+
+    pub fn verify_anchor(&self, anchor: &SignedHeadAnchor) -> Result<(), AuditError> {
+        let key = self.keys.get(&anchor.signer_key_version).ok_or(
+            AuditError::UnknownAnchorKeyVersion(anchor.signer_key_version),
+        )?;
+        key.verify_anchor(anchor)
+    }
+}
+
+/// Offline full-snapshot verifier binding HMAC chain entries against independent Ed25519 head anchors.
+pub fn verify_audit_snapshot(
+    hmac_keyring: &AuditKeyring,
+    anchor_ring: &AnchorVerifierRing,
+    entries: &[AuditEntry],
+    anchors: &[SignedHeadAnchor],
+) -> Result<Option<(u64, [u8; 32])>, AuditError> {
+    let head = hmac_keyring.verify_chain(entries)?;
+    let chain_len = entries.len() as u64;
+    let mut prev_anchor_seq: Option<u64> = None;
+
+    for anchor in anchors {
+        anchor_ring.verify_anchor(anchor)?;
+        if let Some(prev_seq) = prev_anchor_seq
+            && anchor.seq_no < prev_seq
+        {
+            return Err(AuditError::AnchorRegression {
+                prev_seq,
+                next_seq: anchor.seq_no,
+            });
+        }
+        prev_anchor_seq = Some(anchor.seq_no);
+
+        if anchor.seq_no > chain_len {
+            return Err(AuditError::AnchorOutOfBounds {
+                anchor_seq: anchor.seq_no,
+                chain_len,
+            });
+        }
+        let idx = usize::try_from(anchor.seq_no - 1).map_err(|_| AuditError::InvalidSeqNo)?;
+        if !bool::from(entries[idx].entry_mac().ct_eq(&anchor.head_mac)) {
+            return Err(AuditError::AnchorHeadMismatch {
+                seq_no: anchor.seq_no,
+            });
+        }
+    }
+
+    Ok(head)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,6 +790,19 @@ mod tests {
             AuditError::BrokenChainLink { seq_no: 2 },
             AuditError::MacMismatch { seq_no: 3 },
             AuditError::TransactionAborted,
+            AuditError::InvalidAnchorKey,
+            AuditError::AnchorKeyReuseForbidden,
+            AuditError::AnchorSignatureInvalid,
+            AuditError::AnchorOutOfBounds {
+                anchor_seq: 5,
+                chain_len: 3,
+            },
+            AuditError::AnchorHeadMismatch { seq_no: 2 },
+            AuditError::AnchorRegression {
+                prev_seq: 4,
+                next_seq: 2,
+            },
+            AuditError::UnknownAnchorKeyVersion(7),
         ];
         let rendered: HashSet<String> = errors.iter().map(ToString::to_string).collect();
         assert_eq!(rendered.len(), errors.len());
@@ -583,6 +893,9 @@ mod tests {
             ),
             Err(AuditError::TimestampOutOfRange)
         );
+        let max_kind = "k".repeat(MAX_EVENT_KIND_LEN);
+        assert!(AuditEventInput::new(t_ref, p_ref, max_kind, Uuid::from_u128(7), 0).is_ok());
+
         let ok_ev = AuditEventInput::new(
             t_ref,
             p_ref,
@@ -642,11 +955,30 @@ mod tests {
             .unwrap();
         assert_eq!(e1.seq_no(), 1);
         assert_eq!(e1.hmac_key_version(), 1);
+        assert_eq!(
+            e1.tenant_ref(),
+            keyring.pseudonymize_ref(b"tenant", Uuid::from_u128(0xAA01))
+        );
+        assert_eq!(
+            e1.principal_ref(),
+            keyring.pseudonymize_ref(b"principal", Uuid::from_u128(0xBB01))
+        );
         assert_eq!(e1.event_kind(), "byok.add");
         assert_eq!(e1.target_id(), Uuid::from_u128(1));
         assert_eq!(e1.occurred_at_ms(), 1000);
         assert_eq!(e1.prev_mac(), GENESIS_PREV_MAC);
         assert_ne!(e1.entry_mac(), GENESIS_PREV_MAC);
+
+        // Exact MAX_PG_BIGINT boundary sequence number is accepted on seal.
+        assert!(
+            keyring
+                .seal_entry(
+                    MAX_PG_BIGINT,
+                    e1.entry_mac(),
+                    sample_event(&keyring, "byok.boundary", 9, 1001),
+                )
+                .is_ok()
+        );
 
         keyring.rotate_key(make_key(2, 0x22)).unwrap();
         let e2 = keyring
@@ -758,6 +1090,161 @@ mod tests {
         assert_eq!(
             keyring.verify_chain(&zero_seq),
             Err(AuditError::InvalidSeqNo)
+        );
+    }
+
+    #[test]
+    fn signed_head_anchors_enforce_key_separation_rotation_and_offline_snapshot_checks() {
+        let hmac_raw = [0x41u8; 32];
+        let hmac_key = AuditHmacKey::new(1, Zeroizing::new(hmac_raw)).unwrap();
+        let hmac_ring = AuditKeyring::new(hmac_key.clone());
+
+        assert_eq!(
+            AnchorSigningKey::from_seed_distinct_from(1, Zeroizing::new(hmac_raw), &hmac_key)
+                .unwrap_err(),
+            AuditError::AnchorKeyReuseForbidden
+        );
+        assert_eq!(
+            AnchorSigningKey::from_seed(0, Zeroizing::new([0x55u8; 32])).unwrap_err(),
+            AuditError::InvalidKeyVersion
+        );
+        assert_eq!(
+            AnchorSigningKey::from_seed(1, Zeroizing::new([0u8; 32])).unwrap_err(),
+            AuditError::InvalidAnchorKey
+        );
+        assert_eq!(
+            AnchorVerifyingKey::new(0, [1u8; 32]).unwrap_err(),
+            AuditError::InvalidKeyVersion
+        );
+        assert_eq!(
+            AnchorVerifyingKey::new(1, [0u8; 32]).unwrap_err(),
+            AuditError::InvalidAnchorKey
+        );
+
+        let mut seed_v1 = [0u8; 32];
+        seed_v1.copy_from_slice(b"SEPARATE_ANCHOR_SIGNING_SEED_V01");
+        let signer_v1 =
+            AnchorSigningKey::from_seed_distinct_from(1, Zeroizing::new(seed_v1), &hmac_key)
+                .unwrap();
+        assert_eq!(signer_v1.version(), 1);
+        let signer_dbg = format!("{signer_v1:?}");
+        assert_eq!(signer_dbg, "AnchorSigningKey { version: 1 }");
+        assert!(!signer_dbg.contains("SEPARATE_ANCHOR"));
+
+        let vk_v1 = signer_v1.verifying_key();
+        assert_eq!(vk_v1.version(), 1);
+        assert_eq!(vk_v1.public_key_bytes(), signer_v1.public_key_bytes());
+
+        let signer_v2 = AnchorSigningKey::from_seed(2, Zeroizing::new([0x66u8; 32])).unwrap();
+        let mut verifier_ring = AnchorVerifierRing::new(vk_v1);
+        assert_eq!(
+            verifier_ring.add_key(vk_v1),
+            Err(AuditError::DuplicateKeyVersion)
+        );
+        verifier_ring.add_key(signer_v2.verifying_key()).unwrap();
+
+        let e1 = hmac_ring
+            .seal_entry(
+                1,
+                GENESIS_PREV_MAC,
+                sample_event(&hmac_ring, "byok.add", 1, 100),
+            )
+            .unwrap();
+        let e2 = hmac_ring
+            .seal_entry(
+                2,
+                e1.entry_mac(),
+                sample_event(&hmac_ring, "byok.use", 2, 200),
+            )
+            .unwrap();
+        let e3 = hmac_ring
+            .seal_entry(
+                3,
+                e2.entry_mac(),
+                sample_event(&hmac_ring, "byok.del", 3, 300),
+            )
+            .unwrap();
+        let entries = vec![e1.clone(), e2.clone(), e3.clone()];
+
+        assert_eq!(
+            signer_v1.sign_head(0, e1.entry_mac(), 100),
+            Err(AuditError::InvalidSeqNo)
+        );
+        assert_eq!(
+            signer_v1.sign_head(MAX_PG_BIGINT + 1, e1.entry_mac(), 100),
+            Err(AuditError::InvalidSeqNo)
+        );
+        assert_eq!(
+            signer_v1.sign_head(1, e1.entry_mac(), MAX_PG_BIGINT + 1),
+            Err(AuditError::TimestampOutOfRange)
+        );
+        assert_eq!(
+            signer_v1.sign_head(1, GENESIS_PREV_MAC, 100),
+            Err(AuditError::AnchorHeadMismatch { seq_no: 1 })
+        );
+
+        let a1 = signer_v1.sign_head(1, e1.entry_mac(), 150).unwrap();
+        assert_eq!(a1.seq_no(), 1);
+        assert_eq!(a1.head_mac(), e1.entry_mac());
+        assert_eq!(a1.timestamp_ms(), 150);
+        assert_eq!(a1.signer_key_version(), 1);
+        assert_eq!(a1.signature().len(), 64);
+
+        let a3 = signer_v2.sign_head(3, e3.entry_mac(), 350).unwrap();
+
+        assert_eq!(
+            verify_audit_snapshot(
+                &hmac_ring,
+                &verifier_ring,
+                &entries,
+                &[a1.clone(), a3.clone()],
+            ),
+            Ok(Some((3, e3.entry_mac())))
+        );
+
+        assert_eq!(
+            verify_audit_snapshot(
+                &hmac_ring,
+                &verifier_ring,
+                &entries,
+                &[a3.clone(), a1.clone()],
+            ),
+            Err(AuditError::AnchorRegression {
+                prev_seq: 3,
+                next_seq: 1,
+            })
+        );
+
+        assert_eq!(
+            verify_audit_snapshot(
+                &hmac_ring,
+                &verifier_ring,
+                &entries[..2],
+                &[a1.clone(), a3.clone()],
+            ),
+            Err(AuditError::AnchorOutOfBounds {
+                anchor_seq: 3,
+                chain_len: 2,
+            })
+        );
+
+        let mut bad_sig = a1.clone();
+        bad_sig.signature[0] ^= 0x01;
+        assert_eq!(
+            verifier_ring.verify_anchor(&bad_sig),
+            Err(AuditError::AnchorSignatureInvalid)
+        );
+        let mut bad_ts = a1.clone();
+        bad_ts.timestamp_ms += 1;
+        assert_eq!(
+            verifier_ring.verify_anchor(&bad_ts),
+            Err(AuditError::AnchorSignatureInvalid)
+        );
+        let mut bad_ver = a1;
+        bad_ver.signer_key_version = 99;
+        assert_eq!(
+            verifier_ring.verify_anchor(&bad_ver),
+            Err(AuditError::UnknownAnchorKeyVersion(99))
         );
     }
 }
