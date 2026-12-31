@@ -11,11 +11,12 @@ pub struct SseEvent {
     pub retry: Option<u64>,
 }
 
-/// Failure modes for incremental SSE decoding.
+/// Failure modes for incremental SSE decoding and encoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SseError {
     FrameTooLarge { limit: usize },
     InvalidUtf8,
+    InvalidEventName,
 }
 
 impl fmt::Display for SseError {
@@ -25,6 +26,7 @@ impl fmt::Display for SseError {
                 write!(f, "SSE frame exceeds maximum size of {limit} bytes")
             }
             Self::InvalidUtf8 => f.write_str("SSE field contains invalid UTF-8"),
+            Self::InvalidEventName => f.write_str("SSE event name cannot contain CR or LF"),
         }
     }
 }
@@ -176,6 +178,7 @@ impl SseDecoder {
 
     /// Flushes any trailing line and pending event at stream EOF.
     pub fn finish(&mut self) -> Result<Option<SseEvent>, SseError> {
+        self.after_cr = false;
         if !self.line_buf.is_empty() {
             let res = self.frame.process_line(&self.line_buf);
             self.line_buf.clear();
@@ -207,22 +210,49 @@ impl SseDecoder {
     }
 }
 
-/// Encodes an SSE event frame with optional `event:` header and line-split `data:` fields.
-#[must_use]
-pub fn encode_sse_event(event: Option<&str>, data: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
+/// Encodes an SSE event frame with optional `event:` header and normalized `data:` lines.
+///
+/// Rejects event names containing CR (`\r`) or LF (`\n`) and splits `data` across
+/// `\r\n`, `\n`, and bare `\r` so injected control lines or bare CRs cannot leak
+/// into the emitted SSE wire frame.
+pub fn encode_sse_event(event: Option<&str>, data: &str) -> Result<Vec<u8>, SseError> {
+    if let Some(name) = event
+        && name.bytes().any(|b| b == b'\r' || b == b'\n')
+    {
+        return Err(SseError::InvalidEventName);
+    }
+
+    let event_overhead = event.map_or(0, |name| "event: ".len() + name.len() + 1);
+    let mut out = Vec::with_capacity(event_overhead + "data: ".len() + data.len() + 2);
     if let Some(name) = event {
         out.extend_from_slice(b"event: ");
         out.extend_from_slice(name.as_bytes());
         out.push(b'\n');
     }
-    for line in data.split('\n') {
+
+    let mut rest = data.as_bytes();
+    loop {
         out.extend_from_slice(b"data: ");
-        out.extend_from_slice(line.as_bytes());
-        out.push(b'\n');
+        match memchr::memchr2(b'\r', b'\n', rest) {
+            Some(pos) => {
+                out.extend_from_slice(&rest[..pos]);
+                out.push(b'\n');
+                let next = if rest[pos] == b'\r' && rest.get(pos + 1) == Some(&b'\n') {
+                    pos + 2
+                } else {
+                    pos + 1
+                };
+                rest = &rest[next..];
+            }
+            None => {
+                out.extend_from_slice(rest);
+                out.push(b'\n');
+                break;
+            }
+        }
     }
     out.push(b'\n');
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -402,29 +432,69 @@ mod tests {
     #[test]
     fn encode_sse_event_round_trips_empty_single_and_multiline_payloads() {
         let cases = [
-            (None, "", "data: \n\n"),
-            (Some("message"), "hello", "event: message\ndata: hello\n\n"),
+            (None, "", "data: \n\n", ""),
+            (
+                Some("message"),
+                "hello",
+                "event: message\ndata: hello\n\n",
+                "hello",
+            ),
             (
                 Some("delta"),
                 "Tiếng Việt\n中文\n🌊",
                 "event: delta\ndata: Tiếng Việt\ndata: 中文\ndata: 🌊\n\n",
+                "Tiếng Việt\n中文\n🌊",
             ),
-            (None, "line1\n", "data: line1\ndata: \n\n"),
+            (None, "line1\n", "data: line1\ndata: \n\n", "line1\n"),
+            (None, "line1\r\n", "data: line1\ndata: \n\n", "line1\n"),
+            (None, "line1\r", "data: line1\ndata: \n\n", "line1\n"),
         ];
 
-        for (event, data, expected_wire) in cases {
-            let encoded = encode_sse_event(event, data);
+        for (event, data, expected_wire, expected_decoded) in cases {
+            let encoded = encode_sse_event(event, data).expect("valid event");
             assert_eq!(encoded, expected_wire.as_bytes());
+            assert!(!encoded.contains(&b'\r'));
             let decoded = decode_all(&encoded, 1);
             assert_eq!(
                 decoded,
                 vec![SseEvent {
                     event: event.map(str::to_owned),
-                    data: data.to_owned(),
+                    data: expected_decoded.to_owned(),
                     id: None,
                     retry: None,
                 }]
             );
         }
+    }
+
+    #[test]
+    fn encode_sse_event_rejects_control_newlines_and_prevents_cr_injection() {
+        for bad_event in ["bad\nevent", "bad\revent", "bad\r\nevent", "\n", "\r"] {
+            let err = encode_sse_event(Some(bad_event), "ok").expect_err("reject CR/LF");
+            assert_eq!(err, SseError::InvalidEventName);
+            assert_eq!(err.to_string(), "SSE event name cannot contain CR or LF");
+        }
+
+        let hostile_data = "safe\r\nevent: hijacked\rid: spoofed\n\nretry: 1\r";
+        let encoded = encode_sse_event(Some("delta"), hostile_data).expect("encode hostile data");
+        assert!(
+            !encoded.contains(&b'\r'),
+            "emitted wire frame must never contain bare CR"
+        );
+        assert_eq!(
+            encoded,
+            b"event: delta\ndata: safe\ndata: event: hijacked\ndata: id: spoofed\ndata: \ndata: retry: 1\ndata: \n\n"
+        );
+
+        let decoded = decode_all(&encoded, 1);
+        assert_eq!(
+            decoded,
+            vec![SseEvent {
+                event: Some(String::from("delta")),
+                data: String::from("safe\nevent: hijacked\nid: spoofed\n\nretry: 1\n"),
+                id: None,
+                retry: None,
+            }]
+        );
     }
 }
