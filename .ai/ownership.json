@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "owner": "@duyendojhs",
-  "total_roles": 20,
+  "roster_policy": "extensible",
   "shared_chore_paths": [
     "Cargo.toml",
     "Cargo.lock",
