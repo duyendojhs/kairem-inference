@@ -7,6 +7,7 @@ from pathlib import Path
 OWNER = "duyendojhs"
 ALLOWED_AUTHORS = {OWNER, "duyendo.1603@gmail.com", f"{OWNER} <duyendo.1603@gmail.com>"}
 HANDLE_RE = re.compile(r"(?<!\w)@([A-Za-z][A-Za-z0-9-]{1,38})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])")
+INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 
 def check_repo(root: Path, git_author: str | None = None) -> list[str]:
     errs: list[str] = []
@@ -27,7 +28,8 @@ def check_repo(root: Path, git_author: str | None = None) -> list[str]:
             if path.suffix == ".md" and ln.lstrip().startswith(("```", "~~~")):
                 in_fence = not in_fence; continue
             if not in_fence:
-                errs.extend(f"{path.relative_to(root)}:{i}: unauthorized handle @{h}" for h in HANDLE_RE.findall(ln) if h != OWNER)
+                scan_ln = INLINE_CODE_RE.sub("", ln) if path.suffix == ".md" else ln
+                errs.extend(f"{path.relative_to(root)}:{i}: unauthorized handle @{h}" for h in HANDLE_RE.findall(scan_ln) if h != OWNER)
     if git_author is not None and git_author.strip() not in ALLOWED_AUTHORS:
         errs.append(f"unauthorized git author: {git_author}")
     return errs
@@ -42,9 +44,10 @@ def run_self_tests() -> int:
 
     cases = [
         ("pos_single_owner", run_case("* @duyendojhs\n"), None),
+        ("pos_md_inline_code_tag", run_case("* @duyendojhs\n", doc="Avoid `@v4` or `@vN` tags; owner @duyendojhs.\n"), None),
         ("neg_foreign_codeowner", run_case("* @duyendojhs @outsider\n"), "unauthorized CODEOWNERS handle: @outsider"),
         ("neg_empty_codeowners", run_case("# only comment\n"), "empty CODEOWNERS"),
-        ("neg_doc_handle_punct", run_case("* @duyendojhs\n", doc="Ping @outsider.\n"), "unauthorized handle @outsider"),
+        ("neg_doc_handle_punct", run_case("* @duyendojhs\n", doc="Owner: @outsider.\n"), "unauthorized handle @outsider"),
         ("neg_bad_git_author", run_case("* @duyendojhs\n", author="other <o@x.com>"), "unauthorized git author"),
     ]
     res = [(n, (not e) if x is None else any(x in m for m in e), len(e)) for n, e, x in cases]
