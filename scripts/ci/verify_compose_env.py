@@ -173,14 +173,17 @@ def validate_repo(root: Path) -> list[str]:
 
 def run_self_tests() -> int:
     """Run isolated tempdir tests asserting pass/fail and expected error substrings."""
-    env = "\n".join(f"{k}=placeholder-{k.lower()}" for k in REQUIRED_ENV_VARS) + "\n"
+    env = "# comment=ignored\n\nNO_EQUALS_LINE\n" + "\n".join(
+        f"{k}=placeholder-{k.lower()}" for k in REQUIRED_ENV_VARS
+    ) + "\n"
     dev = (
-        "services:\n  postgres:\n    image: postgres:16.6-alpine\n    environment:\n"
+        "services:\n  postgres:\n    image: postgres:16.6-alpine # pinned\n    environment:\n"
         "      POSTGRES_USER: ${POSTGRES_USER:-kairem}\n"
         "      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}\n"
         "      POSTGRES_DB: ${POSTGRES_DB:-kairem}\n    ports:\n      - \"127.0.0.1:5432:5432\"\n"
+        "    volumes:\n      - pg_data:/var/lib/postgresql/data\n"
         "  redis:\n    image: redis:7.4-alpine\n    command: redis-server --appendonly yes\n"
-        "    ports:\n      - \"127.0.0.1:6379:6379\"\n"
+        "    ports:\n      - \"127.0.0.1:6379:6379\"\n    volumes:\n      - redis_data:/data\n"
     )
     prod = (
         "services:\n  postgres:\n    image: postgres:16.6-alpine\n    environment:\n"
@@ -191,6 +194,7 @@ def run_self_tests() -> int:
         "    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD}\n"
         "  cloudflared:\n    image: cloudflare/cloudflared:2025.4.0\n    environment:\n"
         "      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN}\n"
+        "  edge:\n    image: ghcr.io/duyendojhs/kairem-gateway:abc1234\n    ports:\n      - \"443:443\"\n"
     )
 
     def check(e: str, d: str, p: str) -> list[str]:
@@ -201,6 +205,20 @@ def run_self_tests() -> int:
             (root / "compose.prod.yml").write_text(p, encoding="utf-8")
             return validate_repo(root)
 
+    unit_checks = [
+        ("unit_parse_env_keys", parse_env_keys("# A=1\n\nNO_EQ\nB=2\n") == {"B"}),
+        ("unit_comment_full", _strip_inline_comment("# full") == ""),
+        ("unit_comment_indented", _strip_inline_comment("  # indented") == ""),
+        ("unit_comment_inline", _strip_inline_comment("a: 1 # inline") == "a: 1"),
+        ("unit_comment_hash_no_space", _strip_inline_comment("url: http://x#frag") == "url: http://x#frag"),
+        ("unit_comment_single_quote", _strip_inline_comment("k: 'a#b' # c") == "k: 'a#b'"),
+        ("unit_comment_single_backslash", _strip_inline_comment("k: 'a\\' # c") == "k: 'a\\'"),
+        ("unit_comment_double_quote_esc", _strip_inline_comment('k: "a\\" # b" # c') == 'k: "a\\" # b"'),
+        ("unit_comment_nested_quotes", _strip_inline_comment('k: "a\'b" # c') == 'k: "a\'b"' and _strip_inline_comment("k: 'a\"b' # c") == "k: 'a\"b'"),
+        ("unit_unquote_empty", _unquote('""') == "" and _unquote("''") == ""),
+        ("unit_parse_services_boundaries", _parse_services(["services:", "  - stray", "  app:", "    image: x:1", "  ignored: {}"]) == {"app": [(4, "image: x:1")]}),
+    ]
+
     cases = [
         ("positive_valid_bundle", check(env, dev, prod), None),
         ("neg_missing_env", check(env.replace("DATABASE_URL=placeholder-database_url\n", ""), dev, prod), "missing required variable DATABASE_URL"),
@@ -209,7 +227,9 @@ def run_self_tests() -> int:
         ("neg_fallback_pw", check(env, dev.replace("${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}", "${POSTGRES_PASSWORD:-dev}"), prod), "must use :? (got :-)"),
         ("neg_missing_requirepass", check(env, dev, prod.replace(" --requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD}", "")), "must configure --requirepass"),
         ("neg_prod_flow_port", check(env, dev, prod.replace("postgres:16.6-alpine\n", 'postgres:16.6-alpine\n    ports: ["15432:5432"]\n')), "exposes DB/cache port (15432:5432)"),
+        ("neg_prod_db_non_db_port", check(env, dev, prod.replace("postgres:16.6-alpine\n", 'postgres:16.6-alpine\n    ports: ["8080:8080"]\n')), "must not declare ports"),
         ("neg_dev_bare_port", check(env, dev.replace("127.0.0.1:5432:5432", "5432:5432"), prod), "must start with 127.0.0.1:"),
+        ("neg_dev_same_indent_port", check(env, dev.replace('      - "127.0.0.1:5432:5432"', '    - "5432:5432"'), prod), "must start with 127.0.0.1:"),
         ("neg_dev_0000_port", check(env, dev.replace("127.0.0.1:5432:5432", "0.0.0.0:5432:5432"), prod), "must start with 127.0.0.1:"),
         ("neg_env_secret", check(env + "LEAK=sk-live-1234567890abcdef\n", dev, prod), "hardcoded secret pattern"),
         ("neg_quoted_list_pw", check(env, dev.replace("POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}", '- "POSTGRES_PASSWORD=changeme123"'), prod), "uses literal value"),
@@ -217,6 +237,10 @@ def run_self_tests() -> int:
         ("neg_latest_tag", check(env, dev.replace("postgres:16.6-alpine", "postgres:latest"), prod), ":latest image tag is forbidden"),
     ]
     failures = 0
+    for name, ok in unit_checks:
+        print(f"[self-test] {'PASS' if ok else 'FAIL'}: {name}")
+        if not ok:
+            failures += 1
     for name, errs, expected_sub in cases:
         ok = (len(errs) == 0) if expected_sub is None else any(expected_sub in e for e in errs)
         print(f"[self-test] {'PASS' if ok else 'FAIL'}: {name} (errors={len(errs)})")
