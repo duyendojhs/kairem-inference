@@ -269,3 +269,53 @@ fn sse_negative_security_cases_fail_closed() {
         );
     }
 }
+
+#[test]
+fn anthropic_wire_has_ordered_blocks_and_one_message_stop() {
+    // Handwritten upstream frames, independent of the codecs under test.
+    let wire = concat!(
+        "data: {\"id\":\"m\",\"model\":\"test\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let mut stream =
+        StreamTranslator::new(GatewayRoute::direct(Dialect::OpenAi, Dialect::Anthropic));
+    let mut out = Vec::new();
+    for byte in wire.as_bytes().chunks(1) {
+        out.extend_from_slice(&stream.feed(byte).unwrap());
+    }
+    out.extend(stream.finish().unwrap());
+    assert!(stream.finish().unwrap().is_empty());
+    let frames = decode_sse_bytewise_with_empty(&out).unwrap();
+    let names: Vec<_> = frames
+        .iter()
+        .map(|frame| frame.event.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+        ]
+    );
+    for frame in &frames[1..4] {
+        assert!(frame.data.contains(r#""index":0"#));
+    }
+    for frame in &frames[4..8] {
+        assert!(frame.data.contains(r#""index":1"#));
+    }
+    assert!(frames[8].data.contains(r#""stop_reason":"end_turn""#));
+    assert!(frames[8].data.contains(r#""output_tokens":2"#));
+}
