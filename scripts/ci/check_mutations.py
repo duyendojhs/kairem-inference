@@ -23,6 +23,7 @@ DEFAULT_TARGETS = (
     "check_ci_gate_logic.py",
     "verify_compose_env.py",
     "check_pr_hygiene.py",
+    "check_rust_boundaries.py",
 )
 SKIP_FUNCS = frozenset({"run_self_tests", "main"})
 CMP_SWAPS: dict[type[ast.cmpop], tuple[type[ast.cmpop], str]] = {

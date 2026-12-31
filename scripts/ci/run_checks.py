@@ -19,6 +19,7 @@ SELF_TEST_SCRIPTS = (
     "verify_compose_env.py",
     "check_mutations.py",
     "check_pr_hygiene.py",
+    "check_rust_boundaries.py",
 )
 GOVERNANCE_LIVE_SCRIPTS = (
     "check_governance.py", "check_invariants.py", "check_action_shas.py",
