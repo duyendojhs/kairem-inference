@@ -1,0 +1,16 @@
+# Pinned Linux (ubuntu-latest, Python 3.12) SHA-256 lockfile for CI quality gates.
+# Installed via:
+#   python -m pip install --no-cache-dir --no-deps --require-hashes -r .github/requirements-ci-quality.txt
+ruff==0.17.8 \
+    --hash=sha256:c7bd5ecaa7d7546b337e0219be60a935b1bb9ef390fa337c7879b691bc022824 \
+    --hash=sha256:587f1062e2ad0edcee1531ec91658b4fc2380c3773c7ea94db4a4d9348002efe \
+    --hash=sha256:7e7c2dfccb55165da4030be2bef959aaf5e5d80aa8b4e47c6d37089ef3fcf909 \
+    --hash=sha256:fa99ad7d33d49ef792889959f9916ca37cf4ad87f5b796a36ab0dbd3c31c1e40 \
+    --hash=sha256:8e95a0096bebf3ac5d6eb70e10ec8c72be80d33591d6edd1c5c6bc999650f248
+coverage==7.18.1 \
+    --hash=sha256:a7932ac79214a137152d1512cf39c428d84be0c9310bbef7a1f9e52a4a05d049 \
+    --hash=sha256:2360cbb220e34c9fb07345e4b16c0dc56d154ae0948c90e2cbaf80ef8c58c093 \
+    --hash=sha256:202e9f2be083bc29175bca5370d1fe128cd2afcab5d55c494ed373162fc5f65c \
+    --hash=sha256:2bd646709b95565e99e3b0145a40a8484843e6a010cfc7f6a688126e197cfdad \
+    --hash=sha256:486a562b751ef2c6126841d18bfdea0b74ad499ddebf2ed9b0ed229102f85610 \
+    --hash=sha256:27d352937b4b1de611490c8f40576798ca006c8838a7e322d6dd3c03519f6139
