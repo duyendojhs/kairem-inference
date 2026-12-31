@@ -1,0 +1,271 @@
+//! Invariant I-07: 1-byte SSE chunking, mixed line endings, multi-byte UTF-8
+//! safety, and fail-closed SSE security validation across codecs and pipeline.
+
+#![forbid(unsafe_code)]
+
+use std::borrow::Cow;
+
+use kairem_gateway::pipeline::{GatewayRoute, StreamTranslator, codec_for};
+use kairem_ir::{Dialect, FinishReason, ProtocolCodec, StreamEvent, Usage};
+use kairem_sse::{FrameTap, SseDecoder, SseError, SseEvent, encode_sse_event};
+
+fn decode_sse_bytewise_with_empty(wire: &[u8]) -> Result<Vec<SseEvent>, SseError> {
+    let mut decoder = SseDecoder::new();
+    let mut out = decoder.feed(b"")?;
+    for byte in wire.chunks(1) {
+        out.extend(decoder.feed(byte)?);
+        out.extend(decoder.feed(b"")?);
+    }
+    if let Some(tail) = decoder.finish()? {
+        out.push(tail);
+    }
+    Ok(out)
+}
+
+#[test]
+fn frame_tap_and_sse_decoder_preserve_multibyte_utf8_and_mixed_endings_at_one_byte_splits() {
+    // 1-byte ASCII, 2-byte accented, 3-byte Vietnamese/CJK, 4-byte emoji with \n, \r, \r\n.
+    let wire = concat!(
+        ": keepalive comment\n",
+        "event: delta\r\n",
+        "id: evt-utf8-1\r",
+        "retry: 1500\n",
+        "data: Café résumé naïve\r\n",
+        "data: Tiếng Việt 中文 🌊🚀\n",
+        "\r\n",
+        "event: cr_only\r",
+        "data: Tiếng Việt 中文\r",
+        "data: 🌊🚀\r\r",
+        "data: mixed-crlf-lf 🌊\r\n\n",
+        "data: trailing-eof-no-blank-line Tiếng Việt 中文 🌊🚀"
+    )
+    .as_bytes();
+
+    // FrameTap whole-buffer vs 1-byte chunks with interleaved empty chunks.
+    let mut whole_tap = FrameTap::new();
+    let whole_count = whole_tap.observe(wire);
+    assert_eq!(whole_count, 3);
+
+    let mut byte_tap = FrameTap::new();
+    let mut byte_count = byte_tap.observe(b"");
+    for byte in wire.chunks(1) {
+        byte_count += byte_tap.observe(byte);
+        byte_count += byte_tap.observe(b"");
+    }
+    assert_eq!(byte_count, whole_count);
+    assert_eq!(byte_tap, whole_tap);
+
+    // SseDecoder whole-buffer vs 1-byte chunks with interleaved empty chunks.
+    let mut whole_dec = SseDecoder::new();
+    let mut whole_events = whole_dec.feed(wire).expect("whole feed");
+    if let Some(tail) = whole_dec.finish().expect("whole finish") {
+        whole_events.push(tail);
+    }
+
+    let byte_events = decode_sse_bytewise_with_empty(wire).expect("1-byte decode");
+    assert_eq!(byte_events, whole_events);
+    assert_eq!(
+        byte_events,
+        vec![
+            SseEvent {
+                event: Some(String::from("delta")),
+                data: String::from("Café résumé naïve\nTiếng Việt 中文 🌊🚀"),
+                id: Some(String::from("evt-utf8-1")),
+                retry: Some(1500),
+            },
+            SseEvent {
+                event: Some(String::from("cr_only")),
+                data: String::from("Tiếng Việt 中文\n🌊🚀"),
+                id: None,
+                retry: None,
+            },
+            SseEvent {
+                event: None,
+                data: String::from("mixed-crlf-lf 🌊"),
+                id: None,
+                retry: None,
+            },
+            SseEvent {
+                event: None,
+                data: String::from("trailing-eof-no-blank-line Tiếng Việt 中文 🌊🚀"),
+                id: None,
+                retry: None,
+            },
+        ]
+    );
+
+    // encode_sse_event round-trips multi-byte UTF-8 and normalizes embedded \r\n / \r safely.
+    let multiline = "Café\r\nTiếng Việt 中文\r🌊🚀\nend";
+    let encoded = encode_sse_event(Some("utf8_event"), multiline).expect("encode sse");
+    assert!(
+        !encoded.contains(&b'\r'),
+        "encoded SSE frame must never emit bare CR"
+    );
+    let round_tripped = decode_sse_bytewise_with_empty(&encoded).expect("round trip 1-byte");
+    assert_eq!(
+        round_tripped,
+        vec![SseEvent {
+            event: Some(String::from("utf8_event")),
+            data: String::from("Café\nTiếng Việt 中文\n🌊🚀\nend"),
+            id: None,
+            retry: None,
+        }]
+    );
+}
+
+#[test]
+fn stream_translator_one_byte_chunks_preserve_utf8_and_rich_events_across_dialects() {
+    let pairs = [
+        (Dialect::OpenAi, Dialect::Anthropic, "\r\n"),
+        (Dialect::Anthropic, Dialect::Gemini, "\r"),
+        (Dialect::Gemini, Dialect::Ollama, "\n"),
+        (Dialect::Ollama, Dialect::OpenAi, "\r\n"),
+    ];
+
+    let expected = vec![
+        StreamEvent::MessageStart {
+            id: String::from("msg_utf8_01"),
+            model: String::from("kairem-utf8-v1"),
+        },
+        StreamEvent::ThinkingDelta {
+            text: String::from("Suy luận Tiếng Việt 中文 🌊"),
+            signature: None,
+        },
+        StreamEvent::TextDelta {
+            text: String::from("Café naïve Tiếng Việt 中文 🌊🚀"),
+        },
+        StreamEvent::ToolCallStart {
+            index: 0,
+            id: String::from("call_utf8_1"),
+            name: String::from("translate_text"),
+        },
+        StreamEvent::ToolCallDelta {
+            index: 0,
+            arguments_delta: String::from(r#"{"text":"Tiếng Việt 中文 🌊🚀"}"#),
+        },
+        StreamEvent::Usage {
+            usage: Usage {
+                prompt_tokens: 24,
+                completion_tokens: 13,
+                total_tokens: 37,
+                reasoning_tokens: None,
+                cache_read_tokens: None,
+            },
+        },
+        StreamEvent::Done {
+            finish_reason: FinishReason::Stop,
+        },
+    ];
+
+    for (ingress, egress, line_ending) in pairs {
+        let in_codec = codec_for(ingress);
+        let mut ingress_wire = Vec::new();
+        for ev in &expected {
+            for (name, data) in in_codec.encode_stream_event(ev).expect("encode ingress") {
+                let raw = encode_sse_event(name, &data).expect("encode sse");
+                let text = std::str::from_utf8(&raw).expect("valid utf8 wire");
+                ingress_wire.extend_from_slice(text.replace('\n', line_ending).as_bytes());
+            }
+        }
+        // Strip final blank-line terminator to exercise EOF flush in StreamTranslator::finish().
+        let double_sep = format!("{line_ending}{line_ending}");
+        let trimmed = ingress_wire
+            .strip_suffix(double_sep.as_bytes())
+            .expect("wire ends with blank line");
+
+        let mut translator = StreamTranslator::new(GatewayRoute::direct(ingress, egress));
+        assert!(!translator.is_fast_path());
+
+        let mut egress_wire = Vec::new();
+        egress_wire.extend_from_slice(&translator.feed(b"").expect("empty prefix"));
+        for byte in trimmed.chunks(1) {
+            let chunk = translator.feed(byte).expect("1-byte translate feed");
+            assert!(matches!(chunk, Cow::Owned(_)));
+            egress_wire.extend_from_slice(&chunk);
+            egress_wire.extend_from_slice(&translator.feed(b"").expect("empty interleave"));
+        }
+        egress_wire.extend_from_slice(&translator.finish().expect("finish flush"));
+        assert_eq!(translator.observed_frames(), expected.len());
+
+        let out_codec = codec_for(egress);
+        let frames = decode_sse_bytewise_with_empty(&egress_wire).expect("decode egress 1-byte");
+        let mut decoded = Vec::new();
+        for frame in &frames {
+            decoded.extend(
+                out_codec
+                    .decode_stream_event(frame.event.as_deref(), frame.data.as_bytes())
+                    .expect("decode egress canonical events"),
+            );
+        }
+
+        assert_eq!(
+            decoded, expected,
+            "1-byte streaming mismatch on {ingress:?} -> {egress:?} (eol={line_ending:?})"
+        );
+    }
+}
+
+#[test]
+fn sse_negative_security_cases_fail_closed() {
+    // Invalid UTF-8 across data, event, id, retry, and truncated 4-byte emoji at EOF.
+    let invalid_utf8_cases: &[(&str, &[u8])] = &[
+        ("invalid_data_byte", b"data: valid-\xff-tail\n\n"),
+        ("invalid_event_byte", b"event: bad-\xfe\ndata: ok\n\n"),
+        ("invalid_id_byte", b"id: \x80\ndata: ok\n\n"),
+        ("invalid_retry_byte", b"retry: \xc0\xaf\ndata: ok\n\n"),
+        ("truncated_4byte_emoji_eof", b"data: \xf0\x9f\x8c"),
+    ];
+
+    for &(label, wire) in invalid_utf8_cases {
+        let err = decode_sse_bytewise_with_empty(wire)
+            .expect_err("invalid UTF-8 must be rejected fail-closed");
+        assert_eq!(
+            err,
+            SseError::InvalidUtf8,
+            "expected InvalidUtf8 on {label}"
+        );
+    }
+
+    // Oversized single-line frame rejected fail-closed at 1-byte granularity.
+    let mut dec = SseDecoder::with_max_frame_bytes(12);
+    let mut saw_limit = None;
+    for byte in b"data: 0123456789abcdef\n\n".chunks(1) {
+        match dec.feed(byte) {
+            Ok(_) => {}
+            Err(err) => {
+                saw_limit = Some(err);
+                break;
+            }
+        }
+    }
+    assert_eq!(saw_limit, Some(SseError::FrameTooLarge { limit: 12 }));
+
+    // Oversized multi-line frame rejected fail-closed at 1-byte granularity.
+    let mut dec_multi = SseDecoder::with_max_frame_bytes(16);
+    let mut saw_multi_limit = None;
+    for byte in b"data: 1234\ndata: 5678\n\n".chunks(1) {
+        match dec_multi.feed(byte) {
+            Ok(_) => {}
+            Err(err) => {
+                saw_multi_limit = Some(err);
+                break;
+            }
+        }
+    }
+    assert_eq!(saw_multi_limit, Some(SseError::FrameTooLarge { limit: 16 }));
+
+    // CR/LF in SSE event name rejected to prevent header/frame injection.
+    for bad_name in [
+        "delta\ninjected",
+        "delta\rinjected",
+        "delta\r\ninjected",
+        "\n",
+        "\r",
+    ] {
+        assert_eq!(
+            encode_sse_event(Some(bad_name), "safe"),
+            Err(SseError::InvalidEventName),
+            "CR/LF event name must be rejected: {bad_name:?}"
+        );
+    }
+}
