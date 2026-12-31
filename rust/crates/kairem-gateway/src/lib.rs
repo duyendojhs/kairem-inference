@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dispatch;
+pub mod transport;
 
 use http::Request;
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
