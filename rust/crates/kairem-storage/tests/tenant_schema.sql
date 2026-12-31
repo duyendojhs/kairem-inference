@@ -17,9 +17,51 @@ DECLARE
     tenant_a constant uuid := '00000000-0000-0000-0000-000000000001';
     tenant_b constant uuid := '00000000-0000-0000-0000-000000000002';
     shared_id constant uuid := '00000000-0000-0000-0000-000000000003';
+    auth_tenant_id uuid;
+    auth_principal_id uuid;
 BEGIN
-    IF EXISTS (SELECT FROM kairem.tenants) THEN
+    IF (
+        SELECT count(*)
+        FROM pg_class AS c
+        JOIN pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'kairem'
+          AND c.relname IN ('tenants', 'memberships', 'gateway_keys', 'byok_keys')
+          AND c.relrowsecurity
+          AND c.relforcerowsecurity
+    ) <> 4 THEN
+        RAISE EXCEPTION 'FORCE ROW LEVEL SECURITY missing on tenant tables';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_indexes
+        WHERE schemaname = 'kairem'
+          AND tablename = 'byok_keys'
+          AND indexname = 'idx_byok_keys_active_provider'
+          AND indexdef LIKE '%(tenant_id, provider_id)%'
+          AND indexdef LIKE '%WHERE (revoked_at IS NULL)%'
+    ) THEN
+        RAISE EXCEPTION 'active BYOK partial index missing or malformed';
+    END IF;
+    IF has_function_privilege('public', 'kairem.authenticate_gateway_key(bytea)', 'EXECUTE') THEN
+        RAISE EXCEPTION 'PUBLIC must not have EXECUTE on authenticate_gateway_key';
+    END IF;
+    IF EXISTS (SELECT FROM kairem.tenants)
+        OR EXISTS (SELECT FROM kairem.gateway_keys)
+    THEN
         RAISE EXCEPTION 'tenant access without a verified context';
+    END IF;
+
+    SELECT auth.tenant_id, auth.principal_id
+    INTO auth_tenant_id, auth_principal_id
+    FROM kairem.authenticate_gateway_key(sha256(uuid_send(tenant_a))) AS auth;
+    IF auth_tenant_id IS DISTINCT FROM tenant_a OR auth_principal_id IS DISTINCT FROM tenant_a THEN
+        RAISE EXCEPTION 'authenticate_gateway_key did not resolve active key';
+    END IF;
+    IF EXISTS (SELECT FROM kairem.authenticate_gateway_key(sha256('unknown-key'::bytea)))
+        OR EXISTS (SELECT FROM kairem.authenticate_gateway_key('short'::bytea))
+        OR EXISTS (SELECT FROM kairem.authenticate_gateway_key(NULL::bytea))
+    THEN
+        RAISE EXCEPTION 'authenticate_gateway_key matched invalid or unknown digest';
     END IF;
     PERFORM set_config('kairem.tenant_id', tenant_a::text, true);
     IF (SELECT count(*) FROM kairem.tenants) <> 1
@@ -69,6 +111,21 @@ BEGIN
     PERFORM set_config('kairem.tenant_id', tenant_b::text, true);
     IF EXISTS (SELECT FROM kairem.byok_keys) THEN
         RAISE EXCEPTION 'cross-tenant BYOK visibility';
+    END IF;
+
+    PERFORM set_config('kairem.tenant_id', tenant_a::text, true);
+    UPDATE kairem.gateway_keys
+    SET revoked_at = now()
+    WHERE tenant_id = tenant_a AND key_id = shared_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'expected tenant_a gateway key update to succeed';
+    END IF;
+    PERFORM set_config('kairem.tenant_id', '', true);
+    IF EXISTS (SELECT FROM kairem.gateway_keys) THEN
+        RAISE EXCEPTION 'gateway_keys readable after clearing tenant context';
+    END IF;
+    IF EXISTS (SELECT FROM kairem.authenticate_gateway_key(sha256(uuid_send(tenant_a)))) THEN
+        RAISE EXCEPTION 'revoked gateway key still authenticated';
     END IF;
 END $$;
 ROLLBACK;
