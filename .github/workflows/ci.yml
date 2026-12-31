@@ -270,6 +270,29 @@ jobs:
           cargo deny --locked check bans sources
           cargo nextest run --workspace --locked --profile ci --config-file ../.github/nextest.toml --no-tests fail
           python ../scripts/ci/check_no_skips.py --junit target/nextest/ci/junit.xml
+      - name: Prepare PostgreSQL 16 migration tools
+        if: runner.os == 'Linux'
+        run: |
+          cargo install sqlx-cli --version 0.8.6 --locked --debug --no-default-features --features postgres,rustls
+      - name: Verify migrations and tenant access on an empty database
+        if: runner.os == 'Linux'
+        run: |
+          export POSTGRES_PASSWORD
+          POSTGRES_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          db=$(docker run -d --rm -e POSTGRES_PASSWORD -p 127.0.0.1::5432 \
+            --health-cmd 'pg_isready -h 127.0.0.1 -U postgres' --health-interval 1s --health-retries 30 \
+            postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93)
+          trap 'docker stop "$db" >/dev/null' EXIT
+          for _ in {1..30}; do
+            if [[ $(docker inspect -f '{{.State.Health.Status}}' "$db") == healthy ]]; then break; fi
+            sleep 1
+          done
+          export DATABASE_URL
+          DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@$(docker port "$db" 5432/tcp)/postgres"
+          sqlx migrate run
+          sqlx migrate run
+          docker exec -i "$db" psql -X -U postgres -v ON_ERROR_STOP=1 < crates/kairem-storage/tests/tenant_schema.sql
 
   ci-gate:
     name: CI Gate
