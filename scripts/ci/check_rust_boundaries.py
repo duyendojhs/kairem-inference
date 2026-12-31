@@ -20,8 +20,14 @@ ALLOWED = {
                                "kairem-storage", "kairem-security", "kairem-sse"},
     "kairem-node": CORE | {"kairem-proto-openai", "kairem-proto-ollama"},
 }
-NETWORK = {"reqwest", "hyper", "axum", "ureq", "socket2", "actix-web", "surf"}
-DATABASE = {"sqlx", "sqlx-core", "redis", "postgres", "tokio-postgres", "diesel", "rusqlite"}
+NETWORK = {
+    "reqwest", "hyper", "axum", "ureq", "socket2", "actix-web", "surf",
+    "tungstenite", "tokio-tungstenite", "async-tungstenite",
+}
+DATABASE = {
+    "sqlx", "sqlx-core", "redis", "postgres", "tokio-postgres", "diesel", "rusqlite",
+    "mysql", "mysql_async",
+}
 
 
 def check_graph(metadata: dict) -> list[str]:
@@ -29,6 +35,9 @@ def check_graph(metadata: dict) -> list[str]:
     graph = {node["id"]: node["dependencies"] for node in metadata["resolve"]["nodes"]}
     members = set(metadata["workspace_members"])
     errors = [f"missing core crate: {name}" for name in CORE - {names[key] for key in members}]
+    for package_id, name in names.items():
+        if name.startswith("kairem-") and package_id not in members:
+            errors.append(f"non-member Kairem package: {package_id}")
     for key in members:
         source = names[key]
         if source == "kairem-invariant-tests":
@@ -66,6 +75,9 @@ def self_test() -> int:
         ("cycle", {"kairem-ir": ["kairem-sse"], "kairem-sse": ["kairem-ir"]}, "cannot depend"),
         ("indirect", {"kairem-ir": ["helper"], "helper": ["reqwest"]}, "network crate reqwest"),
         ("driver", {"kairem-sse": ["helper"], "helper": ["redis"]}, "database driver redis"),
+        ("websocket", {"kairem-ir": ["helper"], "helper": ["tungstenite"]}, "network crate tungstenite"),
+        ("mysql", {"kairem-sse": ["helper"], "helper": ["mysql"]}, "database driver mysql"),
+        ("excluded", {"kairem-ir": ["kairem-storage"]}, "non-member Kairem package: kairem-storage@1"),
         ("node", {"kairem-node": ["kairem-storage"]}, "cannot depend on kairem-storage"),
         ("unknown", {"kairem-extra": []}, "unknown workspace crate"),
         ("missing", {}, "missing core crate"),
@@ -74,9 +86,12 @@ def self_test() -> int:
         crates = set(edges).union(*edges.values())
         if label != "missing":
             crates.update(CORE)
+        members = {c + "@1" for c in crates if c.startswith("kairem-")}
+        if label == "excluded":
+            members.remove("kairem-storage@1")
         metadata = {
             "packages": [{"name": c, "id": c + "@1"} for c in crates],
-            "workspace_members": [c + "@1" for c in crates if c.startswith("kairem-")],
+            "workspace_members": sorted(members),
             "resolve": {"nodes": [
                 {"id": c + "@1", "dependencies": [d + "@1" for d in edges.get(c, [])]}
                 for c in crates
