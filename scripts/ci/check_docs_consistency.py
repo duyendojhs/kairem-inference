@@ -77,8 +77,9 @@ def check_repo(root: Path) -> list[str]:
 
 
 def run_self_tests() -> int:
-    def run_case(adr1_inv: str = "I-01", skill_fm: str = 'name: demo\ndescription: "Valid: ok"', skill_body: str = "Use I-01.\n",
-                 org_txt: str = "`kairem-ir`\n", own_txt: str = '{"paths":["rust/crates/kairem-ir/**"]}\n', drop_trace_adr: bool = False) -> list[str]:
+    def run_case(adr1_inv: str = "I-01", skill_fm: str = '# header comment\n\nname: demo\ndescription: "Valid: ok"', skill_body: str = "Use I-01.\n",
+                 org_txt: str = "`kairem-ir`\n", own_txt: str = '{"paths":["rust/crates/kairem-ir/**"]}\n', drop_trace_adr: bool = False,
+                 raw_skill: str | None = None) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             r = Path(tmp)
             for d in ("docs/adr", "docs/02-architecture", ".ai/workflows", ".ai/skills/demo"): (r / d).mkdir(parents=True)
@@ -95,7 +96,7 @@ def run_self_tests() -> int:
             (r / "docs/adr/README.md").write_text("\n".join(rows), encoding="utf-8")
             t_adrs = [f"ADR-{n:03d}" for n in range(1, 12 if drop_trace_adr else 13)]
             (r / "docs/traceability.md").write_text(" ".join(t_adrs + invs), encoding="utf-8")
-            (r / ".ai/skills/demo/SKILL.md").write_text(f"---\n{skill_fm}\n---\n{skill_body}", encoding="utf-8")
+            (r / ".ai/skills/demo/SKILL.md").write_text(raw_skill if raw_skill is not None else f"---\n{skill_fm}\n---\n{skill_body}", encoding="utf-8")
             return check_repo(r)
 
     cases = [
@@ -108,6 +109,8 @@ def run_self_tests() -> int:
         ("neg_bad_skill_yaml", run_case(skill_fm="name: demo\ndescription: unquoted: colon"), "unquoted ': ' in YAML scalar"),
         ("neg_dup_skill_key", run_case(skill_fm='name: demo\nname: dup\ndescription: "ok"'), "duplicate frontmatter key 'name'"),
         ("neg_unclosed_skill_quote", run_case(skill_fm='name: demo\ndescription: "unclosed'), "unclosed quote in frontmatter key 'description'"),
+        ("neg_single_quote_char", run_case(skill_fm='name: demo\ndescription: "'), "unclosed quote in frontmatter key 'description'"),
+        ("neg_empty_skill_file", run_case(raw_skill=""), "missing opening '---' YAML frontmatter"),
     ]
     res = [(n, (not e) if x is None else any(x in m for m in e), len(e)) for n, e, x in cases]
     for n, ok, cnt in res: print(f"[self-test] {'PASS' if ok else 'FAIL'}: {n} (errors={cnt})")

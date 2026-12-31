@@ -100,13 +100,15 @@ def run_self_tests() -> int:
             return check_git_range(r, rev)
 
     cases = [
-        ("pos_single_owner", run_case(), None),
+        ("pos_single_owner", run_case(extra={".ai/ignore.bin": "@outsider\n"}), None),
         ("pos_md_inline_code_tag", run_case(doc="Avoid `@v4` or `@vN` tags; owner @duyendojhs.\n"), None),
         ("pos_github_merge_committer", run_git_case("duyendojhs", "90566863+duyendojhs@users.noreply.github.com", "GitHub", "noreply@github.com"), None),
         ("pos_dependabot_commit_author", run_git_case("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com", "GitHub", "noreply@github.com"), None),
         ("neg_foreign_codeowner", run_case(co="* @duyendojhs @outsider\n"), "unauthorized CODEOWNERS handle: @outsider"),
         ("neg_empty_codeowners", run_case(co="# only comment\n"), "empty CODEOWNERS"),
         ("neg_doc_handle_punct", run_case(doc="Owner: @outsider.\n"), "unauthorized handle @outsider"),
+        ("neg_doc_handle_after_fence", run_case(doc="```py\n@pytest.fixture\n```\nOwner: @outsider\n"), "unauthorized handle @outsider"),
+        ("neg_yaml_tilde_not_fence", run_case(extra={".github/w.yml": "~~~\nowner: @outsider\n"}), "unauthorized handle @outsider"),
         ("neg_doc_unauthorized_email", run_case(extra={".ai/skills/s/SKILL.md": "Mail outsider@evil.com.\n"}), "unauthorized email outsider@evil.com"),
         ("neg_ai_workflow_handle", run_case(extra={".ai/workflows/w.md": "Reviewer: @outsider\n"}), "unauthorized handle @outsider"),
         ("neg_ai_skill_handle", run_case(extra={".ai/skills/s/SKILL.md": "Contact @outsider.\n"}), "unauthorized handle @outsider"),

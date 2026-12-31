@@ -56,10 +56,11 @@ def check_repo(root: Path) -> list[str]:
 
 
 def run_self_tests() -> int:
-    def run_case(raw_json: str, mk_files: tuple[str, ...] = ("scripts/v.py",)) -> list[str]:
+    def run_case(raw_json: str, mk_files: tuple[str, ...] = ("scripts/v.py",), mk_contract: bool = True) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root / "docs/04-quality").mkdir(parents=True)
-            (root / "docs/BUILD-CONTRACT.md").write_text(" ".join(f"I-{n:02d}" for n in range(1, 20)), encoding="utf-8")
+            if mk_contract:
+                (root / "docs/BUILD-CONTRACT.md").write_text(" ".join(f"I-{n:02d}" for n in range(1, 20)), encoding="utf-8")
             (root / "docs/04-quality/invariant-matrix.json").write_text(raw_json, encoding="utf-8")
             for rel in mk_files:
                 v = root / rel; v.parent.mkdir(parents=True, exist_ok=True); v.write_text("pass\n", encoding="utf-8")
@@ -77,14 +78,18 @@ def run_self_tests() -> int:
     drop = lambda idx, key: [({k: v for k, v in x.items() if k != key} if i == idx else x) for i, x in enumerate(base)]
     cases = [
         ("pos_bijection", run_case(dump(base)), None),
+        ("neg_missing_contract", run_case(dump(base), mk_contract=False), "missing docs"),
         ("neg_missing_i19", run_case(dump(base[:-1])), "missing from matrix: I-19"),
         ("neg_broken_verifier", run_case(dump(base), mk_files=()), "missing active verifier: scripts/v.py"),
         ("neg_dup_json_key", run_case('{"owner":"@duyendojhs","owner":"@duyendojhs","invariants":[]}'), "duplicate JSON key"),
         ("neg_empty_title", run_case(dump(rep(0, {"title": "  "}))), "empty title"),
+        ("neg_active_selftest_false", run_case(dump(rep(13, {"self_test": False}))), "invalid self_test"),
+        ("neg_blank_verifier", run_case(dump(rep(0, {"verifier": ["   "]}))), "invalid verifier field"),
         ("neg_unknown_i99", run_case(dump(base + [{**base[0], "id": "I-99"}])), "unknown invariant in matrix: I-99"),
         ("neg_path_traversal", run_case(dump(rep(0, {"verifier": "../outside"}))), "unsafe verifier path: ../outside"),
         ("neg_missing_coverage", run_case(dump(drop(13, "coverage"))), "active invariant missing valid coverage"),
         ("neg_partial_empty_pending", run_case(dump(rep(14, {"pending_parts": []}))), "partial coverage requires non-empty pending_parts"),
+        ("neg_partial_blank_pending", run_case(dump(rep(14, {"pending_parts": ["   "]}))), "partial coverage requires non-empty pending_parts"),
         ("neg_full_with_pending", run_case(dump(rep(13, {"pending_parts": ["stale"]}))), "full coverage forbids non-empty pending_parts"),
         ("neg_planned_verifier_exists", run_case(dump(base), mk_files=("scripts/v.py", "rust/t01.rs")), "planned verifier already exists on disk"),
     ]

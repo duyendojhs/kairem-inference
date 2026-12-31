@@ -131,42 +131,65 @@ def check_repo(root: Path, role: str | None = None, files: list[str] | None = No
 def run_self_tests() -> int:
     def mk_own(extra_w0: list[str] | None = None, w1_paths: list[str] | None = None, shared: list[str] | None = None,
                blank_id: bool = False, workers: list[dict] | None = None, sups: list[dict] | None = None,
-               w0_lead: str = "l-0", total_roles: int | None = None) -> dict:
+               leads: list[dict] | None = None, w0_lead: str = "l-0", total_roles: object = None) -> dict:
         ws = workers if workers is not None else [
             {"id": "wrk-0", "lead": w0_lead, "paths": ["rust/crates/kairem-ir/**", "docs/*.md"] + (extra_w0 or [])},
             {"id": "  " if blank_id else "wrk-1", "lead": "l-0", "paths": w1_paths if w1_paths is not None else ["rust/crates/kairem-gateway/**", "docs/adr/**"]},
         ]
         own: dict[str, object] = {
             "owner": "@duyendojhs", "shared_chore_paths": shared if shared is not None else ["Cargo.toml"],
-            "director": {"id": "dir-1"}, "team_leads": [{"id": "l-0"}],
-            "workers": ws, "supervisors": sups if sups is not None else [{"id": "s-0"}, {"id": "s-1"}],
+            "director": {"id": "dir-1"}, "team_leads": leads if leads is not None else [{"id": "l-0"}],
+            "workers": ws, "supervisors": sups if sups is not None else [{"id": "s-0"}],
         }
         if total_roles is not None: own["total_roles"] = total_roles
         return own
 
-    def run_case(own: dict, arch: str = "`kairem-ir` `kairem-gateway`\n", role: str | None = None, files: list[str] | None = None) -> list[str]:
+    def run_case(own: dict, arch: str = "`kairem-ir` `kairem-gateway`\n", role: str | None = None,
+                 files: list[str] | None = None, mk_arch: bool = True) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             r = Path(tmp); (r / ".ai").mkdir(); (r / "docs/02-architecture").mkdir(parents=True)
             (r / ".ai/ownership.json").write_text(json.dumps(own), encoding="utf-8")
-            (r / "docs/02-architecture/architecture.md").write_text(arch, encoding="utf-8")
+            if mk_arch: (r / "docs/02-architecture/architecture.md").write_text(arch, encoding="utf-8")
             return check_repo(r, role=role, files=files)
 
-    seg_ok = [] if (not _match_pattern("docs/adr/a.md", "docs/*.md") and _patterns_overlap("scripts/a*.py", "scripts/*b.py")) else ["segment glob bug"]
+    glob_checks = (
+        not _match_pattern("docs/adr/a.md", "docs/*.md")
+        and _match_pattern("docs/a.md", "docs/a.md")
+        and not _match_pattern("docs/a.md/x", "docs/a.md")
+        and not _match_pattern("docs", "docs/a.md")
+        and _match_pattern("rust/Cargo.toml", "rust/**/Cargo.toml")
+        and _match_pattern("rust/a/b/Cargo.toml", "rust/**/Cargo.toml")
+        and _patterns_overlap("scripts/a*.py", "scripts/*b.py")
+        and _patterns_overlap("rust/**/Cargo.toml", "rust/crates/kairem-ir/**")
+        and _patterns_overlap("rust/crates/kairem-ir/**", "rust/**/Cargo.toml")
+        and not _patterns_overlap("docs/a", "docs/a/b")
+        and not _patterns_overlap("docs/a/b", "docs/a")
+        and _segs_overlap("ab.py", "a*b.py")
+        and not _segs_overlap("a", "b*")
+    )
+    seg_ok = [] if glob_checks else ["segment glob bug"]
+    one_wrk = mk_own(workers=[{"id": "wrk-0", "lead": "l-0", "paths": ["rust/crates/kairem-ir/**"]}], total_roles=4)
     cases = [
-        ("pos_dynamic_6role_no_total", run_case(mk_own(), role="wrk-0", files=["rust/crates/kairem-ir/src/lib.rs"]) + seg_ok, None),
+        ("pos_dynamic_5role_no_total", run_case(mk_own(), role="wrk-0", files=["rust/crates/kairem-ir/src/lib.rs"]) + seg_ok, None),
+        ("pos_single_worker_valid_total", run_case(one_wrk, arch="`kairem-ir`\n"), None),
+        ("neg_missing_arch", run_case(mk_own(), mk_arch=False), "missing docs"),
         ("neg_overlap_paths", run_case(mk_own(extra_w0=["docs/**"])), "overlapping path ownership"),
         ("neg_shared_chore_overlap", run_case(mk_own(shared=["docs/adr/foo.md"])), "overlapping path ownership: shared_chore_paths"),
         ("neg_midpath_glob_overlap", run_case(mk_own(w1_paths=["rust/crates/kairem-gateway/**", "rust/**/Cargo.toml"])), "overlapping path ownership"),
+        ("neg_blank_worker_path", run_case(mk_own(extra_w0=["   "])), "unsafe path pattern"),
+        ("neg_empty_worker_paths", run_case(mk_own(w1_paths=[])), "empty paths for worker"),
         ("neg_unowned_crate", run_case(mk_own(), arch="`kairem-ir` `kairem-gateway` `kairem-extra`\n"), "unowned crate from architecture.md: kairem-extra"),
         ("neg_phantom_crate", run_case(mk_own(extra_w0=["rust/crates/kairem-ghost/**"])), "phantom crate not in architecture.md: kairem-ghost"),
         ("neg_unauthorized_file", run_case(mk_own(), role="wrk-0", files=["frontend/page.tsx"]), "unauthorized file for wrk-0: frontend/page.tsx"),
         ("neg_unknown_role", run_case(mk_own(), role="wrk-missing", files=["a.py"]), "unknown worker role: wrk-missing"),
         ("neg_blank_role_id", run_case(mk_own(blank_id=True)), "blank or non-string role ID"),
+        ("neg_blank_lead_id", run_case(mk_own(leads=[{"id": "  "}])), "blank or non-string role ID"),
         ("neg_traversal_in_files", run_case(mk_own(), role="wrk-0", files=["rust/crates/kairem-ir/../../x.rs"]), "unauthorized file for wrk-0"),
         ("neg_no_workers", run_case(mk_own(workers=[])), "at least 1 worker is required"),
         ("neg_no_supervisors", run_case(mk_own(sups=[])), "at least 1 supervisor is required"),
         ("neg_unknown_lead", run_case(mk_own(w0_lead="l-missing")), "references unknown lead: 'l-missing'"),
         ("neg_mismatched_total_roles", run_case(mk_own(total_roles=99)), "total_roles mismatch"),
+        ("neg_bool_total_roles", run_case(mk_own(total_roles=True)), "total_roles mismatch"),
     ]
     res = [(n, (not e) if x is None else any(x in m for m in e), len(e)) for n, e, x in cases]
     for n, ok, cnt in res: print(f"[self-test] {'PASS' if ok else 'FAIL'}: {n} (errors={cnt})")

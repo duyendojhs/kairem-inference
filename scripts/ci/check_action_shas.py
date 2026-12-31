@@ -26,6 +26,8 @@ def run_self_tests() -> int:
     def run_case(yml: str) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp); (p / "ci.yml").write_text(yml, encoding="utf-8")
+            (p / "notes.txt").write_text("uses: actions/checkout@v4\n", encoding="utf-8")
+            (p / "nested.yml").mkdir()
             return check_dirs([p])
 
     s40, s64 = "a" * 40, "b" * 64

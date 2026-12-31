@@ -15,13 +15,23 @@
 
 Tests themselves are continuously audited so green CI never hides broken guards:
 - **Guard `--self-test` Mandate (`I-15`):** Every script under `scripts/ci/*.py` must ship `--self-test` proving both positive and negative failure cases; executed via `scripts/verify.ps1 --all` / `scripts/verify.sh --all`.
+- **Python AST Mutation Gate (`check_mutations.py >= 80%`, Active in S0.2):** Mutates production guard logic across `scripts/ci/*.py` (`Compare`, `BoolOp`, `not`, `return`/`if` booleans) and fails CI if kill score drops below `80%` (`python scripts/ci/run_checks.py --mode mutation`).
 - **Zero Silent Skips (`I-13`):** `check_no_skips.py` statically rejects `#[ignore]`, `pytest.skip`, `xit`, `.only`, and JUnit skipped/zero-test suites (with XXE guard).
 - **Invariant Bijection (`I-14`):** `check_invariants.py` validates 1-to-1 mapping of `I-01..I-19` in `docs/04-quality/invariant-matrix.json` with zero dangling verifiers.
 - **Early Mutation Testing Gate (`cargo-mutants >= 80%`, `ADR-012`):**
   - **Starts in Sprint S1** as an early quality gate targeting **`>= 80%` mutation kill score** on **`kairem-ir`**, **`kairem-security`** (crypto/AAD/redaction/auth), and **`kairem-sse`** (1-byte SSE/NDJSON framing & UTF-8 safety) to prevent late test debt.
   - **Mandatory Release Gate (`S5`–`S6`):** Expands across critical routing/budget paths (`kairem-router`, `kairem-storage`) and blocks release if kill score drops below `80%` (`I-15`).
 
-## 3. Python Reference Oracle Protocol (`I-19`)
+## 3. Polyglot Boundary-Lint, Coverage & Mutation Matrix
+
+| Stack & Scope | Static Lint & Type Gate | Boundary & Architecture Gate | Test, Property & Coverage Gate | Mutation Gate | Activation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Python** (`scripts/ci/`, `ml/`) | `ruff`, `mypy --strict`, `bandit` (`--require-hashes`) | `import-linter` (offline ML vs runtime isolation) | `--self-test`, `pytest`, `hypothesis`, `coverage --branch >= 80%` | `scripts/ci/check_mutations.py >= 80%` | **S0.2 Active** (`scripts/ci/`); S5 (`ml/`) |
+| **Rust** (`rust/crates/*`) | `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo-deny` | `cargo metadata` / `cargo tree` acyclic 13-crate DAG + L0 zero-net/DB (`I-16`) | `cargo-nextest`, `proptest`, `cargo-fuzz` (1-byte SSE/UTF-8, IR) | `cargo-mutants >= 80%` (`kairem-ir`, `kairem-security`, `kairem-sse` -> `kairem-router`, `kairem-storage`) | **S1+** (early) / **S5–S6** (release) |
+| **Frontend** (`frontend/`) | `tsc --noEmit`, `ESLint` | `eslint-plugin-boundaries` (no direct DB/secret imports) | `Vitest`, `Playwright` E2E & a11y/60fps streaming checks | `StrykerJS` on routing/policy/auth state | **S5–S6** |
+| **Supply Chain & Release** | `actionlint`, `zizmor`, `CodeQL` | 40-char Action SHA pin (`I-16`), `check_path_ownership.py`, `check_pr_hygiene.py` | `Trivy` (FS/IaC), `Gitleaks v3`, `OpenSSF Scorecard`, `Bandit` (`--require-hashes`) | SLSA Level 3 `actions/attest-build-provenance`, `v*` Tag Protection Ruleset | **S0.1–S0.2 Active** / **S6** (release) |
+
+## 4. Python Reference Oracle Protocol (`I-19`)
 
 1. **Deterministic Corpus:** Identical request/SSE fixtures (text, tool calls, reasoning blocks, errors, 1-byte chunks) run against both `kairem-gateway` (Rust) and the Python Reference Oracle (`ml/oracle/`) behind the same local mock upstream.
 2. **Hard Pass Floors (Blocking in S5/S6):**
