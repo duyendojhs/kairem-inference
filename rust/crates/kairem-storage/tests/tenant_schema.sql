@@ -30,11 +30,21 @@ BEGIN
         FROM pg_class AS c
         JOIN pg_namespace AS n ON n.oid = c.relnamespace
         WHERE n.nspname = 'kairem'
-          AND c.relname IN ('tenants', 'memberships', 'gateway_keys', 'byok_keys', 'usage_ledger')
+          AND c.relname IN ('tenants', 'memberships', 'gateway_keys', 'byok_keys', 'usage_ledger', 'audit_chain')
           AND c.relrowsecurity
           AND c.relforcerowsecurity
-    ) <> 5 THEN
+    ) <> 6 THEN
         RAISE EXCEPTION 'FORCE ROW LEVEL SECURITY missing on tenant tables';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_indexes
+        WHERE schemaname = 'kairem'
+          AND tablename = 'audit_chain'
+          AND indexname = 'idx_audit_chain_tenant_seq'
+          AND indexdef LIKE '%(tenant_id, seq_no DESC)%'
+    ) THEN
+        RAISE EXCEPTION 'audit_chain tenant_seq index missing or malformed';
     END IF;
     IF NOT EXISTS (
         SELECT 1
@@ -63,6 +73,7 @@ BEGIN
     IF EXISTS (SELECT FROM kairem.tenants)
         OR EXISTS (SELECT FROM kairem.gateway_keys)
         OR EXISTS (SELECT FROM kairem.usage_ledger)
+        OR EXISTS (SELECT FROM kairem.audit_chain)
     THEN
         RAISE EXCEPTION 'tenant access without a verified context';
     END IF;
@@ -270,6 +281,81 @@ BEGIN
         RAISE EXCEPTION 'tenant_a usage_ledger row altered after cross-tenant collision';
     END IF;
 
+    -- Append-only global linear audit_chain across tenants (ADR-009, I-03, I-10).
+    INSERT INTO kairem.audit_chain (
+        seq_no, tenant_id, tenant_ref, principal_ref, event_kind,
+        target_id, hmac_key_version, occurred_at_ms, prev_mac, entry_mac
+    ) VALUES (
+        1, tenant_a, sha256('t-a'::bytea), sha256('p-a'::bytea), 'byok.create',
+        shared_id, 1, 1000, decode(repeat('00', 32), 'hex'), sha256('mac-1'::bytea)
+    );
+
+    -- Reject gap (seq_no = 4), wrong prev_mac, UPDATE, DELETE, and cross-tenant INSERT.
+    BEGIN
+        INSERT INTO kairem.audit_chain (
+            seq_no, tenant_id, tenant_ref, principal_ref, event_kind,
+            target_id, hmac_key_version, occurred_at_ms, prev_mac, entry_mac
+        ) VALUES (
+            4, tenant_a, sha256('t-a'::bytea), sha256('p-a'::bytea), 'byok.revoke',
+            shared_id, 1, 1001, sha256('mac-1'::bytea), sha256('mac-gap'::bytea)
+        );
+        RAISE EXCEPTION 'audit_chain gap insert succeeded';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        INSERT INTO kairem.audit_chain (
+            seq_no, tenant_id, tenant_ref, principal_ref, event_kind,
+            target_id, hmac_key_version, occurred_at_ms, prev_mac, entry_mac
+        ) VALUES (
+            2, tenant_a, sha256('t-a'::bytea), sha256('p-a'::bytea), 'byok.revoke',
+            shared_id, 1, 1002, sha256('wrong-prev'::bytea), sha256('mac-bad-prev'::bytea)
+        );
+        RAISE EXCEPTION 'audit_chain wrong prev_mac insert succeeded';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        UPDATE kairem.audit_chain SET event_kind = 'tampered' WHERE seq_no = 1;
+        RAISE EXCEPTION 'audit_chain UPDATE succeeded';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        DELETE FROM kairem.audit_chain WHERE seq_no = 1;
+        RAISE EXCEPTION 'audit_chain DELETE succeeded';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        INSERT INTO kairem.audit_chain (
+            seq_no, tenant_id, tenant_ref, principal_ref, event_kind,
+            target_id, hmac_key_version, occurred_at_ms, prev_mac, entry_mac
+        ) VALUES (
+            2, tenant_b, sha256('t-b'::bytea), sha256('p-b'::bytea), 'byok.create',
+            shared_id, 1, 1003, sha256('mac-1'::bytea), sha256('mac-cross'::bytea)
+        );
+        RAISE EXCEPTION 'cross-tenant audit_chain insert succeeded';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+
+    -- Switch to tenant_b: cannot see tenant_a's row, yet appends seq_no = 2 linked to seq_no = 1.
+    PERFORM set_config('kairem.tenant_id', tenant_b::text, true);
+    IF EXISTS (SELECT FROM kairem.audit_chain) THEN
+        RAISE EXCEPTION 'cross-tenant audit_chain visibility';
+    END IF;
+    INSERT INTO kairem.audit_chain (
+        seq_no, tenant_id, tenant_ref, principal_ref, event_kind,
+        target_id, hmac_key_version, occurred_at_ms, prev_mac, entry_mac
+    ) VALUES (
+        2, tenant_b, sha256('t-b'::bytea), sha256('p-b'::bytea), 'policy.update',
+        shared_id, 1, 2000, sha256('mac-1'::bytea), sha256('mac-2'::bytea)
+    );
+    IF (SELECT count(*) FROM kairem.audit_chain) <> 1 THEN
+        RAISE EXCEPTION 'tenant_b should see only its own audit_chain row';
+    END IF;
+
+    PERFORM set_config('kairem.tenant_id', tenant_a::text, true);
+    IF (SELECT count(*) FROM kairem.audit_chain) <> 1 THEN
+        RAISE EXCEPTION 'tenant_a should see only its own audit_chain row';
+    END IF;
+
     UPDATE kairem.gateway_keys
     SET revoked_at = now()
     WHERE tenant_id = tenant_a AND key_id = shared_id;
@@ -283,5 +369,38 @@ BEGIN
     IF EXISTS (SELECT FROM kairem.authenticate_gateway_key(sha256(uuid_send(tenant_a)))) THEN
         RAISE EXCEPTION 'revoked gateway key still authenticated';
     END IF;
+END $$;
+
+RESET ROLE;
+SET LOCAL ROLE kairem_auditor;
+DO $$
+DECLARE
+    tenant_a constant uuid := '00000000-0000-0000-0000-000000000001';
+    shared_id constant uuid := '00000000-0000-0000-0000-000000000003';
+BEGIN
+    IF (SELECT count(*) FROM kairem.audit_chain) <> 2 THEN
+        RAISE EXCEPTION 'kairem_auditor must read all 2 global audit_chain rows';
+    END IF;
+    BEGIN
+        INSERT INTO kairem.audit_chain (
+            seq_no, tenant_id, tenant_ref, principal_ref, event_kind,
+            target_id, hmac_key_version, occurred_at_ms, prev_mac, entry_mac
+        ) VALUES (
+            3, tenant_a, sha256('t-a'::bytea), sha256('p-a'::bytea), 'auditor.write',
+            shared_id, 1, 3000, sha256('mac-2'::bytea), sha256('mac-3'::bytea)
+        );
+        RAISE EXCEPTION 'kairem_auditor INSERT succeeded';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        UPDATE kairem.audit_chain SET event_kind = 'tampered' WHERE seq_no = 1;
+        RAISE EXCEPTION 'kairem_auditor UPDATE succeeded';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        DELETE FROM kairem.audit_chain WHERE seq_no = 1;
+        RAISE EXCEPTION 'kairem_auditor DELETE succeeded';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
 END $$;
 ROLLBACK;
