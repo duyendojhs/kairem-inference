@@ -9,7 +9,7 @@
     {"id": "I-05", "title": "Lossless Fast-Path", "status": "active", "coverage": "full", "verifier": "rust/tests/invariants/i05_lossless_fast_path.rs", "self_test": true},
     {"id": "I-06", "title": "Cross-Protocol Semantic Integrity", "status": "active", "coverage": "full", "verifier": ["rust/tests/invariants/i06_semantic_integrity.rs", "rust/crates/kairem-gateway/tests/provider_wire.rs", "rust/crates/kairem-proto-openai/tests/alternatives.rs", "rust/crates/kairem-proto-gemini/tests/alternatives.rs"], "self_test": true},
     {"id": "I-07", "title": "1-Byte SSE Chunk & UTF-8 Safety", "status": "active", "coverage": "full", "verifier": "rust/tests/invariants/i07_sse_utf8.rs", "self_test": true},
-    {"id": "I-08", "title": "Immediate Abort Propagation", "status": "active", "coverage": "full", "verifier": "rust/tests/invariants/i08_abort_propagation.rs", "self_test": true},
+    {"id": "I-08", "title": "Immediate Abort Propagation", "status": "active", "coverage": "full", "verifier": ["rust/tests/invariants/i08_abort_propagation.rs", "rust/crates/kairem-gateway/tests/http_abort.rs"], "self_test": true},
     {"id": "I-09", "title": "Bounded Retry & Circuit Breaker", "status": "planned", "target_sprint": "S3", "verifier": "rust/tests/invariants/i09_retry_breaker.rs", "self_test": false},
     {"id": "I-10", "title": "Idempotent & Tamper-Evident Usage/Audit Hash Chain", "status": "active", "coverage": "full", "verifier": ["rust/tests/invariants/i10_audit_chain.rs", "rust/crates/kairem-storage/tests/tenant_schema.sql"], "self_test": true},
     {"id": "I-11", "title": "Local Node Outbound-Only & Least Privilege", "status": "planned", "target_sprint": "S4", "verifier": "rust/tests/invariants/i11_node_outbound.rs", "self_test": false},

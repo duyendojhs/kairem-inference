@@ -117,7 +117,7 @@ where
     let (upstream_tx, mut upstream_rx) = mpsc::channel::<Vec<u8>>(cap);
     let (client_tx, client_rx) = mpsc::channel::<Result<Vec<u8>, ProtocolError>>(cap);
 
-    let upstream_task = tokio::spawn(spawn_upstream(abort_signal.clone(), upstream_tx));
+    let mut upstream_task = tokio::spawn(spawn_upstream(abort_signal.clone(), upstream_tx));
     let mut bridge_signal = abort_signal;
 
     tokio::spawn(async move {
@@ -187,12 +187,20 @@ where
                         }
                         Ok(_) => {}
                         Err(err) => {
+                            upstream_task.abort();
                             tokio::select! {
                                 biased;
                                 () = bridge_signal.cancelled() => {}
                                 _ = client_tx.send(Err(err)) => {}
                             };
                         }
+                    }
+                    // Publish EOF immediately, but keep cancellation wired while
+                    // a producer that dropped its sender finishes socket cleanup.
+                    drop(client_tx);
+                    tokio::select! {
+                        () = bridge_signal.cancelled() => upstream_task.abort(),
+                        _ = &mut upstream_task => {}
                     }
                     return;
                 }
