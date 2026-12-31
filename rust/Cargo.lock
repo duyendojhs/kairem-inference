@@ -398,6 +398,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kairem-proto-anthropic"
+version = "0.1.0"
+dependencies = [
+ "kairem-ir",
+ "kairem-sse",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kairem-proto-gemini"
 version = "0.1.0"
 dependencies = [
@@ -409,6 +419,16 @@ dependencies = [
 
 [[package]]
 name = "kairem-proto-ollama"
+version = "0.1.0"
+dependencies = [
+ "kairem-ir",
+ "kairem-sse",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "kairem-proto-openai"
 version = "0.1.0"
 dependencies = [
  "kairem-ir",
