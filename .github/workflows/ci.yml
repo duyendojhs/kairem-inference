@@ -31,12 +31,14 @@ jobs:
       frontend: ${{ steps.filter.outputs.frontend }}
     steps:
       - name: Checkout repository
+        if: github.event_name == 'pull_request'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Filter changed paths
         id: filter
+        if: github.event_name == 'pull_request'
         uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
         with:
           filters: |
@@ -54,6 +56,7 @@ jobs:
             scripts:
               - 'scripts/**'
               - '.githooks/**'
+              - '.github/workflows/ci.yml'
             compose:
               - 'compose*.yml'
               - '.env.example'
@@ -91,14 +94,25 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.event.after }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             python3 scripts/ci/check_single_owner.py --git-range "${PR_BASE_SHA}..${PR_HEAD_SHA}"
-          elif [[ "$EVENT_NAME" == "push" && -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]]; then
-            python3 scripts/ci/check_single_owner.py --git-range "${PUSH_BEFORE}..${PUSH_AFTER}"
+          elif [[ "$EVENT_NAME" == "merge_group" ]]; then
+            python3 scripts/ci/check_single_owner.py --git-range "${MG_BASE_SHA}..${MG_HEAD_SHA}"
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]]; then
+              python3 scripts/ci/check_single_owner.py --git-range "${PUSH_BEFORE}..${PUSH_AFTER}"
+            else
+              python3 scripts/ci/check_single_owner.py --git-range "${PUSH_AFTER}"
+            fi
+          else
+            echo "ERROR: unsupported event '$EVENT_NAME'" >&2
+            exit 1
           fi
 
   workflow-lint:
@@ -141,7 +155,7 @@ jobs:
           python-version: '3.12'
       - name: Run Windows PowerShell verifier
         shell: pwsh
-        run: pwsh -NoProfile -File scripts/verify.ps1 --all
+        run: "& scripts/verify.ps1 --all"
 
   compose-validate:
     name: Compose Validate

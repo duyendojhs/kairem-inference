@@ -59,9 +59,9 @@ jobs:
             --state open \
             --label "type:bug" \
             --label "mod:cicd" \
-            --search "Nightly Verification failure in:title" \
-            --json number \
-            --jq '.[0].number // empty')"
+            --limit 20 \
+            --json number,title \
+            --jq '[.[] | select(.title == "ci(nightly): Nightly Verification failure")][0].number // empty')"
           if [[ -n "$ISSUE_NUM" ]]; then
             gh issue comment "$ISSUE_NUM" \
               --repo "$REPO" \

@@ -16,6 +16,7 @@ PLACEHOLDER_DIRS: dict[str, tuple[str, ...]] = {
     "benchmarks": ("benchmarks",),
 }
 PATH_FILTERED = {"compose", "workflow_lint", "windows_verify", *PLACEHOLDER_DIRS}
+REQUIRED_JOBS = ("detect", "governance")
 STRICT_EVENTS = {"push", "merge_group"}
 VALID_EVENTS = ("pull_request", "push", "merge_group")
 
@@ -65,7 +66,7 @@ def parse_jobs(raw: list[str]) -> tuple[dict[str, str], list[str]]:
 def evaluate_gate(event: str, jobs: dict[str, str], root: Path) -> list[str]:
     if event not in VALID_EVENTS:
         return [f"unsupported event '{event}'"]
-    errs = [] if "governance" in jobs else ["missing required job 'governance'"]
+    errs = [f"missing required job '{req}'" for req in REQUIRED_JOBS if req not in jobs]
     for job, outcome in jobs.items():
         if outcome not in VALID_OUTCOMES:
             errs.append(f"invalid outcome '{outcome}' for job '{job}'")
@@ -92,23 +93,24 @@ def run_self_tests() -> int:
             return parse_errs or evaluate_gate(event, jobs, root)
 
         cases: list[tuple[str, list[str], str | None]] = [
-            ("pos_pr_compose_skipped", run_case("pull_request", ["governance=success", "compose=skipped"]), None),
+            ("pos_pr_compose_skipped", run_case("pull_request", ["detect=success", "governance=success", "compose=skipped"]), None),
             ("pos_pr_all_filtered_skipped", run_case("pull_request", ["detect=success", "governance=success", "workflow_lint=skipped", "windows_verify=skipped", "compose=skipped"]), None),
-            ("pos_push_active_success", run_case("push", ["governance=success", "workflow_lint=success", "windows_verify=success", "compose=success"]), None),
+            ("pos_push_active_success", run_case("push", ["detect=success", "governance=success", "workflow_lint=success", "windows_verify=success", "compose=success"]), None),
             ("pos_merge_group_active_success", run_case("merge_group", ["detect=success", "governance=success", "workflow_lint=success", "windows_verify=success", "compose=success"]), None),
-            ("pos_push_placeholder_skipped", run_case("push", ["governance=success", "compose=success", "rust=skipped"]), None),
+            ("pos_push_placeholder_skipped", run_case("push", ["detect=success", "governance=success", "compose=success", "rust=skipped"]), None),
             ("pos_json_pr", run_case("pull_request", ['{"detect":"success","governance":"success","compose":"skipped"}']), None),
-            ("neg_governance_skipped", run_case("pull_request", ["governance=skipped", "compose=success"]), "required job 'governance' cannot be skipped"),
+            ("neg_governance_skipped", run_case("pull_request", ["detect=success", "governance=skipped", "compose=success"]), "required job 'governance' cannot be skipped"),
             ("neg_detect_skipped", run_case("pull_request", ["detect=skipped", "governance=success", "compose=success"]), "required job 'detect' cannot be skipped"),
-            ("neg_compose_failure", run_case("pull_request", ["governance=success", "compose=failure"]), "job 'compose' ended with 'failure'"),
-            ("neg_compose_cancelled", run_case("pull_request", ["governance=success", "compose=cancelled"]), "job 'compose' ended with 'cancelled'"),
-            ("neg_pr_lint_failure", run_case("pull_request", ["governance=success", "workflow_lint=failure"]), "job 'workflow_lint' ended with 'failure'"),
-            ("neg_push_compose_skipped", run_case("push", ["governance=success", "compose=skipped"]), "active job 'compose' cannot be skipped on push"),
-            ("neg_push_windows_skipped", run_case("push", ["governance=success", "workflow_lint=success", "windows_verify=skipped", "compose=success"]), "active job 'windows_verify' cannot be skipped on push"),
-            ("neg_merge_group_lint_skipped", run_case("merge_group", ["governance=success", "workflow_lint=skipped", "windows_verify=success", "compose=success"]), "active job 'workflow_lint' cannot be skipped on merge_group"),
-            ("neg_push_active_rust_skipped", run_case("push", ["governance=success", "compose=success", "rust=skipped"], s1), "active job 'rust' cannot be skipped on push"),
-            ("neg_missing_governance", run_case("pull_request", ["compose=success"]), "missing required job 'governance'"),
-            ("neg_invalid_outcome", run_case("pull_request", ["governance=success", "compose=timed_out"]), "invalid outcome 'timed_out' for job 'compose'"),
+            ("neg_compose_failure", run_case("pull_request", ["detect=success", "governance=success", "compose=failure"]), "job 'compose' ended with 'failure'"),
+            ("neg_compose_cancelled", run_case("pull_request", ["detect=success", "governance=success", "compose=cancelled"]), "job 'compose' ended with 'cancelled'"),
+            ("neg_pr_lint_failure", run_case("pull_request", ["detect=success", "governance=success", "workflow_lint=failure"]), "job 'workflow_lint' ended with 'failure'"),
+            ("neg_push_compose_skipped", run_case("push", ["detect=success", "governance=success", "compose=skipped"]), "active job 'compose' cannot be skipped on push"),
+            ("neg_push_windows_skipped", run_case("push", ["detect=success", "governance=success", "workflow_lint=success", "windows_verify=skipped", "compose=success"]), "active job 'windows_verify' cannot be skipped on push"),
+            ("neg_merge_group_lint_skipped", run_case("merge_group", ["detect=success", "governance=success", "workflow_lint=skipped", "windows_verify=success", "compose=success"]), "active job 'workflow_lint' cannot be skipped on merge_group"),
+            ("neg_push_active_rust_skipped", run_case("push", ["detect=success", "governance=success", "compose=success", "rust=skipped"], s1), "active job 'rust' cannot be skipped on push"),
+            ("neg_missing_detect", run_case("pull_request", ["governance=success", "compose=success"]), "missing required job 'detect'"),
+            ("neg_missing_governance", run_case("pull_request", ["detect=success", "compose=success"]), "missing required job 'governance'"),
+            ("neg_invalid_outcome", run_case("pull_request", ["detect=success", "governance=success", "compose=timed_out"]), "invalid outcome 'timed_out' for job 'compose'"),
         ]
         res = [(n, (not e) if x is None else any(x in m for m in e), len(e)) for n, e, x in cases]
         for n, ok, cnt in res:
