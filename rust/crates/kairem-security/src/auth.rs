@@ -3,6 +3,8 @@
 use ring::hmac;
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -49,12 +51,26 @@ impl TenantContext {
 }
 
 /// Active gateway credential digest bound to a tenant and principal.
-#[derive(Clone, Copy, PartialEq, Eq)]
+///
+/// `digest` is a keyed HMAC-SHA256 output produced by [`Authenticator::digest`].
+/// `PartialEq` is intended for value comparison and tests, never for
+/// authentication decisions (use [`Authenticator::verify`] instead).
+#[derive(Clone, Copy)]
 pub struct ActiveKey {
     digest: [u8; 32],
     tenant: Uuid,
     principal: Uuid,
 }
+
+impl PartialEq for ActiveKey {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.digest.ct_eq(&other.digest))
+            && self.tenant == other.tenant
+            && self.principal == other.principal
+    }
+}
+
+impl Eq for ActiveKey {}
 
 impl ActiveKey {
     pub fn new(digest: [u8; 32], tenant: Uuid, principal: Uuid) -> Result<Self, AuthError> {
@@ -74,6 +90,8 @@ impl ActiveKey {
         })
     }
 
+    /// Returns the stored keyed HMAC-SHA256 digest. Do not compare with
+    /// non-constant-time equality for authentication decisions.
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }
@@ -97,13 +115,36 @@ impl fmt::Debug for ActiveKey {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DigestKey([u8; 32]);
+
+impl Hash for DigestKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl PartialEq for DigestKey {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.0.ct_eq(&other.0))
+    }
+}
+
+impl Eq for DigestKey {}
+
 /// Constant-time HMAC-SHA256 gateway credential authenticator.
 pub struct Authenticator {
     pepper: hmac::Key,
-    keys: HashMap<[u8; 32], ActiveKey>,
+    keys: HashMap<DigestKey, ActiveKey>,
 }
 
 impl Authenticator {
+    /// Construct an authenticator from a server-side pepper and active keys.
+    ///
+    /// Callers must provide a 32-byte CSPRNG-generated pepper; all-zero peppers
+    /// are rejected with [`AuthError::InvalidPepper`]. While the caller's
+    /// [`Zeroizing`] input buffer is scrubbed on drop, note that
+    /// `ring::hmac::Key` does not guarantee internal memory zeroization on drop.
     pub fn new(
         pepper: Zeroizing<[u8; 32]>,
         active: impl IntoIterator<Item = ActiveKey>,
@@ -114,7 +155,7 @@ impl Authenticator {
         let pepper_key = hmac::Key::new(hmac::HMAC_SHA256, pepper.as_ref());
         let mut keys = HashMap::new();
         for key in active {
-            if keys.insert(key.digest, key).is_some() {
+            if keys.insert(DigestKey(key.digest), key).is_some() {
                 return Err(AuthError::DuplicateKeyDigest);
             }
         }
@@ -135,12 +176,8 @@ impl Authenticator {
         if credential.is_empty() {
             return None;
         }
-        let candidate = self.digest(credential);
+        let candidate = DigestKey(self.digest(credential));
         let key = self.keys.get(&candidate)?;
-        // ring 0.17.14 deprecated `ring::constant_time` ahead of 0.18; it remains
-        // backed by constant-time slice verification without a second HMAC pass.
-        #[allow(deprecated)]
-        ring::constant_time::verify_slices_are_equal(&candidate, &key.digest).ok()?;
         Some(TenantContext {
             tenant: key.tenant,
             principal: key.principal,
@@ -214,6 +251,12 @@ mod tests {
         assert_eq!(key.digest(), digest);
         assert_eq!(key.tenant(), tenant);
         assert_eq!(key.principal(), principal);
+        assert_eq!(key, ActiveKey::new(digest, tenant, principal).unwrap());
+        assert_ne!(key, ActiveKey::new([0x5B; 32], tenant, principal).unwrap());
+        assert_ne!(key, ActiveKey::new(digest, uuid(3), principal).unwrap());
+        assert_ne!(key, ActiveKey::new(digest, tenant, uuid(4)).unwrap());
+        assert!(DigestKey(digest) == DigestKey(digest));
+        assert!(DigestKey(digest) != DigestKey([0x5B; 32]));
     }
 
     #[test]

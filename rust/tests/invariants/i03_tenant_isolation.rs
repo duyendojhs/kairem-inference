@@ -104,6 +104,12 @@ fn empty_unknown_tampered_and_revoked_credentials_are_rejected() {
         .expect("unrevoked key must still verify");
     assert_eq!(ctx_b.tenant(), tenant_b);
     assert_eq!(ctx_b.principal(), principal_b);
+
+    // An authenticator initialized with a different pepper must reject key_a's credential.
+    let mut other_pepper = *test_pepper();
+    other_pepper[0] ^= 0xFF;
+    let wrong_pepper_auth = Authenticator::new(Zeroizing::new(other_pepper), [key_a]).unwrap();
+    assert_eq!(wrong_pepper_auth.verify(cred_a), None);
 }
 
 #[test]
