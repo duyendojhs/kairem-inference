@@ -12,12 +12,12 @@ This directory holds immutable Architecture Decision Records for **Kairem Univer
 | [ADR-004](ADR-004-routing-dsl-and-key-pool.md) | Declarative Routing DSL, 2-Tier Key Pool & Cross-Provider Failover | Accepted | 2026-12-31 | `I-01`, `I-03`, `I-09`, `I-17`, `I-18` |
 | [ADR-005](ADR-005-multi-tenant-byok-crypto.md) | Multi-Tenant Isolation & BYOK Envelope Encryption | Accepted | 2026-12-31 | `I-02`, `I-03`, `I-18`, `I-19` |
 | [ADR-006](ADR-006-postgres-redis-lua-data-layer.md) | PostgreSQL 16, Redis 7 Atomic Lua & `arc-swap` Data Layer | Accepted | 2026-12-31 | `I-03`, `I-09`, `I-10`, `I-17`, `I-19` |
-| ADR-007 | Outbound Tunnel Architecture | Pending S0 Batch 2 | — | TBD |
-| ADR-008 | SSRF Defense-in-Depth | Pending S0 Batch 2 | — | TBD |
-| ADR-009 | Cryptographic Audit Hash Chain | Pending S0 Batch 2 | — | TBD |
-| ADR-010 | Edge + VPS Deployment Topology | Pending S0 Batch 2 | — | TBD |
-| ADR-011 | Smart Path-Filtered CI/CD | Pending S0 Batch 2 | — | TBD |
-| ADR-012 | Test-the-Tests & Rust-vs-Python Reference Oracle | Pending S0 Batch 2 | — | TBD |
+| [ADR-007](ADR-007-outbound-local-node-tunnel.md) | Outbound Local Node Tunnel Architecture | Accepted | 2026-12-31 | `I-03`, `I-08`, `I-11` |
+| [ADR-008](ADR-008-ssrf-defense.md) | SSRF & DNS Rebinding Defense-in-Depth | Accepted | 2026-12-31 | `I-04` |
+| [ADR-009](ADR-009-audit-hash-chain.md) | Tamper-Evident Usage Ledger & Keyed Audit Hash Chain | Accepted | 2026-12-31 | `I-10` |
+| [ADR-010](ADR-010-edge-vps-topology.md) | Cloudflare Edge & VPS Docker Compose Deployment Topology | Accepted | 2026-12-31 | `I-04`, `I-11` |
+| [ADR-011](ADR-011-path-filtered-cicd.md) | Smart Path-Filtered CI/CD & Supply-Chain Hardening | Accepted | 2026-12-31 | `I-12`, `I-13`, `I-16` |
+| [ADR-012](ADR-012-test-the-tests-and-rust-oracle.md) | Test-the-Tests & Rust-vs-Python Reference Oracle | Accepted | 2026-12-31 | `I-13`, `I-14`, `I-15`, `I-19` |
 
 ## Immutability & Superseding Rule
 
