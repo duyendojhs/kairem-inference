@@ -48,7 +48,8 @@ def run_self_tests() -> int:
         bad_s = mk("bad_s.xml", '<ns:testsuite xmlns:ns="u" tests="2" skipped="1"><ns:testcase name="a"><ns:skipped/></ns:testcase></ns:testsuite>')
         bad_0 = mk("bad_0.xml", '<testsuite tests="0" skipped=""></testsuite>')
         bad_xxe = mk("bad_xxe.xml", '<!DOCTYPE x [<!ENTITY e "x">]><testsuite tests="1" skipped="0"/>')
-        mk("ok/t.rs", "#[test]\nfn works() {}\n"); mk("rs_ign/t.rs", "#[test]\n#[ignore]\nfn s() {}\n")
+        mk("ok/t.rs", "#[test]\nfn works() {}\n"); mk("ok/notes.txt", "#[ignore]\n"); mk("ok/target/t.rs", "#[ignore]\n")
+        mk("rs_ign/t.rs", "#[test]\n#[ignore]\nfn s() {}\n")
         mk("rs_cfg/t.rs", '#[cfg_attr(feature = "x", ignore)]\nfn s() {}\n'); mk("py_sk/t.py", '@pytest.mark.skipif(True, reason="x")\ndef test_x(): pass\n')
         mk("js_xt/t.ts", 'xtest("skipped", () => {});\n')
         cases = [

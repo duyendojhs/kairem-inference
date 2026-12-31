@@ -67,7 +67,7 @@ def run_self_tests() -> int:
         ("neg_missing_ci_yml", run_case(skip_file=".github/workflows/ci.yml"), "missing required file: .github/workflows/ci.yml"),
         ("neg_no_skills", run_case(skills=()), "no skill playbooks found under .ai/skills/*/SKILL.md"),
         ("neg_empty_skill", run_case(overrides={".ai/skills/custom-skill/SKILL.md": "   \n"}), "empty skill playbook: .ai/skills/custom-skill/SKILL.md"),
-        ("neg_corrupted_license", run_case(overrides={"LICENSE": "MIT License\n"}), "corrupted LICENSE"),
+        ("neg_corrupted_license", run_case(overrides={"LICENSE": "Apache License\nVersion 1.1\n"}), "corrupted LICENSE"),
         ("neg_empty_file", run_case(overrides={"README.md": "   \n"}), "empty required file: README.md"),
         ("neg_missing_adr012", run_case(skip_adr=12), "missing ADR-012"),
     ]
