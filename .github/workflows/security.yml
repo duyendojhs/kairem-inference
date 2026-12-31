@@ -79,6 +79,24 @@ jobs:
           python -m pip install --no-cache-dir --no-deps --require-hashes -r .github/requirements-bandit.txt
           bandit -r scripts/ci -ll -ii
 
+  rust-advisories:
+    name: RustSec Advisories (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
+        with:
+          tool: cargo-deny@0.22.3
+          fallback: none
+      - name: Check RustSec advisories
+        working-directory: rust
+        run: cargo deny --locked check advisories
+
   codeql:
     name: CodeQL SAST (${{ matrix.language }})
     runs-on: ubuntu-latest
@@ -121,7 +139,7 @@ jobs:
 
   security-gate:
     name: Security Gate
-    needs: [secret-scan, trivy-fs-iac, python-sast, codeql, dependency-review]
+    needs: [secret-scan, trivy-fs-iac, python-sast, rust-advisories, codeql, dependency-review]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -132,11 +150,12 @@ jobs:
           RES_SECRET: ${{ needs.secret-scan.result }}
           RES_TRIVY: ${{ needs.trivy-fs-iac.result }}
           RES_BANDIT: ${{ needs.python-sast.result }}
+          RES_RUST_ADV: ${{ needs.rust-advisories.result }}
           RES_CODEQL: ${{ needs.codeql.result }}
           RES_DEPS: ${{ needs.dependency-review.result }}
         run: |
           set -euo pipefail
-          for pair in "secret-scan=$RES_SECRET" "trivy-fs-iac=$RES_TRIVY" "python-sast=$RES_BANDIT" "codeql=$RES_CODEQL"; do
+          for pair in "secret-scan=$RES_SECRET" "trivy-fs-iac=$RES_TRIVY" "python-sast=$RES_BANDIT" "rust-advisories=$RES_RUST_ADV" "codeql=$RES_CODEQL"; do
             if [[ "${pair#*=}" != "success" ]]; then
               echo "ERROR: ${pair%=*} ended with '${pair#*=}'" >&2
               exit 1
@@ -149,4 +168,4 @@ jobs:
             echo "ERROR: dependency-review ended with '$RES_DEPS'" >&2
             exit 1
           fi
-          echo "OK: Security Gate passed (event=$EVENT_NAME, secret=$RES_SECRET, trivy=$RES_TRIVY, bandit=$RES_BANDIT, codeql=$RES_CODEQL, deps=$RES_DEPS)."
+          echo "OK: Security Gate passed (event=$EVENT_NAME, secret=$RES_SECRET, trivy=$RES_TRIVY, bandit=$RES_BANDIT, rust_adv=$RES_RUST_ADV, codeql=$RES_CODEQL, deps=$RES_DEPS)."
