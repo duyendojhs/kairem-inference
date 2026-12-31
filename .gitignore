@@ -1,5 +1,4 @@
 # Rust
-/target/
 **/target/
 **/*.rs.bk
 *.pdb
@@ -27,10 +26,12 @@ pnpm-debug.log*
 
 # Environment & Secrets
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 *.pem
 *.key
+*.p12
+*.pfx
 
 # Tooling & Agent Artifacts
 .superpowers/
