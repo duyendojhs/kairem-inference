@@ -26,10 +26,15 @@ publish = false
 kairem-ir = { path = "crates/kairem-ir" }
 kairem-security = { path = "crates/kairem-security" }
 kairem-sse = { path = "crates/kairem-sse" }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [[test]]
 name = "workspace_smoke"
 path = "tests/invariants/workspace_smoke.rs"
+
+[[test]]
+name = "i02_secret_redaction"
+path = "tests/invariants/i02_secret_redaction.rs"
 
 [[test]]
 name = "i03_tenant_isolation"

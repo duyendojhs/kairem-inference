@@ -10,5 +10,7 @@ publish = false
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 ring = "0.17"
 subtle = "2"
+tracing-core = "0.1"
+url = "2"
 uuid = { version = "1", default-features = false }
 zeroize = "1"
