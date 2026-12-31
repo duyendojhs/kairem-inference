@@ -47,7 +47,7 @@
         "rust/crates/kairem-ir/**", "rust/crates/kairem-sse/**", "rust/crates/kairem-security/**",
         "rust/crates/kairem-profiles/**", "rust/crates/kairem-registry/**",
         "rust/crates/kairem-storage/**", "rust/crates/kairem-router/**", "rust/migrations/**",
-        "rust/tests/invariants/**"
+        "rust/tests/invariants/**", "rust/examples/**", "rust/fuzz/**"
       ]
     },
     {

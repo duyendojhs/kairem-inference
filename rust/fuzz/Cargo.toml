@@ -1,0 +1,30 @@
+[package]
+name = "kairem-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kairem-security = { path = "../crates/kairem-security" }
+kairem-sse = { path = "../crates/kairem-sse" }
+
+[[bin]]
+name = "sse_frame_tap"
+path = "fuzz_targets/sse_frame_tap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssrf_url"
+path = "fuzz_targets/ssrf_url.rs"
+test = false
+doc = false
+bench = false

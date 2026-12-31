@@ -20,7 +20,7 @@ All path globs mirror `.ai/ownership.json` and `docs/02-architecture/architectur
 | 1 | `wrk-contract` | `inherit` | `lead-spec-sec` | `docs/BUILD-CONTRACT.md`, `PRIVACY.md`, `SECURITY.md`, `CONTRIBUTING.md`, `AGENTS.md`, `.ai/**` |
 | 2 | `wrk-arch` | `inherit` | `lead-spec-sec` | `docs/01-requirements/**`, `docs/02-architecture/**` |
 | 3 | `wrk-adr` | `inherit` | `lead-spec-sec` | `docs/adr/**`, `docs/traceability.md`, `docs/HANDOFF.md` |
-| 4 | `wrk-rust-core` | `inherit` | `lead-core-data` | `rust/crates/kairem-ir/**`, `rust/crates/kairem-sse/**`, `rust/crates/kairem-security/**`, `rust/crates/kairem-profiles/**`, `rust/crates/kairem-registry/**`, `rust/crates/kairem-storage/**`, `rust/crates/kairem-router/**`, `rust/migrations/**`, `rust/tests/invariants/**` |
+| 4 | `wrk-rust-core` | `inherit` | `lead-core-data` | `rust/crates/kairem-ir/**`, `rust/crates/kairem-sse/**`, `rust/crates/kairem-security/**`, `rust/crates/kairem-profiles/**`, `rust/crates/kairem-registry/**`, `rust/crates/kairem-storage/**`, `rust/crates/kairem-router/**`, `rust/migrations/**`, `rust/tests/invariants/**`, `rust/examples/**`, `rust/fuzz/**` |
 | 5 | `wrk-rust-net` | `inherit` | `lead-core-data` | `rust/crates/kairem-proto-openai/**`, `rust/crates/kairem-proto-anthropic/**`, `rust/crates/kairem-proto-gemini/**`, `rust/crates/kairem-proto-ollama/**`, `rust/crates/kairem-gateway/**`, `rust/crates/kairem-node/**` |
 | 6 | `wrk-py-oracle` | `inherit` | `lead-core-data` | `ml/**`, `benchmarks/**` |
 | 7 | `wrk-web-fe` | `inherit` | `lead-app-ops` | `frontend/**` |

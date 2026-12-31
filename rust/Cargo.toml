@@ -7,6 +7,7 @@ members = [
     "crates/kairem-sse",
     "crates/kairem-storage",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2024"
