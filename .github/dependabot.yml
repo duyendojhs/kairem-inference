@@ -42,9 +42,6 @@ updates:
       include: "scope"
     cooldown:
       default-days: 7
-      semver-major-days: 30
-      semver-minor-days: 14
-      semver-patch-days: 7
     ignore:
       # Routine major Action bumps require manual SHA + breaking-change review.
       - dependency-name: "*"
@@ -81,9 +78,6 @@ updates:
       prefix: "chore(deps)"
     cooldown:
       default-days: 14
-      semver-major-days: 30
-      semver-minor-days: 14
-      semver-patch-days: 7
     ignore:
       # Patch and security updates only on the pinned PostgreSQL engine track.
       - dependency-name: "postgres"
