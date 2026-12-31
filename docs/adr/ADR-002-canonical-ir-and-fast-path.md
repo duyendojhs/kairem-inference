@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-31
-- **Linked Invariants:** `I-01`, `I-19`
+- **Linked Invariants:** `I-01`, `I-05`, `I-06`, `I-07`, `I-19`
 
 ## Context
 
@@ -10,10 +10,10 @@ Kairem exposes unified inference endpoints while routing to diverse upstream dia
 
 ## Decision
 
-1. **Hub-and-Spoke Canonical IR v1 (`kairem-ir`):** Define a strongly typed Canonical Intermediate Representation covering chat/responses messages, system instructions, tool schemas/calls (retaining opaque JSON Schemas such as `ToolDef.input_schema` as `Box<serde_json::value::RawValue>` / `bytes::Bytes` without DOM expansion), streaming SSE delta events, usage accounting, and stop reasons. Each **protocol dialect** implements one ingress decoder and one egress encoder ($O(N)$ complexity).
-2. **Zero-Copy Lossless Fast-Path:** When `ingress_dialect == egress_dialect` and no active routing policy requires payload transformation:
-   - Bypass Canonical IR decoding and re-encoding completely.
-   - Forward framed `bytes::Bytes` chunks directly between client and upstream sockets (both unary and SSE streams).
+1. **Hub-and-Spoke Canonical IR v1 (`kairem-ir`, `I-06`):** Define a strongly typed Canonical Intermediate Representation preserving `tool_call_id`, message `roles`, `finish_reason`, `thinking`/`reasoning` blocks, system instructions, tool schemas/calls (retaining opaque JSON Schemas such as `ToolDef.input_schema` as `Box<serde_json::value::RawValue>` / `bytes::Bytes` without DOM expansion), streaming SSE delta events, and usage accounting across OpenAI, Anthropic, and Gemini. Each **protocol dialect** implements one ingress decoder and one egress encoder ($O(N)$ complexity).
+2. **Zero-Copy Lossless Fast-Path (`I-05`, `I-07`):** When `ingress_dialect == egress_dialect` and no active routing policy requires payload transformation:
+   - Bypass Canonical IR decoding and re-encoding completely (`0` full DOM JSON parse/re-serialization).
+   - Forward framed `bytes::Bytes` chunks directly between client and upstream sockets (both unary and SSE streams) with **1-byte SSE chunk boundary and split multi-byte UTF-8 safety** (`I-07`)—zero corruption, truncation, or panic.
    - Tap only minimal framing metadata (model ID, HTTP status, terminal usage chunk) in a zero-retention streaming observer (`I-01`) without buffering full request/response bodies.
 3. **Explicit Fallback to IR:** Cross-dialect requests, capability normalization, or policy-driven field rewrites automatically enter the Canonical IR pipeline.
 
@@ -30,6 +30,6 @@ Kairem exposes unified inference endpoints while routing to diverse upstream dia
 
 ## Verification Gate
 
-- Golden fixture parity tests in `kairem-proto-*` codec crates verifying $O(N)$ ingress/egress round-trips across all supported protocol dialects.
-- Byte-for-byte identity test asserting `ingress == egress` fast-path preserves unknown vendor fields without IR allocation.
-- `I-19` micro-benchmark validating zero-copy fast-path meets the contract throughput floor and stays below the p99 latency ceiling.
+- Golden fixture parity tests in `kairem-proto-*` codec crates verifying $O(N)$ cross-protocol semantic integrity (`I-06`) across all supported protocol dialects.
+- Byte-for-byte identity test asserting `ingress == egress` fast-path preserves unknown vendor fields with `0` DOM allocations (`I-05`), plus fuzz/unit tests proving 1-byte SSE chunk and split multi-byte UTF-8 safety (`I-07`).
+- `I-19` micro-benchmark validating zero-copy fast-path meets the contract throughput floor and stays below the `< 2.0 ms` p99 gateway latency ceiling.

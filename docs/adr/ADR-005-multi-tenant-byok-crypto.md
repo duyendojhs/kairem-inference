@@ -14,7 +14,7 @@ Kairem hosts multiple tenants sharing gateway infrastructure while managing Brin
 2. **Gateway API Key Verification:** Store only keyed HMAC-SHA256 digests (with server-side secret pepper) of gateway API keys; verify incoming tokens in constant time with zero plaintext persistence.
 3. **BYOK Envelope Encryption:**
    - Derive a unique per-secret Data Encryption Key (DEK) via **`HKDF-SHA256(master_kek, tenant_id || per_secret_random_salt)`** so each stored secret supports independent cryptographic erasure.
-   - Encrypt each upstream BYOK secret using **`AES-256-GCM`** with a fresh 96-bit CSPRNG nonce and Associated Authenticated Data (AAD) binding **`(tenant_id, provider_id, kek_version)`**, preventing cross-tenant and cross-provider ciphertext transplant.
+   - Encrypt each upstream BYOK secret using **`AES-256-GCM`** with a fresh 96-bit CSPRNG nonce and Associated Authenticated Data (AAD) binding **`(tenant_id, provider_id, key_id, kek_version)`**, preventing cross-tenant, cross-provider, and same-tenant cross-row ciphertext transplant.
    - Wrap all decrypted secret buffers in `zeroize::Zeroizing<T>` so plaintext key bytes are scrubbed from RAM immediately on drop (`I-02`).
 
 ## Alternatives Rejected
@@ -31,4 +31,4 @@ Kairem hosts multiple tenants sharing gateway infrastructure while managing Brin
 ## Verification Gate
 
 - Cross-tenant integration tests verifying spoofed tenant headers/IDs cannot access or mutate another tenant's policies or keys (`I-03`).
-- Crypto test suite asserting `AES-256-GCM` decryption fails when ciphertext, nonce, salt, or AAD `(tenant_id, provider_id, kek_version)` is altered, verifying `zeroize` drop scrubbing (`I-02`) and constant-time HMAC lookup within `I-19` latency bounds.
+- Crypto test suite asserting `AES-256-GCM` decryption fails when ciphertext, nonce, salt, or AAD `(tenant_id, provider_id, key_id, kek_version)` is altered, verifying `zeroize` drop scrubbing (`I-02`) and constant-time HMAC lookup within `I-19` latency bounds.
