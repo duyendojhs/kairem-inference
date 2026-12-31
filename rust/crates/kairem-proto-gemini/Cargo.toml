@@ -1,0 +1,15 @@
+[package]
+name = "kairem-proto-gemini"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+kairem-ir = { path = "../kairem-ir" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[dev-dependencies]
+kairem-sse = { path = "../kairem-sse" }

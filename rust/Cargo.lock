@@ -398,6 +398,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "kairem-proto-gemini"
+version = "0.1.0"
+dependencies = [
+ "kairem-ir",
+ "kairem-sse",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "kairem-proto-ollama"
+version = "0.1.0"
+dependencies = [
+ "kairem-ir",
+ "kairem-sse",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kairem-security"
 version = "0.1.0"
 dependencies = [
