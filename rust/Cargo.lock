@@ -414,6 +414,7 @@ dependencies = [
 name = "kairem-storage"
 version = "0.1.0"
 dependencies = [
+ "kairem-security",
  "redis",
  "tokio",
 ]
