@@ -1,0 +1,11 @@
+[package]
+name = "kairem-gateway"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+http = "1"
+kairem-security = { path = "../kairem-security" }
