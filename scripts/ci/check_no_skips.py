@@ -28,8 +28,9 @@ def check_junit(path: Path) -> list[str]:
         elif tag == "skipped": errs.append(f"{path.name}: JUnit contains <skipped> testcase element")
     return errs
 
-def scan_dir(base: Path) -> list[str]:
-    if not base.is_dir(): return []
+def scan_dir(base: Path, must_exist: bool = False) -> list[str]:
+    if not base.is_dir():
+        return [f"scan directory does not exist: {base}"] if must_exist else []
     errs: list[str] = []
     for p in sorted(base.rglob("*")):
         if not p.is_file() or p.suffix not in EXTS or any(d in SKIP_DIRS for d in p.parts): continue
@@ -59,6 +60,7 @@ def run_self_tests() -> int:
             ("neg_rust_cfg_attr", scan_dir(r / "rs_cfg"), "forbidden skip pattern"),
             ("neg_py_skipif", scan_dir(r / "py_sk"), "forbidden skip pattern"),
             ("neg_js_xtest", scan_dir(r / "js_xt"), "forbidden skip pattern"),
+            ("neg_missing_scan_dir", scan_dir(r / "missing_dir", must_exist=True), "scan directory does not exist"),
         ]
         res = [(n, (not e) if x is None else any(x in m for m in e), len(e)) for n, e, x in cases]
         for n, ok, cnt in res: print(f"[self-test] {'PASS' if ok else 'FAIL'}: {n} (errors={cnt})")
@@ -72,9 +74,11 @@ def main() -> int:
     p.add_argument("--scan", type=Path, action="append", default=[])
     a = p.parse_args()
     if a.self_test: return run_self_tests()
-    errs = [e for jp in a.junit for e in check_junit(jp)] + [
-        e for sd in (a.scan or [root / d for d in ("rust", "ml", "frontend", "tests")]) for e in scan_dir(sd)
-    ]
+    errs = [e for jp in a.junit for e in check_junit(jp)] + (
+        [e for sd in a.scan for e in scan_dir(sd, must_exist=True)]
+        if a.scan else
+        [e for d in ("rust", "ml", "frontend", "tests") for e in scan_dir(root / d)]
+    )
     print("\n".join(f"ERROR: {e}" for e in errs), file=sys.stderr) if errs else print("OK: zero silent skips detected.")
     return 1 if errs else 0
 
