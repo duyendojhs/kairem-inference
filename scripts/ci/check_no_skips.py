@@ -4,16 +4,24 @@ from __future__ import annotations
 import argparse, re, sys, tempfile, xml.etree.ElementTree as ET
 from pathlib import Path
 
-SKIP_RES = tuple(re.compile(p) for p in (r"#\[ignore\b", r"\.skip\(", r"pytest\.mark\.skip\b", r"pytest\.skip\(", r"\bxit\("))
+SKIP_RES = tuple(re.compile(p) for p in (
+    r"#\[\s*ignore\b", r"#\[\s*cfg_attr\([^]]*\bignore\b",
+    r"pytest\.mark\.(?:skip|skipif|xfail)\b", r"pytest\.skip\s*\(", r"unittest\.skip\w*", r"\.skipTest\s*\(",
+    r"\.(?:skip|fixme|only)\s*(?:\(|\.each\s*\()", r"\bx(?:it|test|describe)\s*\(",
+))
 EXTS, SKIP_DIRS = {".rs", ".py", ".ts", ".tsx", ".js", ".jsx"}, {".git", "node_modules", "target", ".venv"}
+
+def _to_int(val: str | None) -> int:
+    return int(s) if (s := (val or "").strip()).isdigit() else 0
 
 def check_junit(path: Path) -> list[str]:
     errs: list[str] = []
     for el in ET.parse(path).getroot().iter():
-        if el.tag in {"testsuite", "testsuites"} and int(el.attrib.get("skipped", "0")) > 0:
-            errs.append(f"{path.name}: JUnit reports skipped tests (skipped={el.attrib['skipped']})")
-        elif el.tag == "skipped":
-            errs.append(f"{path.name}: JUnit contains <skipped> testcase element")
+        tag = el.tag.rsplit("}", 1)[-1]
+        if tag in {"testsuite", "testsuites"}:
+            if _to_int(el.attrib.get("skipped")) > 0: errs.append(f"{path.name}: JUnit reports skipped tests (skipped={el.attrib['skipped']})")
+            if "tests" in el.attrib and _to_int(el.attrib.get("tests")) <= 0: errs.append(f"{path.name}: JUnit reports empty test suite (tests={el.attrib['tests']})")
+        elif tag == "skipped": errs.append(f"{path.name}: JUnit contains <skipped> testcase element")
     return errs
 
 def scan_dir(base: Path) -> list[str]:
@@ -28,15 +36,23 @@ def scan_dir(base: Path) -> list[str]:
 
 def run_self_tests() -> int:
     with tempfile.TemporaryDirectory() as tmp:
-        r = Path(tmp); ok_d, bad_d = r / "ok", r / "bad"; ok_d.mkdir(); bad_d.mkdir()
-        (r / "ok.xml").write_text('<testsuite tests="2" skipped="0"><testcase name="a"/></testsuite>', encoding="utf-8")
-        (r / "bad.xml").write_text('<testsuite tests="2" skipped="1"><testcase name="a"><skipped/></testcase></testsuite>', encoding="utf-8")
-        (ok_d / "t.rs").write_text("#[test]\nfn works() {}\n", encoding="utf-8")
-        (bad_d / "t.rs").write_text("#[test]\n#[ignore]\nfn skipped() {}\n", encoding="utf-8")
+        r = Path(tmp)
+        def mk(name: str, text: str) -> Path:
+            p = r / name; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text, encoding="utf-8"); return p
+        ok_x = mk("ok.xml", '<testsuite tests="2" skipped="0"><testcase name="a"/></testsuite>')
+        bad_s = mk("bad_s.xml", '<ns:testsuite xmlns:ns="u" tests="2" skipped="1"><ns:testcase name="a"><ns:skipped/></ns:testcase></ns:testsuite>')
+        bad_0 = mk("bad_0.xml", '<testsuite tests="0" skipped=""></testsuite>')
+        mk("ok/t.rs", "#[test]\nfn works() {}\n"); mk("rs_ign/t.rs", "#[test]\n#[ignore]\nfn s() {}\n")
+        mk("rs_cfg/t.rs", '#[cfg_attr(feature = "x", ignore)]\nfn s() {}\n'); mk("py_sk/t.py", '@pytest.mark.skipif(True, reason="x")\ndef test_x(): pass\n')
+        mk("js_xt/t.ts", 'xtest("skipped", () => {});\n')
         cases = [
-            ("pos_clean_junit_and_src", check_junit(r / "ok.xml") + scan_dir(ok_d), None),
-            ("neg_junit_skipped", check_junit(r / "bad.xml"), "JUnit reports skipped tests"),
-            ("neg_rust_ignore", scan_dir(bad_d), "forbidden skip pattern"),
+            ("pos_clean", check_junit(ok_x) + scan_dir(r / "ok"), None),
+            ("neg_junit_skipped", check_junit(bad_s), "JUnit reports skipped tests"),
+            ("neg_junit_empty", check_junit(bad_0), "JUnit reports empty test suite"),
+            ("neg_rust_ignore", scan_dir(r / "rs_ign"), "forbidden skip pattern"),
+            ("neg_rust_cfg_attr", scan_dir(r / "rs_cfg"), "forbidden skip pattern"),
+            ("neg_py_skipif", scan_dir(r / "py_sk"), "forbidden skip pattern"),
+            ("neg_js_xtest", scan_dir(r / "js_xt"), "forbidden skip pattern"),
         ]
         res = [(n, (not e) if x is None else any(x in m for m in e), len(e)) for n, e, x in cases]
         for n, ok, cnt in res: print(f"[self-test] {'PASS' if ok else 'FAIL'}: {n} (errors={cnt})")

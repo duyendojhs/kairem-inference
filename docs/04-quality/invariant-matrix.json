@@ -17,7 +17,7 @@
     {"id": "I-13", "title": "Zero Silent Skips", "status": "active", "verifier": "scripts/ci/check_no_skips.py", "self_test": true},
     {"id": "I-14", "title": "Invariant-to-Test Bijection", "status": "active", "verifier": "scripts/ci/check_invariants.py", "self_test": true},
     {"id": "I-15", "title": "Test-the-Tests", "status": "active", "verifier": "scripts/verify.sh", "self_test": true},
-    {"id": "I-16", "title": "Boundary, 40-char Action SHA Pin & Single-Owner duyendojhs Lock", "status": "active", "verifier": "scripts/ci/check_action_shas.py", "self_test": true},
+    {"id": "I-16", "title": "Boundary, 40-char Action SHA Pin & Single-Owner duyendojhs Lock", "status": "active", "verifier": ["scripts/ci/check_action_shas.py", "scripts/ci/check_single_owner.py"], "self_test": true},
     {"id": "I-17", "title": "Zero Unintended Spend", "status": "planned", "target_sprint": "S3", "verifier": "rust/tests/invariants/i17_zero_unintended_spend.rs", "self_test": false},
     {"id": "I-18", "title": "Tenant Key Pool Isolation & Capability Parity", "status": "planned", "target_sprint": "S3", "verifier": "rust/tests/invariants/i18_key_pool_parity.rs", "self_test": false},
     {"id": "I-19", "title": "Rust vs Python Reference Oracle Differential & Performance Floor", "status": "planned", "target_sprint": "S5", "verifier": "ml/oracle/verify_parity.py", "self_test": false}

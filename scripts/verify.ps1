@@ -3,10 +3,10 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $Mode = if ($args.Count -gt 0) { $args[0] } else { "--all" }
 if ($Mode -notin @("--self-test-only", "--governance", "--compose", "--all")) {
-    Write-Error "Usage: verify.ps1 [--self-test-only|--governance|--compose|--all]"; exit 2
+    [Console]::Error.WriteLine("Usage: verify.ps1 [--self-test-only|--governance|--compose|--all]"); exit 2
 }
 $Py = (@("python3", "python") | ForEach-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Where-Object { $_.Source -notlike "*\WindowsApps\*" } | Select-Object -First 1).Source
-if (-not $Py) { Write-Error "Python 3 not found in PATH."; exit 1 }
+if (-not $Py) { [Console]::Error.WriteLine("Python 3 not found in PATH."); exit 1 }
 $Scripts = @("check_governance.py", "check_invariants.py", "check_action_shas.py", "check_single_owner.py", "check_no_skips.py", "verify_compose_env.py")
 function Invoke-Step([string]$Name, [string[]]$Extra = @()) {
     Write-Host "==> scripts/ci/$Name $($Extra -join ' ')"
