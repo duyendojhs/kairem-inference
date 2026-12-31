@@ -16,21 +16,21 @@ Security controls for `duyendojhs/kairem-inference` are contractually enforced b
 | BYOK Vault Encryption | AES-256-GCM + HKDF-SHA256 per-tenant/per-key derivation + tenant AAD | `I-02`, `I-18` |
 | Runtime Memory Hygiene | Immediate heap/stack scrubbing via Rust `zeroize`; redacted Debug/Display | `I-02` |
 | Tenant Isolation | `tenant_id` resolved exclusively from verified auth token or mTLS identity | `I-03`, `I-18` |
-| SSRF & Egress Defense | Scheme/port allowlist + post-DNS IP check + every HTTP redirect hop check | `I-04` |
+| SSRF & Egress Defense | HTTPS/port allowlist + post-DNS check + connect-time IP pinning + redirect checks | `I-04` |
 | Local Node Tunnel | `kairem-node` outbound-only mTLS; zero inbound ports; scoped revocable tokens | `I-11` |
-| Tamper-Evident Audit | Append-only SHA-256 hash chain over billing and security events | `I-10` |
+| Tamper-Evident Audit | Append-only keyed HMAC-SHA256 (`KAIREM_AUDIT_HMAC_SECRET`) chain + signed head anchor | `I-10` |
 | Supply Chain & CI | 40-char Action SHA pinning, single-owner `duyendojhs` lock, Security Gate | `I-16` |
 
 ## 3. BYOK Cryptography & Zero Secret Leakage (`I-02`, `I-18`)
 
-- **Authenticated Encryption:** Tenant BYOK keys are encrypted with **AES-256-GCM** using subkeys derived via **HKDF-SHA256** from a versioned master Key Encryption Key (KEK), unique CSPRNG nonces, and tenant-bound AAD to prevent cross-tenant ciphertext replay.
+- **Authenticated Encryption:** Tenant BYOK keys are encrypted with **AES-256-GCM** using subkeys derived via **HKDF-SHA256** from a versioned master Key Encryption Key (KEK) and a **per-secret random salt/DEK**, with unique CSPRNG nonces and tenant-bound AAD to prevent cross-tenant ciphertext replay and enable cryptographic erasure upon salt/DEK destruction.
 - **Memory Scrubbing:** Decrypted key buffers exist solely for upstream request authentication and are immediately scrubbed via `zeroize`.
 - **Boundary Redaction:** `Authorization`, `x-api-key`, `sk-*` tokens, BYOK keys, and node tokens are stripped from logs, traces, metrics, panic output, and HTTP error bodies.
 
 ## 4. SSRF & Private-IP Blocking (`I-04`)
 
-- All tenant-configured or dynamic upstream endpoints enforce strict HTTPS/port allowlists and validate resolved IP addresses **after DNS resolution** and on **every redirect hop**.
-- Blocked ranges include loopback (`127.0.0.0/8`, `::1`), RFC1918 (`10/8`, `172.16/12`, `192.168/16`), link-local and cloud metadata (`169.254.0.0/16`, `fe80::/10`), CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`).
+- All tenant-configured or dynamic upstream endpoints enforce a strict HTTPS scheme/port allowlist, validate resolved IP addresses **after DNS resolution**, perform **connect-time validated IP pinning** (dialing the validated IP directly with original TLS SNI/`Host` to eliminate DNS-rebinding TOCTOU), and re-validate on **every HTTP redirect hop**.
+- Blocked IP ranges include unspecified (`0.0.0.0/8`, `::`), IPv4-mapped IPv6 (`::ffff:0:0/96`), loopback (`127.0.0.0/8`, `::1`), RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local and cloud metadata (`169.254.0.0/16`, `fe80::/10`), CGNAT (`100.64.0.0/10`), IPv6 ULA (`fc00::/7`), and multicast/reserved (`224.0.0.0/4`, `240.0.0.0/4`, `255.255.255.255/32`, `ff00::/8`).
 
 ## 5. Local Node Outbound-Only & Least Privilege (`I-11`)
 
