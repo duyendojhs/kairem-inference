@@ -1,6 +1,8 @@
-//! HTTP gateway ingress and fail-closed authentication boundary (ADR-005, I-02, I-03).
+//! HTTP gateway ingress, fail-closed authentication, and SSRF-guarded egress transport (ADR-005, ADR-008, I-02, I-03, I-04).
 
 #![forbid(unsafe_code)]
+
+pub mod transport;
 
 use http::Request;
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
