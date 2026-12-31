@@ -292,6 +292,7 @@ dependencies = [
  "ring",
  "subtle",
  "tracing-core",
+ "url",
  "uuid",
  "zeroize",
 ]
