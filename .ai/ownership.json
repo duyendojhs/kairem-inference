@@ -9,6 +9,7 @@
     "rust/Cargo.lock",
     "rust/.gitignore",
     "rust/rust-toolchain.toml",
+    "rust/deny.toml",
     ".env.example",
     ".gitignore",
     ".gitattributes",
