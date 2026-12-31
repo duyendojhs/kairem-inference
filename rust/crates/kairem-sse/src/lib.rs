@@ -35,13 +35,16 @@ impl FrameTap {
         let mut frames = 0;
 
         while let Some(pos) = memchr::memchr2(b'\r', b'\n', chunk) {
-            if pos > 0 {
+            let (prefix, rest) = chunk.split_at(pos);
+            let Some((&delim, tail)) = rest.split_first() else {
+                break;
+            };
+            if !prefix.is_empty() {
                 self.in_frame = true;
                 self.line_has_bytes = true;
                 self.after_cr = false;
             }
 
-            let delim = chunk[pos];
             if delim == b'\n' && self.after_cr {
                 self.after_cr = false;
             } else {
@@ -54,7 +57,7 @@ impl FrameTap {
                 self.after_cr = delim == b'\r';
             }
 
-            chunk = &chunk[pos + 1..];
+            chunk = tail;
         }
 
         if !chunk.is_empty() {
