@@ -1,5 +1,7 @@
 # Kairem Universal AI Inference Mesh
 
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/19123/badge)](https://www.bestpractices.dev/projects/19123)
+
 Kairem is a unified, multi-provider AI inference router and observability mesh designed for deterministic cost accounting, adaptive model routing, and cryptographic auditability.
 
 ## Domains & Surfaces
@@ -22,6 +24,7 @@ Kairem is a unified, multi-provider AI inference router and observability mesh d
 
 - [Build Contract (`docs/BUILD-CONTRACT.md`)](docs/BUILD-CONTRACT.md) — System invariants (`I-01..I-19`), module boundaries, and API/schema contracts
 - [Architecture Decision Records (`docs/adr/`)](docs/adr/) — Immutable design decisions and rationale
+- [Changelog (`CHANGELOG.md`)](CHANGELOG.md) — Release history and security fix notes
 
 ## Quick Start (Bootstrap)
 

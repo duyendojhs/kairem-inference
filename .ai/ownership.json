@@ -15,6 +15,7 @@
     ".gitattributes",
     ".editorconfig",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "director": {
