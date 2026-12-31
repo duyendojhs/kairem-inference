@@ -8,14 +8,15 @@
 
 | Deliverable | Path | Status |
 | :--- | :--- | :--- |
-| Frozen Build Contract (`I-01..I-19`, `D-01..D-12`, `S0–S6`) | `docs/BUILD-CONTRACT.md` | Merged (`main`) |
-| Security, Privacy & Contribution Charters | `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md` | Merged (`main`) |
-| Requirements, Use Cases (`UC-01..UC-06`) & MVP Acceptance | `docs/01-requirements/` | Merged (`main`) |
-| 13-Crate Modular Architecture, Canonical IR, Sequences & Matrix | `docs/02-architecture/` | Merged (`main`) |
-| Complete ADR Set (`ADR-001..ADR-012`) & Index | `docs/adr/` | Batch 1 merged; Batch 2 in PR #17 (Issue #6) |
-| End-to-End Traceability Matrix | `docs/traceability.md` | Authored in PR #17 (Issue #6) |
-| AI Harness & 20-Agent Operating Protocols | `AGENTS.md`, `.ai/` | Merged (`main`) |
-| Docker Compose Skeleton & Self-Tested Env Validator | `compose.yml`, `compose.prod.yml`, `scripts/ci/verify_compose_env.py` | Merged (`main`) |
+| Repo Bootstrap, Single-Owner Lock & GitHub Templates | `.github/CODEOWNERS`, `dependabot.yml`, templates | Merged (`main`, PR #11) |
+| Frozen Build Contract (`I-01..I-19`, `D-01..D-12`, `S0–S6`) & Policy Charters | `docs/BUILD-CONTRACT.md`, `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md` | Merged (`main`, PR #15) |
+| Requirements (`UC-01..UC-06`), MVP Acceptance & 13-Crate Architecture | `docs/01-requirements/`, `docs/02-architecture/` | Merged (`main`, PR #13) |
+| Complete ADR Set (`ADR-001..ADR-012`) & Traceability Matrix | `docs/adr/`, `docs/traceability.md` | Merged (`main`, PR #14, #17) |
+| AI Harness & 20-Agent Operating Protocols | `AGENTS.md`, `.ai/` | Merged (`main`, PR #16) |
+| Docker Compose Skeleton & Self-Tested Env Validator | `compose.yml`, `compose.prod.yml`, `scripts/ci/verify_compose_env.py` | Merged (`main`, PR #12) |
+| Invariant Matrix & Meta-Test Suite (`I-12..I-16`) | `docs/04-quality/invariant-matrix.json`, `scripts/ci/check_*.py`, `scripts/verify.{sh,ps1}` | Merged (`main`, PR #18, #20) |
+| Smart Path-Filtered CI Workflow & Required `CI Gate` | `.github/workflows/ci.yml`, `scripts/ci/check_ci_gate_logic.py` | Merged (`main`, PR #21) |
+| `Security Gate`, `nightly.yml` & S0 Handoff Baseline | `.github/workflows/security.yml`, `.github/workflows/nightly.yml`, `docs/HANDOFF.md` | Open (PR #22) |
 
 ## 2. Live Domain & Cloudflare Edge Setup (`kairem.com`)
 
@@ -31,27 +32,28 @@
 ```text
 .
 ├── .ai/                      # 20-agent modular operating workflows & perf audit rules
-├── .github/                  # CODEOWNERS, dependabot, PR/issue templates (CI workflows next)
+├── .github/                  # CODEOWNERS, dependabot, templates, ci.yml, security.yml, nightly.yml
 ├── docs/
 │   ├── BUILD-CONTRACT.md     # Frozen v1.0 invariants (I-01..I-19) & sprint gates
-│   ├── HANDOFF.md            # This S0 baseline & open-task handoff
+│   ├── HANDOFF.md            # This S0 completion baseline & S1 kickoff handoff
 │   ├── traceability.md       # UC/Req -> ADR-001..012 -> I-01..I-19 -> S0..S6 matrix
 │   ├── 01-requirements/      # product-brief, use-cases (UC-01..06), mvp-acceptance
 │   ├── 02-architecture/      # 13-crate DAG, canonical-ir, protocol-matrix, sequences
+│   ├── 04-quality/           # invariant-matrix.json (1-to-1 bijection with BUILD-CONTRACT)
 │   └── adr/                  # README index + ADR-001..ADR-012 (all Accepted)
-├── scripts/ci/               # verify_compose_env.py (--self-test verified)
+├── scripts/                  # verify.sh, verify.ps1, and ci/*.py (--self-test verified)
 ├── compose.yml / compose.prod.yml / .env.example
 └── AGENTS.md / README.md / SECURITY.md / PRIVACY.md / CONTRIBUTING.md
 ```
 
 ## 4. Open Tasks & Next Execution Gates
 
-### Remaining Sprint S0 (CI/CD, Meta-Tests & Branch Protection)
-- **Issue #8 (`mod:metatest`):** Seed `docs/04-quality/invariant-matrix.json` and implement meta-test suite enforcing `I-12`, `I-13` (zero skips), `I-14` (bijection), `I-15` (`--self-test`), and `I-16` (40-char SHA pinning & single-owner lock).
-- **Issue #9 (`mod:cicd`):** Implement smart path-filtered CI workflow (`dorny/paths-filter`, `Swatinem/rust-cache`, `cargo-nextest`) aggregating into a single required `CI Gate` (`ADR-011`).
-- **Issue #10 (`mod:cicd`, `type:security`):** Implement `Security Gate`, Nightly skeleton (`cargo-mutants`, `I-19` benchmark hook), and enforce `main` branch protection requiring `CI Gate` + `Security Gate`.
+### Completed Sprint S0 Exit Gate (PR #11–#22)
+- **Sprint S0 Complete (`#11`–`#22`):** Frozen contract, governance charters, requirements, 13-crate architecture, `ADR-001..ADR-012`, traceability matrix, Docker Compose baseline, meta-test suite (`I-12..I-16`), path-filtered `CI Gate` (`ci.yml`), `Security Gate` (`security.yml`), and `nightly.yml` verification skeleton are complete.
+- **Branch Protection Activation:** Enforce `main` branch protection requiring both `CI Gate` and `Security Gate` status checks upon PR #22 merge.
 
-### Upcoming Sprint S1 (Rust Core, Storage, Auth & Security Foundation)
-- Bootstrap the 13-crate Cargo workspace (`kairem-gateway`, `kairem-node`, `kairem-ir`, `kairem-security`, `kairem-storage`, etc.) obeying the acyclic crate DAG (`ADR-001`, `I-16`).
-- Ship PostgreSQL 16 `sqlx` migrations for tenants, encrypted BYOK vault (`AES-256-GCM` + `HKDF-SHA256` + AAD `(tenant_id, provider_id, key_id, kek_version)` + `zeroize`), idempotent usage ledger (`request_id`), and keyed `HMAC-SHA256` audit chain (`ADR-005`, `ADR-006`, `ADR-009`, `I-02`, `I-03`, `I-10`).
-- Ship redacting `tracing` visitor + `Debug`/`Display` ZPR guards (`ADR-003`, `I-01`, `I-02`) and connect-time IP-pinning SSRF guard (`ADR-008`, `I-04`) with 100% offline PR tests (`I-12`).
+### Sprint S1 Kickoff Pointers (Rust Core, Storage, Security & Benchmark Foundation)
+- **Local Toolchain Prep:** Install `rustup` locally (stable Rust toolchain + `clippy`, `rustfmt`, `cargo-nextest`, `cargo-mutants`) before bootstrapping crates.
+- **Workspace Bootstrap (`rust/`):** Initialize the Cargo workspace obeying the acyclic crate DAG (`ADR-001`, `I-16`), starting with core crates `kairem-ir` (Canonical IR), `kairem-sse` (zero-copy SSE parser), and `kairem-security` (ZPR redacting `tracing` visitor, `AES-256-GCM` + `HKDF-SHA256` + AAD BYOK envelope with `zeroize`, connect-time IP-pinning SSRF guard per `ADR-003`, `ADR-005`, `ADR-008`, `I-01`, `I-02`, `I-04`).
+- **Rust-vs-Python Benchmark Hook (`benchmarks/rust-vs-python/`):** Seed the reproducible microbenchmark harness early in S1 (mandatory `S5` exit gate per `I-19`) validating `100%` exact parity, `>= 2.0x` RPS hard floor (target `>= 3.0x–4.0x`), `<= 1/3` p99 overhead (target `<= 1/4`), and `<= 1/3` peak RSS RAM (target `<= 1/4`), wired into `nightly.yml`.
+- **Storage & Audit Foundations:** Ship PostgreSQL 16 `sqlx` migrations for tenants, encrypted BYOK vault, idempotent usage ledger (`request_id`), and keyed `HMAC-SHA256` audit chain (`ADR-006`, `ADR-009`, `I-03`, `I-10`) with 100% offline PR tests (`I-12`).
