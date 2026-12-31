@@ -8,6 +8,7 @@ OWNER = "duyendojhs"
 ALLOWED_AUTHORS = {
     f"{OWNER} <duyendo.1603@gmail.com>",
     f"{OWNER} <90566863+duyendojhs@users.noreply.github.com>",
+    "dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
 }
 ALLOWED_COMMITTERS = ALLOWED_AUTHORS | {"GitHub <noreply@github.com>"}
 ALLOWED_AUTHOR_INPUTS = ALLOWED_AUTHORS | {OWNER, "duyendo.1603@gmail.com"}
@@ -102,6 +103,7 @@ def run_self_tests() -> int:
         ("pos_single_owner", run_case(), None),
         ("pos_md_inline_code_tag", run_case(doc="Avoid `@v4` or `@vN` tags; owner @duyendojhs.\n"), None),
         ("pos_github_merge_committer", run_git_case("duyendojhs", "90566863+duyendojhs@users.noreply.github.com", "GitHub", "noreply@github.com"), None),
+        ("pos_dependabot_commit_author", run_git_case("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com", "GitHub", "noreply@github.com"), None),
         ("neg_foreign_codeowner", run_case(co="* @duyendojhs @outsider\n"), "unauthorized CODEOWNERS handle: @outsider"),
         ("neg_empty_codeowners", run_case(co="# only comment\n"), "empty CODEOWNERS"),
         ("neg_doc_handle_punct", run_case(doc="Owner: @outsider.\n"), "unauthorized handle @outsider"),
