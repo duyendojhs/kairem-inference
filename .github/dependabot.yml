@@ -1,30 +1,237 @@
-# Cargo (/rust), pip (/ml), and npm (/frontend) ecosystems will be added
-# when their manifests land in S1/S5.
+# Kairem Dependabot v2 Governance Policy (Single Owner: @duyendojhs)
+#
+# 3-Tier Dependency Policy:
+#   1. Security advisories (CVEs): Delivered immediately via GitHub Dependabot
+#      Security Updates (automatically bypasses cooldown and major-ignore rules).
+#   2. Pinned Infrastructure (postgres, redis): Patch, bugfix, and security
+#      updates ONLY. Both semver-major and semver-minor are ignored so pinned
+#      engine tracks never auto-jump without explicit migration review.
+#   3. CI Actions, Reverse Proxy/Tunnel, Security Tooling: Non-breaking minor
+#      and patch updates are grouped weekly after supply-chain cooldown. All
+#      routine semver-major bumps are ignored (manual ADR/PR only).
+#
+# CI Cost & Noise Control:
+#   - Strict open-pull-requests-limit per ecosystem.
+#   - rebase-strategy: "disabled" prevents CI churn on every main merge; trigger
+#     a manual Dependabot rebase comment only when a PR is ready to merge.
+#   - Weekly Monday 03:00 UTC schedule aligned with .github/workflows/security.yml.
+
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
+    target-branch: "main"
     schedule:
       interval: "weekly"
+      day: "monday"
+      time: "03:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 2
+    rebase-strategy: "disabled"
+    reviewers:
+      - "duyendojhs"
+    assignees:
+      - "duyendojhs"
+    labels:
+      - "dependencies"
+      - "github_actions"
+      - "type:ci-cd"
+      - "mod:cicd"
+    commit-message:
+      prefix: "ci"
+      include: "scope"
     cooldown:
       default-days: 7
+      semver-major-days: 30
+      semver-minor-days: 14
+      semver-patch-days: 7
+    ignore:
+      # Routine major Action bumps require manual SHA + breaking-change review.
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
     groups:
-      github-actions:
+      github-actions-safe:
         patterns:
           - "*"
         update-types:
           - "minor"
           - "patch"
+
   - package-ecosystem: "docker-compose"
     directory: "/"
+    target-branch: "main"
     schedule:
       interval: "weekly"
+      day: "monday"
+      time: "03:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 2
+    rebase-strategy: "disabled"
+    reviewers:
+      - "duyendojhs"
+    assignees:
+      - "duyendojhs"
+    labels:
+      - "dependencies"
+      - "docker_compose"
+      - "type:infra"
+      - "mod:infra"
+    commit-message:
+      prefix: "chore(deps)"
     cooldown:
-      default-days: 7
+      default-days: 14
+      semver-major-days: 30
+      semver-minor-days: 14
+      semver-patch-days: 7
+    ignore:
+      # Patch and security updates only on the pinned PostgreSQL engine track.
+      - dependency-name: "postgres"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+      # Patch and security updates only on the pinned Redis 7 engine track.
+      - dependency-name: "redis"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+      # All other Compose services (e.g., cloudflared, caddy): no auto-major bumps.
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
     groups:
-      docker-compose:
+      docker-compose-safe:
         patterns:
           - "*"
         update-types:
           - "minor"
           - "patch"
+
+  - package-ecosystem: "pip"
+    directory: "/.github"
+    target-branch: "main"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "03:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 1
+    rebase-strategy: "disabled"
+    reviewers:
+      - "duyendojhs"
+    assignees:
+      - "duyendojhs"
+    labels:
+      - "dependencies"
+      - "type:security"
+      - "mod:cicd"
+    commit-message:
+      prefix: "ci(deps)"
+    cooldown:
+      default-days: 7
+      semver-major-days: 30
+      semver-minor-days: 14
+      semver-patch-days: 7
+    ignore:
+      # Routine major Python CI security tool bumps require manual verification.
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+    groups:
+      ci-security-python:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # ---------------------------------------------------------------------------
+  # Planned S1/S5 Expansion Templates (uncomment when manifests land)
+  # ---------------------------------------------------------------------------
+  #
+  # S1: Rust workspace (/rust/Cargo.toml)
+  # - package-ecosystem: "cargo"
+  #   directory: "/rust"
+  #   target-branch: "main"
+  #   schedule:
+  #     interval: "weekly"
+  #     day: "monday"
+  #     time: "03:00"
+  #     timezone: "UTC"
+  #   open-pull-requests-limit: 2
+  #   rebase-strategy: "disabled"
+  #   reviewers: ["duyendojhs"]
+  #   assignees: ["duyendojhs"]
+  #   labels: ["dependencies"]
+  #   commit-message:
+  #     prefix: "chore(deps)"
+  #   cooldown:
+  #     default-days: 7
+  #     semver-major-days: 30
+  #     semver-minor-days: 14
+  #     semver-patch-days: 7
+  #   ignore:
+  #     - dependency-name: "*"
+  #       update-types: ["version-update:semver-major"]
+  #   groups:
+  #     rust-crates-safe:
+  #       patterns: ["*"]
+  #       update-types: ["minor", "patch"]
+  #
+  # S1: Python ML & Reference Oracle (/ml/pyproject.toml)
+  # - package-ecosystem: "pip"
+  #   directory: "/ml"
+  #   target-branch: "main"
+  #   schedule:
+  #     interval: "weekly"
+  #     day: "monday"
+  #     time: "03:00"
+  #     timezone: "UTC"
+  #   open-pull-requests-limit: 2
+  #   rebase-strategy: "disabled"
+  #   reviewers: ["duyendojhs"]
+  #   assignees: ["duyendojhs"]
+  #   labels: ["dependencies"]
+  #   commit-message:
+  #     prefix: "chore(deps)"
+  #   cooldown:
+  #     default-days: 7
+  #     semver-major-days: 30
+  #     semver-minor-days: 14
+  #     semver-patch-days: 7
+  #   ignore:
+  #     - dependency-name: "*"
+  #       update-types: ["version-update:semver-major"]
+  #   groups:
+  #     python-ml-safe:
+  #       patterns: ["*"]
+  #       update-types: ["minor", "patch"]
+  #
+  # S5: Next.js Frontend (/frontend/package.json)
+  # - package-ecosystem: "npm"
+  #   directory: "/frontend"
+  #   target-branch: "main"
+  #   schedule:
+  #     interval: "weekly"
+  #     day: "monday"
+  #     time: "03:00"
+  #     timezone: "UTC"
+  #   open-pull-requests-limit: 2
+  #   rebase-strategy: "disabled"
+  #   reviewers: ["duyendojhs"]
+  #   assignees: ["duyendojhs"]
+  #   labels: ["dependencies"]
+  #   commit-message:
+  #     prefix: "chore(deps)"
+  #   cooldown:
+  #     default-days: 14
+  #     semver-major-days: 30
+  #     semver-minor-days: 14
+  #     semver-patch-days: 7
+  #   ignore:
+  #     - dependency-name: "*"
+  #       update-types: ["version-update:semver-major"]
+  #   groups:
+  #     frontend-npm-safe:
+  #       patterns: ["*"]
+  #       update-types: ["minor", "patch"]
