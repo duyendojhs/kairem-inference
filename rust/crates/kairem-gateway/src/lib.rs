@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod abort;
 pub mod dispatch;
+pub mod pipeline;
 pub mod transport;
 
 use http::Request;
