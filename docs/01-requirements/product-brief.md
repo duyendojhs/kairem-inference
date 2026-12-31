@@ -23,7 +23,7 @@ Kairem is a universal AI inference mesh that unifies cloud APIs, free-tier pools
 
 - **Hub-and-Spoke Protocol Translation:** Speak any major coding-agent protocol at ingress and dispatch to any backend via Canonical IR v1 with a lossless fast-path when protocols match.
 - **Deterministic Financial & Quota Control:** Atomic pre-flight quota/key leasing in Redis 7 and append-only micro-USD settlement in PostgreSQL 16.
-- **BYOK Zero-Trust Security:** Per-tenant `AES-256-GCM` encryption (`HKDF-SHA256` derived keys + `zeroize` RAM) with hard fail-closed budget caps (`I-17`) and zero prompt/secret leakage (`I-01`).
+- **BYOK Zero-Trust Security:** Per-tenant `AES-256-GCM` encryption (`HKDF-SHA256` derived keys + `zeroize` RAM, `I-02`), zero-prompt-retention default (`I-01`), and fail-closed hard budget caps (`I-17`).
 - **Verifiable Performance:** Rust modular monolith hot path continuously audited against a Python differential oracle.
 
 ## 4. Explicit Anti-Goals (MVP)
