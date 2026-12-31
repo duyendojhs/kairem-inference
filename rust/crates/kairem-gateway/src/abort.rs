@@ -104,6 +104,9 @@ impl ClientStream {
 
 /// Bridges an upstream byte producer through [`StreamTranslator`] into a [`ClientStream`] with immediate abort propagation (`I-08`).
 ///
+/// Each channel buffers between 1 and 64 chunks. This bounds read-ahead even
+/// when a caller requests a capacity larger than Tokio can represent.
+///
 /// Dropping the returned [`ClientStream`] or calling [`ClientStream::abort`] immediately fires
 /// [`AbortSignal`] and aborts the spawned upstream task so upstream connections and token
 /// generation terminate well within the `< 50ms` contract ceiling.
@@ -112,7 +115,7 @@ where
     F: FnOnce(AbortSignal, mpsc::Sender<Vec<u8>>) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let cap = buffer.max(1);
+    let cap = buffer.clamp(1, 64);
     let (abort_handle, abort_signal) = abort_channel();
     let (upstream_tx, mut upstream_rx) = mpsc::channel::<Vec<u8>>(cap);
     let (client_tx, client_rx) = mpsc::channel::<Result<Vec<u8>, ProtocolError>>(cap);
