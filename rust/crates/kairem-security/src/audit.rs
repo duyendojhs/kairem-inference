@@ -988,6 +988,8 @@ mod tests {
                 sample_event(&keyring, "policy.update", 2, 2000),
             )
             .unwrap();
+        assert_eq!(e2.seq_no(), 2);
+        assert_eq!(e2.prev_mac(), e1.entry_mac());
         assert_eq!(e2.hmac_key_version(), 2);
 
         let e3 = keyring
@@ -1085,12 +1087,30 @@ mod tests {
             keyring.verify_chain(&[e1.clone(), e1.clone()]),
             Err(AuditError::BrokenChainLink { seq_no: 1 })
         );
-        let mut zero_seq = chain;
+        let mut zero_seq = chain.clone();
         zero_seq[0].seq_no = 0;
         assert_eq!(
             keyring.verify_chain(&zero_seq),
             Err(AuditError::InvalidSeqNo)
         );
+
+        let mut max_seq = chain.clone();
+        max_seq[0].seq_no = MAX_PG_BIGINT;
+        assert_eq!(
+            keyring.verify_chain(&max_seq),
+            Err(AuditError::BrokenChainLink {
+                seq_no: MAX_PG_BIGINT
+            })
+        );
+
+        for overflow in [MAX_PG_BIGINT + 1, MAX_PG_BIGINT + 2] {
+            let mut overflow_seq = chain.clone();
+            overflow_seq[0].seq_no = overflow;
+            assert_eq!(
+                keyring.verify_chain(&overflow_seq),
+                Err(AuditError::InvalidSeqNo)
+            );
+        }
     }
 
     #[test]
@@ -1136,6 +1156,7 @@ mod tests {
         assert_eq!(vk_v1.public_key_bytes(), signer_v1.public_key_bytes());
 
         let signer_v2 = AnchorSigningKey::from_seed(2, Zeroizing::new([0x66u8; 32])).unwrap();
+        assert_eq!(signer_v2.version(), 2);
         let mut verifier_ring = AnchorVerifierRing::new(vk_v1);
         assert_eq!(
             verifier_ring.add_key(vk_v1),
@@ -1175,7 +1196,15 @@ mod tests {
             Err(AuditError::InvalidSeqNo)
         );
         assert_eq!(
+            signer_v1.sign_head(MAX_PG_BIGINT + 2, e1.entry_mac(), 100),
+            Err(AuditError::InvalidSeqNo)
+        );
+        assert_eq!(
             signer_v1.sign_head(1, e1.entry_mac(), MAX_PG_BIGINT + 1),
+            Err(AuditError::TimestampOutOfRange)
+        );
+        assert_eq!(
+            signer_v1.sign_head(1, e1.entry_mac(), MAX_PG_BIGINT + 2),
             Err(AuditError::TimestampOutOfRange)
         );
         assert_eq!(
@@ -1183,21 +1212,44 @@ mod tests {
             Err(AuditError::AnchorHeadMismatch { seq_no: 1 })
         );
 
+        // Exact MAX_PG_BIGINT boundary values succeed on both sign_head and verify_anchor.
+        let max_anchor = signer_v1
+            .sign_head(MAX_PG_BIGINT, e1.entry_mac(), MAX_PG_BIGINT)
+            .unwrap();
+        assert_eq!(vk_v1.verify_anchor(&max_anchor), Ok(()));
+
         let a1 = signer_v1.sign_head(1, e1.entry_mac(), 150).unwrap();
         assert_eq!(a1.seq_no(), 1);
         assert_eq!(a1.head_mac(), e1.entry_mac());
         assert_eq!(a1.timestamp_ms(), 150);
         assert_eq!(a1.signer_key_version(), 1);
-        assert_eq!(a1.signature().len(), 64);
+        assert_ne!(a1.signature(), [0u8; 64]);
+        assert_ne!(a1.signature(), [1u8; 64]);
+        assert!(
+            UnparsedPublicKey::new(&ED25519, &signer_v1.public_key_bytes())
+                .verify(
+                    &canonical_anchor_bytes(
+                        a1.seq_no(),
+                        &a1.head_mac(),
+                        a1.timestamp_ms(),
+                        a1.signer_key_version(),
+                    ),
+                    &a1.signature(),
+                )
+                .is_ok()
+        );
 
         let a3 = signer_v2.sign_head(3, e3.entry_mac(), 350).unwrap();
+        assert_eq!(a3.seq_no(), 3);
+        assert_eq!(a3.signer_key_version(), 2);
 
+        // Non-decreasing anchors (including repeated same seq_no) verify cleanly.
         assert_eq!(
             verify_audit_snapshot(
                 &hmac_ring,
                 &verifier_ring,
                 &entries,
-                &[a1.clone(), a3.clone()],
+                &[a1.clone(), a1.clone(), a3.clone()],
             ),
             Ok(Some((3, e3.entry_mac())))
         );
@@ -1240,11 +1292,26 @@ mod tests {
             verifier_ring.verify_anchor(&bad_ts),
             Err(AuditError::AnchorSignatureInvalid)
         );
-        let mut bad_ver = a1;
+        let mut bad_ver = a1.clone();
         bad_ver.signer_key_version = 99;
         assert_eq!(
             verifier_ring.verify_anchor(&bad_ver),
             Err(AuditError::UnknownAnchorKeyVersion(99))
         );
+
+        // Direct verify_anchor boundary checks on seq_no and timestamp_ms.
+        for invalid_seq in [0, MAX_PG_BIGINT + 1, MAX_PG_BIGINT + 2] {
+            let mut bad_seq = a1.clone();
+            bad_seq.seq_no = invalid_seq;
+            assert_eq!(vk_v1.verify_anchor(&bad_seq), Err(AuditError::InvalidSeqNo));
+        }
+        for invalid_ts in [MAX_PG_BIGINT + 1, MAX_PG_BIGINT + 2] {
+            let mut bad_ts_range = a1.clone();
+            bad_ts_range.timestamp_ms = invalid_ts;
+            assert_eq!(
+                vk_v1.verify_anchor(&bad_ts_range),
+                Err(AuditError::TimestampOutOfRange)
+            );
+        }
     }
 }

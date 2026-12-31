@@ -26,10 +26,14 @@ allow = [
 ]
 
 [bans]
-multiple-versions = "warn"
+multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
+skip = [
+    { crate = "windows-sys@0.52.0", reason = "Pulled transitively by ring 0.17 while mio/socket2 use windows-sys 0.61" },
+    { crate = "windows-link@0.2.1", reason = "Pulled transitively by windows-sys 0.61 while tokio 1.55 uses windows-link 0.101" },
+]
 
 [sources]
 unknown-registry = "deny"

@@ -206,9 +206,9 @@ impl ByokVault {
         self.active_version
     }
 
-    /// Registers a legacy KEK for opening previously sealed records.
+    /// Registers a legacy KEK strictly older than `active_version` for opening previously sealed records.
     pub fn add_legacy_kek(&mut self, kek: MasterKek) -> Result<(), VaultError> {
-        if self.keks.contains_key(&kek.version()) {
+        if kek.version() >= self.active_version || self.keks.contains_key(&kek.version()) {
             return Err(VaultError::InvalidKekVersion);
         }
         self.keks.insert(kek.version(), kek);
@@ -218,7 +218,7 @@ impl ByokVault {
     /// Rotates the active sealing key to a strictly newer version, keeping older KEKs for reads.
     pub fn rotate_kek(&mut self, new_active: MasterKek) -> Result<(), VaultError> {
         let next_version = new_active.version();
-        if next_version <= self.active_version || self.keks.contains_key(&next_version) {
+        if next_version <= self.active_version {
             return Err(VaultError::InvalidKekVersion);
         }
         self.keks.insert(next_version, new_active);
@@ -533,6 +533,32 @@ mod tests {
             Err(VaultError::InvalidSaltLength)
         );
 
+        // Exact MIN_SALT_LEN (16-byte) salt record opens cleanly.
+        let min_salt = vec![0xA5u8; MIN_SALT_LEN];
+        let min_nonce = [0x5Au8; NONCE_LEN];
+        let dek = derive_dek(&kek(1, 0x44), m.tenant_id(), &min_salt).unwrap();
+        let cipher = Aes256Gcm::new_from_slice(dek.as_ref()).unwrap();
+        let aad = canonical_aad(&m);
+        let ct = cipher
+            .encrypt(
+                &Nonce::from(min_nonce),
+                Payload {
+                    msg: b"min-salt-secret",
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let exact_min_salt_record = SealedByokRecord {
+            kek_version: 1,
+            salt: min_salt,
+            nonce: min_nonce,
+            ciphertext: ct,
+        };
+        assert_eq!(
+            vault.open(&m, &exact_min_salt_record).unwrap().as_slice(),
+            b"min-salt-secret"
+        );
+
         for ct_len in [0, TAG_LEN] {
             let short_ct = SealedByokRecord {
                 kek_version: 1,
@@ -606,9 +632,29 @@ mod tests {
             b"sk-ant-v2-secret"
         );
 
-        // Fresh v2 vault with add_legacy_kek(v1) can open v1 records.
+        // Fresh v2 vault rejects rotating to lower/equal version and rejects non-legacy >= active_version.
         let mut fresh = ByokVault::new(kek(2, 0x66));
+        assert_eq!(
+            fresh.rotate_kek(kek(1, 0x55)),
+            Err(VaultError::InvalidKekVersion)
+        );
+        assert_eq!(
+            fresh.rotate_kek(kek(2, 0x77)),
+            Err(VaultError::InvalidKekVersion)
+        );
+        assert_eq!(
+            fresh.add_legacy_kek(kek(2, 0x77)),
+            Err(VaultError::InvalidKekVersion)
+        );
+        assert_eq!(
+            fresh.add_legacy_kek(kek(3, 0x77)),
+            Err(VaultError::InvalidKekVersion)
+        );
         fresh.add_legacy_kek(kek(1, 0x55)).unwrap();
+        assert_eq!(
+            fresh.add_legacy_kek(kek(1, 0x88)),
+            Err(VaultError::InvalidKekVersion)
+        );
         assert_eq!(
             fresh.open(&m_v1, &rec_v1).unwrap().as_slice(),
             b"sk-ant-v1-secret"
