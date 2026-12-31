@@ -1,9 +1,8 @@
 # Production VPS topology (standalone; no host-exposed DB/cache ports).
-# Documented production-only env vars: REDIS_PASSWORD
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.6-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-kairem}
@@ -21,7 +20,7 @@ services:
       start_period: 10s
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4-alpine
     restart: unless-stopped
     command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD}
     environment:
@@ -49,7 +48,7 @@ services:
 
   # Sprint S3 integration point: `kairem-gateway` Rust service plugs in here:
   #   kairem-gateway:
-  #     image: ghcr.io/duyendojhs/kairem-gateway:latest
+  #     image: ghcr.io/duyendojhs/kairem-gateway:<git-sha>
   #     restart: unless-stopped
   #     depends_on:
   #       postgres: { condition: service_healthy }
