@@ -1,0 +1,65 @@
+# Production VPS topology (standalone; no host-exposed DB/cache ports).
+
+services:
+  postgres:
+    image: postgres:16.6-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kairem}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-kairem}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - kairem_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kairem} -d ${POSTGRES_DB:-kairem}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+    networks:
+      - kairem_internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  cloudflared:
+    image: cloudflare/cloudflared:2025.4.0
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN}
+    networks:
+      - kairem_edge
+
+  # Sprint S3 integration point: `kairem-gateway` Rust service plugs in here:
+  #   kairem-gateway:
+  #     image: ghcr.io/duyendojhs/kairem-gateway:<git-sha>
+  #     restart: unless-stopped
+  #     depends_on:
+  #       postgres: { condition: service_healthy }
+  #       redis: { condition: service_healthy }
+  #     networks: [kairem_internal, kairem_edge]
+
+networks:
+  kairem_internal:
+    internal: true
+  kairem_edge:
+
+volumes:
+  pg_data:
+  redis_data:
