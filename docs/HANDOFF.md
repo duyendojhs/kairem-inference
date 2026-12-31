@@ -1,36 +1,38 @@
-# Sprint S1 Engineering Handoff Baseline
+# Sprint S2 Engineering Handoff Baseline
 
 - **Repository:** `duyendojhs/kairem-inference` (Single Owner: `@duyendojhs`)
 - **Contract Baseline:** [`docs/BUILD-CONTRACT.md`](BUILD-CONTRACT.md) **v1.0 (Frozen for S0–S6)**
 - **Snapshot Date:** `2026-12-31`
-- **Verified `main` SHA (Pre-Handoff):** `47deef2`
+- **Verified `main` SHA (Pre-Handoff):** `f9e0bb4`
 
-## 1. Completed Milestones (`S0`, `S0.1`, `S0.2`, `S1`)
+## 1. Completed Milestones (`S0`, `S0.1`, `S0.2`, `S1`, `S2`)
 
 ### Sprint S0 / S0.1 / S0.2 — Governance, Architecture & Big-Tech CI/CD Baseline
-- Frozen Build Contract (`I-01..I-19`, `D-01..D-12`, `S0–S6`), Apache-2.0 `LICENSE`, `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md`, 13-crate DAG architecture, `ADR-001..ADR-012`, `docs/traceability.md`, extensible `.ai/` agent ownership & 10 Big-Tech playbooks, Docker Compose dev/prod skeletons (`compose.yml`, `compose.prod.yml`), Node 24 SHA-pinned CI/Security/Nightly/Scorecard workflows, zero-dep Python AST mutation engine (`94.8%` kill score), Big-Tech Dependabot cooldown/grouping policy, and `main` branch + tag protection rulesets.
+- Frozen Build Contract (`I-01..I-19`, `D-01..D-12`, `S0–S6`), Apache-2.0 `LICENSE`, `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md`, 13-crate DAG architecture, `ADR-001..ADR-012`, `docs/traceability.md`, extensible `.ai/` agent ownership & 10 Big-Tech playbooks, Docker Compose dev/prod skeletons (`compose.yml`, `compose.prod.yml`), Node 24 SHA-pinned CI/Security/Nightly/Scorecard workflows, zero-dep Python AST mutation engine (`94.8%` kill score), Big-Tech Dependabot policy, OpenSSF Best Practices **Passing** badge (`#19123`), and `main` branch + tag protection rulesets.
 
-### Sprint S1 — Rust Core, Security, Storage, Audit & Benchmark Foundation (`18/18` Issues Closed)
+### Sprint S1 — Core Rust Workspace, Security, Storage & Audit (`18/18` Issues Closed)
+- Pinned Rust `1.101.0` (`#![forbid(unsafe_code)]`, `check_rust_boundaries.py`, `cargo-nextest` JUnit zero-skip, `rust/deny.toml` `multiple-versions = "deny"`), PostgreSQL 16 RLS (`0001..0004`), Redis 7 tenant smoke, `kairem-ir::Route::passthrough`, `kairem-sse::FrameTap`, `kairem-security::{auth,privacy,ssrf,vault,audit}`, `kairem-storage::{byok,ledger,redis,audit}`, `kairem-gateway::{authenticate,dispatch,transport}`, `cargo-fuzz` targets (`sse_frame_tap`, `ssrf_url`), and `I-01..I-04`, `I-10`, `I-12..I-16`.
+
+### Sprint S2 — Multi-Protocol Gateway, Canonical IR, 1-Byte SSE & `< 50ms` Abort (`6/6` Issues)
 
 | Area | Key Deliverables | PRs |
 | :--- | :--- | :--- |
-| Rust 2024 Workspace & Supply-Chain Hardening | Pinned `1.101.0`, `#![forbid(unsafe_code)]`, `check_rust_boundaries.py` (`100%` AST kill), `cargo-nextest` JUnit zero-skip, `rust/deny.toml` v2 (`bans licenses sources` + online `RustSec`), cached `sqlx-cli` | #78, #79, #87, #88, #90 |
-| PostgreSQL 16 & Redis 7 Data Layer | `0001_tenants_and_credentials.sql`, `0002_rls_hardening_and_auth_lookup.sql` (`FORCE RLS`, `SECURITY DEFINER` pre-auth lookup), `kairem-storage::redis` (`ConnectionInfo`, redacted zeroing password, restart resilience) | #81, #82, #91 |
-| Lossless Fast-Path & SIMD SSE Core | `kairem-ir::Route::passthrough` (4-condition ADR-002 zero-copy), `kairem-sse::FrameTap` (`memchr::memchr2` SIMD + `split_at`/`split_first`, 1-byte split & UTF-8 safe) | #92, #110 |
-| Auth & Gateway Boundary (`I-03`) | `kairem-security::auth` (single-pass HMAC-SHA256 + `subtle::ConstantTimeEq` `DigestKey`), `kairem-gateway::authenticate` (`Bearer`, `x-api-key`, `x-goog-api-key`, fail-closed ambiguity & spoofed-tenant rejection) | #93, #94 |
-| Zero-Prompt-Retention & Redaction (`I-01`, `I-02`) | `kairem-security::privacy` (`Private<T>`, 7-day `TracePolicy` cap, default-deny `Metrics`/`RedactingTelemetryCollector`, `LeakDetector` + positive control), `kairem-gateway::dispatch` + raw telemetry tests | #95, #98, #102 |
-| SSRF & DNS-Rebinding Guard (`I-04`) | `kairem-security::ssrf` (all ADR-008 IPv4/IPv6 CIDR blocklists, `ValidatedTarget` IP pinning, redirect revalidation), `kairem-gateway::transport` (`GuardedTransport`, cross-origin credential stripping) | #96, #99, #102 |
-| BYOK Envelope Vault & Storage (`ADR-005`) | `kairem-security::vault` (`HKDF-SHA256` per-secret DEK + `AES-256-GCM` `zeroize` + injective AAD + monotonic KEK rotation), `kairem-storage::byok` (ciphertext-only store, atomic upstream probe rollback) | #97, #100 |
-| Idempotent Ledger & Tamper-Evident Audit (`I-10`) | `0003_usage_ledger.sql` + `kairem-storage::ledger` (`ON CONFLICT (request_id) DO NOTHING`, `i64::MAX` bounds, 16-thread retry & rollback); `0004_audit_chain.sql` (`kairem_auditor` read-only role, advisory-locked linear trigger) + `kairem-security::audit` (HMAC-SHA256 chain + separated Ed25519 Signed Head Anchors + offline snapshot verifier + GDPR pseudonymized tombstones) | #101, #103, #105 |
-| Nightly Mutation Gate, B1/B3 Smoke & `I-12` Exit Gate | `benchmarks/rust-vs-python/{mutation_gate.py,smoke.py}`, `rust/examples/bench_smoke.rs`, `.github/workflows/nightly.yml` (`cargo-mutants >= 80%`), `rust/tests/invariants/i12_offline_deterministic.rs` | #104, #106, #107, #108 |
+| Canonical IR v1 & UTF-8 Safe SSE (`I-05`, `I-06`, `I-07`) | `kairem-ir` Canonical IR v1 (`RawJson(Box<RawValue>)` zero-DOM schemas/args, `Dialect`, `Role`, `ContentBlock`, `ToolDef`, `FinishReason`, `Usage`, `CanonicalRequest`, `CanonicalResponse`, `StreamEvent`, `ProtocolCodec`); `kairem-sse` 1-byte chunk & split multi-byte UTF-8 safe `SseDecoder`, SSE-injection-safe `encode_sse_event`, panic-free `split_at`/`split_first` slicing | #125, #130 |
+| Wave 1 Protocol Codecs (`I-06`, `I-07`) | Bidirectional `ProtocolCodec` implementations with `#![forbid(unsafe_code)]`, zero DOM expansion, and 1-byte UTF-8 SSE tests across `kairem-proto-openai`, `kairem-proto-anthropic`, `kairem-proto-gemini`, and `kairem-proto-ollama` | #126, #127 |
+| Multi-Protocol Gateway & `< 50ms` Abort (`I-05`, `I-08`) | `kairem-gateway::pipeline` (zero-alloc `Codec` enum, `Cow::Borrowed` zero-copy fast-path, redacted `ProtocolError`, `StreamTranslator`) and `kairem-gateway::abort` (`tokio::sync::watch` `AbortHandle`/`AbortSignal`, `ClientStream` abort-on-drop, biased-select `bridge_stream` resilient to full-channel backpressure) | #128 |
+| S2 Invariant Exit Gate & Fuzzing (`I-05..I-08`, `I-14`) | Offline deterministic suites `i05_lossless_fast_path.rs`, `i06_semantic_integrity.rs` (4x4 matrix), `i07_sse_utf8.rs`, `i08_abort_propagation.rs`, 3rd `cargo-fuzz` harness (`sse_decoder`), and `docs/04-quality/invariant-matrix.json` promotion | #129 |
 
-## 2. Verified Sprint S1 Exit Gate Evidence (`main` @ `47deef2`)
+## 2. Verified Sprint S2 Exit Gate Evidence (`main` @ `f9e0bb4`)
 
-### Active Invariant Verifiers (`docs/04-quality/invariant-matrix.json`, Zero Skips, Zero Leaks)
+### Active Invariant Verifiers (`docs/04-quality/invariant-matrix.json`, `14/19` Active, Zero Skips)
 - **`I-01` (Active / Full):** `rust/tests/invariants/i01_zpr.rs`, `rust/crates/kairem-gateway/tests/zpr_dispatch.rs`
 - **`I-02` (Active / Full):** `rust/tests/invariants/i02_secret_redaction.rs`, `rust/tests/invariants/i01_zpr.rs`
 - **`I-03` (Active / Partial — S3 Redis ACL/Lua pending):** `rust/tests/invariants/i03_tenant_isolation.rs`, `rust/crates/kairem-gateway/tests/auth_boundary.rs`, `rust/crates/kairem-storage/tests/tenant_schema.sql`, `rust/crates/kairem-storage/examples/redis_smoke.rs`
 - **`I-04` (Active / Full):** `rust/tests/invariants/i04_ssrf_guard.rs`, `rust/crates/kairem-gateway/tests/ssrf_transport.rs`
+- **`I-05` (Active / Full):** `rust/tests/invariants/i05_lossless_fast_path.rs`
+- **`I-06` (Active / Full):** `rust/tests/invariants/i06_semantic_integrity.rs`
+- **`I-07` (Active / Full):** `rust/tests/invariants/i07_sse_utf8.rs`
+- **`I-08` (Active / Full):** `rust/tests/invariants/i08_abort_propagation.rs`
 - **`I-10` (Active / Full):** `rust/tests/invariants/i10_audit_chain.rs`, `rust/crates/kairem-storage/tests/tenant_schema.sql`
 - **`I-12` (Active / Full):** `rust/tests/invariants/i12_offline_deterministic.rs`
 - **`I-13` (Active / Partial — S5 Python/FE JUnit pending):** `scripts/ci/check_no_skips.py`, `rust/tests/invariants/i12_offline_deterministic.rs`
@@ -38,34 +40,24 @@
 - **`I-15` (Active / Partial — S5 `kairem-router`/`kairem-storage` pending):** `scripts/ci/run_checks.py`, `scripts/ci/check_mutations.py`, `benchmarks/rust-vs-python/mutation_gate.py`, `scripts/verify.sh`
 - **`I-16` (Active / Full):** `scripts/ci/check_action_shas.py`, `scripts/ci/check_single_owner.py`, `scripts/ci/check_path_ownership.py`, `scripts/ci/check_rust_boundaries.py`
 
-### Live Green Workflow Runs on `main`
-- **Continuous Integration (`CI Gate`):** [Run `53031457415`](https://github.com/duyendojhs/kairem-inference/actions/runs/53031457415) (`success`)
-- **Security Checks (`Security Gate`):** [Run `53031457398`](https://github.com/duyendojhs/kairem-inference/actions/runs/53031457398) (`success`)
-- **Nightly Verification (Mutations + B1/B3 Smoke):** [Run `53031462892`](https://github.com/duyendojhs/kairem-inference/actions/runs/53031462892) (`success`)
-- **OpenSSF Scorecard:** [Run `53031457448`](https://github.com/duyendojhs/kairem-inference/actions/runs/53031457448) (`success`)
+### Live Green Workflow Runs on `main` (`f9e0bb4`)
+- **Continuous Integration (`CI Gate`):** [Run `53052455146`](https://github.com/duyendojhs/kairem-inference/actions/runs/53052455146) (`success`, `0` annotations)
+- **Security Checks (`Security Gate`):** [Run `53052454850`](https://github.com/duyendojhs/kairem-inference/actions/runs/53052454850) (`success`, `0` annotations)
+- **OpenSSF Scorecard:** [Run `53052454867`](https://github.com/duyendojhs/kairem-inference/actions/runs/53052454867) (`success`, `0` annotations; `Fuzzing = 10/10`, `CII-Best-Practices = 5/10 Passing`)
+- **Nightly Verification (Mutations + B1/B3 Smoke):** [Run `53052463188`](https://github.com/duyendojhs/kairem-inference/actions/runs/53052463188) (`success`)
 
-### Live Nightly `cargo-mutants` & B1/B3 Benchmark Results (Run `53031462892`)
+### Live Nightly `cargo-mutants` & B1/B3 Benchmark Results (Run `53052463188`)
 - **Rust Mutation Kill Rates (`floor = 80%`, `timeout = 0`):**
-  - `kairem-ir`: `13/13` = **`100.0%`**
-  - `kairem-sse`: `9/9` = **`100.0%`**
-  - `kairem-security`: `311/332` = **`93.7%`** (`354` mutants tested, `22` unviable)
-- **Offline B1/B3 Rust-vs-Python Smoke (`I-19`, 100% byte-for-byte parity):**
-  - **B1 (Lossless fast-path):** Rust `21,117,094 ops/s` vs Python `5,952,044 ops/s` (**`3.55x`** speedup), p99 `30 ns` vs `110 ns`, Peak RSS `2,288 KiB` vs `14,904 KiB`.
-  - **B3 (SIMD `memchr2` SSE framing):** Rust `783,832 ops/s` vs Python `17,469 ops/s` (**`44.87x`** speedup), p99 `1,252 ns` vs `64,446 ns`, Peak RSS `2,296 KiB` vs `15,008 KiB`.
+  - `kairem-ir`: `26/26` = **`100.0%`** (`0` missed, `3` unviable)
+  - `kairem-sse`: `39/40` = **`97.5%`** (`1` missed, `6` unviable, completed in `11s`)
+  - `kairem-security`: `333/333` = **`100.0%`** (`0` missed, `22` unviable)
+- **Offline B1/B3 Rust-vs-Python Smoke (`I-19`, 100% parity):**
+  - **B1 (Lossless fast-path):** Rust `16,015,118 ops/s` vs Python `3,582,759 ops/s` (**`4.47x`** speedup), p99 `31 ns` vs `170 ns`, Peak RSS `2,288 KiB` vs `14,972 KiB`.
+  - **B3 (SIMD `memchr2` SSE framing):** Rust `531,393 ops/s` vs Python `9,523 ops/s` (**`55.80x`** speedup), p99 `2,134 ns` vs `124,162 ns`, Peak RSS `2,300 KiB` vs `15,120 KiB`.
 
-## 3. Live Domain & Cloudflare Edge Setup (`kairem.com`)
+## 3. Next Execution Gate: Sprint S3 Kickoff Pointers
 
-- **Active Surfaces (Cloudflare Proxied + SSL/TLS Full Strict + Cloudflare Tunnel):**
-  - `https://kairem.com` — Public web, pricing, and docs (`Next.js`).
-  - `https://app.kairem.com` — Tenant dashboard, chat workspace, BYOK vault, routing DSL, analytics (`Next.js`).
-  - `https://api.kairem.com` — Multi-protocol universal inference API (`kairem-gateway`).
-- **Reserved Scale Subdomains:** `tunnel.kairem.com`, `staging-api.kairem.com`, `status.kairem.com`, `docs.kairem.com`.
-- **Origin Posture:** VPS runs Docker Compose (`compose.yml` for dev; standalone `compose.prod.yml` for production) behind `cloudflared`; PostgreSQL 16 and Redis 7 remain strictly internal with zero public host ports (`ADR-010`).
-
-## 4. Next Execution Gate: Sprint S2 Kickoff Pointers
-
-- **Milestone S2 (`Wave 1 Protocols + 2-Tier Key Pool Router`):**
-  - Expand `kairem-ir` Canonical IR v1 structs (messages, roles, `tool_call_id`, opaque `RawValue` tool schemas, reasoning/thinking blocks, streaming SSE deltas, usage) per `ADR-002`.
-  - Implement Wave 1 codecs (`kairem-proto-openai`, `kairem-proto-anthropic`, `kairem-proto-gemini`, `kairem-proto-ollama`) with golden parity fixtures (`I-05`, `I-06`, `I-07`).
-  - Implement `kairem-profiles`, `kairem-registry`, and `kairem-router` (2-tier 85% pre-emptive key-pool router, circuit breaker, abort propagation `I-08`, `I-09`, `I-18`).
-  - Add `"rust/examples/**"` to `wrk-rust-core` in `.ai/ownership.json` during the next `.ai/` chore PR.
+- **Milestone S3 (`2-Tier Key Pool, Routing DSL, Budget Caps, Retries & Circuit Breaker` — `I-09`, `I-17`, `I-18`, plus `I-03` Redis ACL/Lua completion):**
+  - Implement `kairem-profiles`, `kairem-registry`, and `kairem-router` (`strict-free`, `free-then-paid`, `paid-only` fail-closed pre-flight atomic budget reservation/debit, capability parity matching, bounded retry with backoff+jitter before first byte, per-upstream circuit breaker).
+  - Add Redis 7 Lua `EVALSHA` atomic budget/quota scripts with tenant-prefix isolation (`I-03`, `I-17`).
+  - Deliver offline deterministic invariant suites `i09_retry_breaker.rs`, `i17_zero_unintended_spend.rs`, and `i18_key_pool_parity.rs` and promote `I-03` (full), `I-09`, `I-17`, `I-18` in `docs/04-quality/invariant-matrix.json`.
