@@ -48,8 +48,9 @@ impl FrameState {
         let (field, value) = match memchr::memchr(b':', line) {
             Some(0) => return Ok(()),
             Some(colon) => {
-                let raw = &line[colon + 1..];
-                (&line[..colon], raw.strip_prefix(b" ").unwrap_or(raw))
+                let (field, rest) = line.split_at(colon);
+                let raw = rest.strip_prefix(b":").unwrap_or(rest);
+                (field, raw.strip_prefix(b" ").unwrap_or(raw))
             }
             None => (line, &[][..]),
         };
@@ -147,9 +148,10 @@ impl SseDecoder {
         let mut events = Vec::new();
 
         while let Some(pos) = memchr::memchr2(b'\r', b'\n', chunk) {
-            let prefix = &chunk[..pos];
-            let delim = chunk[pos];
-            let tail = &chunk[pos + 1..];
+            let (prefix, rest) = chunk.split_at(pos);
+            let Some((&delim, tail)) = rest.split_first() else {
+                break;
+            };
 
             if !prefix.is_empty() {
                 self.after_cr = false;
@@ -222,8 +224,7 @@ pub fn encode_sse_event(event: Option<&str>, data: &str) -> Result<Vec<u8>, SseE
         return Err(SseError::InvalidEventName);
     }
 
-    let event_overhead = event.map_or(0, |name| "event: ".len() + name.len() + 1);
-    let mut out = Vec::with_capacity(event_overhead + "data: ".len() + data.len() + 2);
+    let mut out = Vec::with_capacity(data.len());
     if let Some(name) = event {
         out.extend_from_slice(b"event: ");
         out.extend_from_slice(name.as_bytes());
@@ -235,14 +236,17 @@ pub fn encode_sse_event(event: Option<&str>, data: &str) -> Result<Vec<u8>, SseE
         out.extend_from_slice(b"data: ");
         match memchr::memchr2(b'\r', b'\n', rest) {
             Some(pos) => {
-                out.extend_from_slice(&rest[..pos]);
+                let (line, rem) = rest.split_at(pos);
+                out.extend_from_slice(line);
                 out.push(b'\n');
-                let next = if rest[pos] == b'\r' && rest.get(pos + 1) == Some(&b'\n') {
-                    pos + 2
-                } else {
-                    pos + 1
+                let Some((&delim, after_delim)) = rem.split_first() else {
+                    break;
                 };
-                rest = &rest[next..];
+                rest = if delim == b'\r' {
+                    after_delim.strip_prefix(b"\n").unwrap_or(after_delim)
+                } else {
+                    after_delim
+                };
             }
             None => {
                 out.extend_from_slice(rest);
