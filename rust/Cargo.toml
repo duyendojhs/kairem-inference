@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/kairem-ir",
+    "crates/kairem-security",
+    "crates/kairem-sse",
+]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.101"
+version = "0.1.0"
+
+[package]
+name = "kairem-invariant-tests"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+
+[dev-dependencies]
+kairem-ir = { path = "crates/kairem-ir" }
+kairem-security = { path = "crates/kairem-security" }
+kairem-sse = { path = "crates/kairem-sse" }
+
+[[test]]
+name = "workspace_smoke"
+path = "tests/invariants/workspace_smoke.rs"
