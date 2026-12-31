@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/kairem-gateway",
     "crates/kairem-ir",
+    "crates/kairem-proto-gemini",
+    "crates/kairem-proto-ollama",
     "crates/kairem-security",
     "crates/kairem-sse",
     "crates/kairem-storage",
