@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod byok;
 pub mod ledger;
 pub mod redis;
