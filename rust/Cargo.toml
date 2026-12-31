@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/kairem-gateway",
     "crates/kairem-ir",
     "crates/kairem-security",
     "crates/kairem-sse",
