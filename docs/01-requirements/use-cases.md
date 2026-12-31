@@ -1,0 +1,19 @@
+# Core Use Cases
+
+| ID | Use Case | Primary Actor | Ingress → Egress | Key Invariants |
+| :--- | :--- | :--- | :--- | :--- |
+| **UC-01** | Multi-Protocol Coding Agent | Developer (OpenCode / Claude Code) | Anthropic Messages / OpenAI Responses → Tier 1–4 | IR/SSE fidelity (`I-06`, `I-07`), capability parity (`I-18`), zero prompt retention (`I-01`) |
+| **UC-02** | 5-Key ModelScope Pre-emptive Pool Rotation | Free-tier power user | OpenAI Chat → ModelScope 5-key pool | Redis `EVALSHA` rotates at `85%` `RPM/TPM/RPD`; pre-first-byte `429` cooldown (`I-09`, `I-18`) |
+| **UC-03** | Cross-Provider Model Failover (`deepseek/v4.1-flash`) | Cost-sensitive API tenant | Any ingress → Free Pool → Paid Pool | `strict-free` (`429`, `0 USD`) vs `free-then-paid` & `paid-only` (fail-closed `I-17` cap, `402`) |
+| **UC-04** | Personal Local Node Behind Home NAT | Individual with local GPU | Claude Code / OpenCode → `api.kairem.com` → WSS → `kairem-node` | Outbound-only **mTLS + revocable node token** (`I-11`), `tenant_id` binding (`I-03`), `< 50ms` abort (`I-08`) |
+| **UC-05** | BYOK Encrypted Key & Hard Budget Cap | Team / Enterprise admin | Tenant BYOK key → Cloud provider | `AES-256-GCM` + `HKDF-SHA256` + AAD + `zeroize` (`I-02`), ZPR (`I-01`), fail-closed `I-17` cap |
+| **UC-06** | Rust vs Python Differential Benchmark Audit | Core platform engineer | Deterministic corpus → Rust gateway & Python oracle | `I-19`: `100%` parity; `>= 2.0x` RPS (`>= 3.0x–4.0x` target), `<= 1/3` p99 & RSS (`<= 1/4` target) |
+
+## Detailed Execution Flows
+
+- **UC-01 (Multi-Protocol Coding Agent):** Client points `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL` to `api.kairem.com`. `kairem-profiles` normalizes quirks (Claude Code thinking blocks, OpenCode strict tool schemas); `kairem-gateway` decodes cross-protocol payloads into `KairemRequest` (`I-06`, `I-07`, `I-18`), enforces zero prompt retention (`I-01`), and streams native SSE events.
+- **UC-02 (5-Key ModelScope Pool):** Tenant registers 5 ModelScope keys (`I-18`). Pre-dispatch, `EVALSHA lease_and_reserve.lua` checks `RPM/TPM/RPD` windows scoped by verified `tenant_id` (`I-03`) and leases the healthiest key below `85%`. On pre-first-byte `429/5xx` (`I-09`), `EVALSHA record_outcome.lua` cools down the key and retries using the existing reservation (no double-debit).
+- **UC-03 (Cross-Provider Failover for `deepseek/v4.1-flash`):** Ranked Tier-1 free bindings and Tier-2 paid bindings are filtered by `I-18` capability parity. `strict-free` releases any reservation and returns `429` (`0 USD`). `free-then-paid` (on paid spillover) and `paid-only` require an atomic pre-flight budget reservation and fail closed (`402`) if cap is unset, exceeded, or Redis is unreachable (`I-17`).
+- **UC-04 (Personal Local Node):** `kairem-node` initiates an outbound-only **mTLS** TLS/WSS tunnel presenting a revocable `node_token` (`I-11`) bound to verified `tenant_id` (`I-03`). Remote Claude Code / OpenCode requests authenticate the same `tenant_id`, translate via `kairem-proto-ollama` or `kairem-proto-openai` (local vLLM/`llama.cpp`), and propagate aborts in `< 50ms` (`I-08`).
+- **UC-05 (BYOK & Hard Budget Cap):** Admin uploads a key via `app.kairem.com` → `kairem-gateway` Control API. `kairem-security` encrypts with `AES-256-GCM` using `HKDF-SHA256(master_kek, tenant_id || random_salt)`, AAD `(tenant_id, provider_id, kek_version)`, and `zeroize` RAM scrubbing (`I-02`). Requests enforce fail-closed micro-USD caps (`I-17`) and idempotent `kairem-storage` ledger settlement (`I-10`).
+- **UC-06 (Differential Benchmark Audit):** CI and release gates replay deterministic fixtures against `kairem-gateway` and `benchmarks/rust-vs-python/` (`I-12`, `I-19`), verifying `100%` semantic parity, `>= 2.0x` RPS hard floor (target `>= 3.0x–4.0x`), `<= 1/3` p99 overhead, and `<= 1/3` peak RSS RAM (target `<= 1/4`).
