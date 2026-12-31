@@ -6,7 +6,7 @@ use std::fmt;
 use kairem_ir::{
     CanonicalRequest, CanonicalResponse, CodecError, Dialect, ProtocolCodec, Route, StreamEvent,
 };
-use kairem_proto_anthropic::AnthropicCodec;
+use kairem_proto_anthropic::{AnthropicCodec, MessageStream};
 use kairem_proto_gemini::GeminiCodec;
 use kairem_proto_ollama::OllamaCodec;
 use kairem_proto_openai::OpenAiCodec;
@@ -244,6 +244,7 @@ enum StreamMode {
         decoder: SseDecoder,
         ingress: Codec,
         egress: Codec,
+        anthropic: Option<Box<MessageStream>>,
     },
 }
 
@@ -273,6 +274,7 @@ impl StreamTranslator {
                 decoder: SseDecoder::new(),
                 ingress: codec_for(route.ingress),
                 egress: codec_for(route.egress),
+                anthropic: (route.egress == Dialect::Anthropic).then(Box::default),
             }
         };
         Self {
@@ -304,11 +306,18 @@ impl StreamTranslator {
                 decoder,
                 ingress,
                 egress,
+                anthropic,
             } => {
                 let sse_events = decoder.feed(chunk)?;
                 let mut out = Vec::new();
                 for sse in &sse_events {
-                    self.observed_frames += translate_sse_event(*ingress, *egress, sse, &mut out)?;
+                    self.observed_frames += translate_sse_event(
+                        *ingress,
+                        *egress,
+                        anthropic.as_deref_mut(),
+                        sse,
+                        &mut out,
+                    )?;
                 }
                 Ok(Cow::Owned(out))
             }
@@ -323,10 +332,22 @@ impl StreamTranslator {
                 decoder,
                 ingress,
                 egress,
+                anthropic,
             } => {
                 let mut out = Vec::new();
                 if let Some(sse) = decoder.finish()? {
-                    self.observed_frames += translate_sse_event(*ingress, *egress, &sse, &mut out)?;
+                    self.observed_frames += translate_sse_event(
+                        *ingress,
+                        *egress,
+                        anthropic.as_deref_mut(),
+                        &sse,
+                        &mut out,
+                    )?;
+                }
+                if let Some(state) = anthropic {
+                    for (event_name, data) in state.finish()? {
+                        out.extend(encode_sse_event(event_name, &data)?);
+                    }
                 }
                 Ok(out)
             }
@@ -337,12 +358,17 @@ impl StreamTranslator {
 fn translate_sse_event(
     ingress: Codec,
     egress: Codec,
+    mut anthropic: Option<&mut MessageStream>,
     sse: &SseEvent,
     out: &mut Vec<u8>,
 ) -> Result<usize, ProtocolError> {
     let events = ingress.decode_stream_event(sse.event.as_deref(), sse.data.as_bytes())?;
     for ev in &events {
-        for (event_name, data) in egress.encode_stream_event(ev)? {
+        let frames = match &mut anthropic {
+            Some(state) => state.push(ev)?,
+            None => egress.encode_stream_event(ev)?,
+        };
+        for (event_name, data) in frames {
             let wire = encode_sse_event(event_name, &data)?;
             out.extend_from_slice(&wire);
         }
@@ -586,6 +612,16 @@ mod tests {
                     out_codec
                         .decode_stream_event(frame.event.as_deref(), frame.data.as_bytes())
                         .expect("decode egress tail"),
+                );
+            }
+            let mut expected = expected.clone();
+            if egress == Dialect::Anthropic {
+                // Messages starts with zero counters and numbers every block, including thinking and text.
+                expected.insert(
+                    1,
+                    StreamEvent::Usage {
+                        usage: Usage::default(),
+                    },
                 );
             }
             assert_eq!(decoded, expected, "mismatch on {ingress:?} -> {egress:?}");

@@ -198,6 +198,23 @@ fn stream_translator_one_byte_chunks_preserve_utf8_and_rich_events_across_dialec
             );
         }
 
+        let mut expected = expected.clone();
+        if egress == Dialect::Anthropic {
+            // Messages starts with zero counters and numbers every block, including thinking and text.
+            expected.insert(
+                1,
+                StreamEvent::Usage {
+                    usage: Usage::default(),
+                },
+            );
+            for event in &mut expected {
+                if let StreamEvent::ToolCallStart { index, .. }
+                | StreamEvent::ToolCallDelta { index, .. } = event
+                {
+                    *index = 2;
+                }
+            }
+        }
         assert_eq!(
             decoded, expected,
             "1-byte streaming mismatch on {ingress:?} -> {egress:?} (eol={line_ending:?})"
@@ -318,4 +335,20 @@ fn anthropic_wire_has_ordered_blocks_and_one_message_stop() {
     }
     assert!(frames[8].data.contains(r#""stop_reason":"end_turn""#));
     assert!(frames[8].data.contains(r#""output_tokens":2"#));
+}
+
+#[test]
+fn anthropic_translation_rejects_truncation_and_content_after_stop() {
+    let route = GatewayRoute::direct(Dialect::OpenAi, Dialect::Anthropic);
+    let text = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+    let mut incomplete = StreamTranslator::new(route);
+    incomplete.feed(text).unwrap();
+    assert!(incomplete.finish().is_err());
+
+    let mut complete = StreamTranslator::new(route);
+    complete.feed(text).unwrap();
+    complete
+        .feed(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+        .unwrap();
+    assert!(complete.feed(text).is_err());
 }
