@@ -28,3 +28,10 @@ path = "fuzz_targets/ssrf_url.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sse_decoder"
+path = "fuzz_targets/sse_decoder.rs"
+test = false
+doc = false
+bench = false

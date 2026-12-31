@@ -390,9 +390,14 @@ dependencies = [
  "http",
  "kairem-gateway",
  "kairem-ir",
+ "kairem-proto-anthropic",
+ "kairem-proto-gemini",
+ "kairem-proto-ollama",
+ "kairem-proto-openai",
  "kairem-security",
  "kairem-sse",
  "kairem-storage",
+ "tokio",
  "tracing",
 ]
 

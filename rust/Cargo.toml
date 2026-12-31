@@ -31,9 +31,14 @@ publish = false
 http = "1"
 kairem-gateway = { path = "crates/kairem-gateway" }
 kairem-ir = { path = "crates/kairem-ir" }
+kairem-proto-anthropic = { path = "crates/kairem-proto-anthropic" }
+kairem-proto-gemini = { path = "crates/kairem-proto-gemini" }
+kairem-proto-ollama = { path = "crates/kairem-proto-ollama" }
+kairem-proto-openai = { path = "crates/kairem-proto-openai" }
 kairem-security = { path = "crates/kairem-security" }
 kairem-sse = { path = "crates/kairem-sse" }
 kairem-storage = { path = "crates/kairem-storage" }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [[test]]
@@ -55,6 +60,22 @@ path = "tests/invariants/i03_tenant_isolation.rs"
 [[test]]
 name = "i04_ssrf_guard"
 path = "tests/invariants/i04_ssrf_guard.rs"
+
+[[test]]
+name = "i05_lossless_fast_path"
+path = "tests/invariants/i05_lossless_fast_path.rs"
+
+[[test]]
+name = "i06_semantic_integrity"
+path = "tests/invariants/i06_semantic_integrity.rs"
+
+[[test]]
+name = "i07_sse_utf8"
+path = "tests/invariants/i07_sse_utf8.rs"
+
+[[test]]
+name = "i08_abort_propagation"
+path = "tests/invariants/i08_abort_propagation.rs"
 
 [[test]]
 name = "i10_audit_chain"
