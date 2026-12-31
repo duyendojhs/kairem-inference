@@ -1,0 +1,15 @@
+# Cargo (/rust), pip (/ml), and npm (/frontend) ecosystems will be added
+# when their manifests land in S1/S5.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
