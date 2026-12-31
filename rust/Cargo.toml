@@ -29,3 +29,7 @@ kairem-sse = { path = "crates/kairem-sse" }
 [[test]]
 name = "workspace_smoke"
 path = "tests/invariants/workspace_smoke.rs"
+
+[[test]]
+name = "i03_tenant_isolation"
+path = "tests/invariants/i03_tenant_isolation.rs"

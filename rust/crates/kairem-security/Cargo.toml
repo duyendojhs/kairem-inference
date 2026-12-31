@@ -5,3 +5,8 @@ license.workspace = true
 rust-version.workspace = true
 version.workspace = true
 publish = false
+
+[dependencies]
+ring = "0.17"
+uuid = { version = "1", default-features = false }
+zeroize = "1"
