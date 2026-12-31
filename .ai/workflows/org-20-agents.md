@@ -1,8 +1,8 @@
-# 20-Agent Modular Organization Protocol
+# Modular AI Organization Protocol (Extensible 20-Agent Baseline)
 
-Kairem operates a strict **20-agent hierarchy** (1 Director + 3 Team Leads + 10 Modular Workers + 6 Independent Adversarial Supervisors) governed by the machine-readable single source of truth [`.ai/ownership.json`](../ownership.json).
+Kairem's current 20-agent layout (1 Director + 3 Team Leads + 10 Modular Workers + 6 Independent Adversarial Supervisors) is the **initial extensible baseline**, not a fixed headcount. Roles, tiers, and `.ai/skills/*/SKILL.md` playbooks may be added, merged, upgraded, or replaced at any time by updating the machine-readable single source of truth [`.ai/ownership.json`](../ownership.json) (`roster_policy: "extensible"`), provided structural invariants hold: **1 Director**, **`>= 1` Team Lead, Worker, and Supervisor**, valid worker leads, **strictly disjoint path ownership**, **100% `kairem-*` crate bijection** against `docs/02-architecture/architecture.md`, and **independent review separation** (zero self-approval).
 
-## 1. Leadership Layer (1 Director + 3 Team Leads)
+## 1. Leadership Layer (Baseline: 1 Director + 3 Team Leads)
 
 | Role ID | Tier | Responsibility |
 | :--- | :--- | :--- |
@@ -11,7 +11,7 @@ Kairem operates a strict **20-agent hierarchy** (1 Director + 3 Team Leads + 10 
 | `lead-core-data` | `inherit` | **Team Lead:** 13 Rust crates (`rust/crates/kairem-*`), Postgres/Redis Lua, `ml/`, `benchmarks/` |
 | `lead-app-ops` | `inherit` | **Team Lead:** `frontend/`, Docker Compose/VPS infra, path-filtered CI/CD, meta-tests (`I-12..I-16`) |
 
-## 2. 10 Modular Workers — Exclusive Non-Overlapping Path Ownership
+## 2. Modular Workers — Exclusive Non-Overlapping Path Ownership (Baseline: 10)
 
 All path globs mirror `.ai/ownership.json` and `docs/02-architecture/architecture.md` 100% with **zero overlap**. Shared chore manifests (`Cargo.toml`, `Cargo.lock`, `rust/Cargo.toml`, `rust/Cargo.lock`, `.env.example`, `.gitignore`, `.gitattributes`, `.editorconfig`, `README.md`, `LICENSE`) are updated exclusively via Lead-authorized chore PRs.
 
@@ -28,7 +28,7 @@ All path globs mirror `.ai/ownership.json` and `docs/02-architecture/architectur
 | 9 | `wrk-metatest` | `inherit` | `lead-app-ops` | `docs/04-quality/**`, `.githooks/**`, `scripts/verify.sh`, `scripts/verify.ps1`, `scripts/ci/run_checks.py`, `scripts/ci/check_governance.py`, `scripts/ci/check_invariants.py`, `scripts/ci/check_action_shas.py`, `scripts/ci/check_single_owner.py`, `scripts/ci/check_no_skips.py`, `scripts/ci/check_path_ownership.py`, `scripts/ci/check_docs_consistency.py` |
 | 10 | `wrk-cicd` | `inherit` | `lead-app-ops` | `.github/**`, `scripts/ci/check_ci_gate_logic.py` |
 
-## 3. 6 Independent Adversarial Supervisors (Read-Only on Worker Branches)
+## 3. Independent Adversarial Supervisors — Read-Only on Worker Branches (Baseline: 6)
 
 Supervisors never author the code they review and never waive invariants. **Every review verdict MUST be posted as a PR comment** using `.ai/templates/review-verdict.md` with `file:line` citations, and **every P1 finding MUST open a tracked GitHub Issue** linked in the review comment.
 
