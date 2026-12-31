@@ -300,6 +300,43 @@ jobs:
           sqlx migrate run
           sqlx migrate run
           docker exec -i "$db" psql -X -U postgres -v ON_ERROR_STOP=1 < crates/kairem-storage/tests/tenant_schema.sql
+      - name: Verify tenant keys and readiness across Redis 7 restart
+        if: runner.os == 'Linux'
+        run: |
+          export TEST_REDIS_PASSWORD TEST_REDIS_PORT TEST_REDIS_CONTAINER
+          TEST_REDIS_PASSWORD="$(openssl rand -hex 16)@:/?#%"
+          echo "::add-mask::$TEST_REDIS_PASSWORD"
+          conf=$(mktemp)
+          chmod 0600 "$conf"
+          cache=""
+          trap 'if [[ -n "$cache" ]]; then docker stop "$cache" >/dev/null 2>&1 || true; fi; rm -f "$conf"' EXIT
+          {
+            printf 'dir /tmp\n'
+            printf 'save ""\n'
+            printf 'requirepass %s\n' "$TEST_REDIS_PASSWORD"
+          } > "$conf"
+          bind_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+          cache=$(docker run -d --rm \
+            --user "$(id -u):$(id -g)" \
+            -p "127.0.0.1:${bind_port}:6379" \
+            -v "${conf}:/tmp/redis.conf:ro" \
+            redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe \
+            redis-server /tmp/redis.conf)
+          ready=0
+          for _ in {1..30}; do
+            if docker exec "$cache" redis-cli ping 2>/dev/null | grep -q NOAUTH; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "ERROR: Redis did not become ready" >&2
+            exit 1
+          fi
+          TEST_REDIS_PORT=$(docker port "$cache" 6379/tcp | head -n1 | awk -F: '{print $NF}')
+          TEST_REDIS_CONTAINER="$cache"
+          cargo run --offline --locked -p kairem-storage --example redis_smoke
 
   ci-gate:
     name: CI Gate
