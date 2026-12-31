@@ -54,3 +54,7 @@ path = "tests/invariants/i04_ssrf_guard.rs"
 [[test]]
 name = "i10_audit_chain"
 path = "tests/invariants/i10_audit_chain.rs"
+
+[[test]]
+name = "i12_offline_deterministic"
+path = "tests/invariants/i12_offline_deterministic.rs"
