@@ -13,19 +13,19 @@ Kairem's current 20-agent layout (1 Director + 3 Team Leads + 10 Modular Workers
 
 ## 2. Modular Workers — Exclusive Non-Overlapping Path Ownership (Baseline: 10)
 
-All path globs mirror `.ai/ownership.json` and `docs/02-architecture/architecture.md` 100% with **zero overlap**. Shared chore manifests (`Cargo.toml`, `Cargo.lock`, `rust/Cargo.toml`, `rust/Cargo.lock`, `.env.example`, `.gitignore`, `.gitattributes`, `.editorconfig`, `README.md`, `LICENSE`) are updated exclusively via Lead-authorized chore PRs.
+All path globs mirror `.ai/ownership.json` and `docs/02-architecture/architecture.md` 100% with **zero overlap**. Shared chore manifests (`Cargo.toml`, `Cargo.lock`, `rust/Cargo.toml`, `rust/Cargo.lock`, `rust/.gitignore`, `rust/rust-toolchain.toml`, `rust/deny.toml`, `.env.example`, `.gitignore`, `.gitattributes`, `.editorconfig`, `README.md`, `LICENSE`) are updated exclusively via Lead-authorized chore PRs.
 
 | # | Worker ID | Tier | Team Lead | Exclusive Owned Paths (Strictly Disjoint) |
 | :--- | :--- | :--- | :--- | :--- |
 | 1 | `wrk-contract` | `inherit` | `lead-spec-sec` | `docs/BUILD-CONTRACT.md`, `PRIVACY.md`, `SECURITY.md`, `CONTRIBUTING.md`, `AGENTS.md`, `.ai/**` |
 | 2 | `wrk-arch` | `inherit` | `lead-spec-sec` | `docs/01-requirements/**`, `docs/02-architecture/**` |
 | 3 | `wrk-adr` | `inherit` | `lead-spec-sec` | `docs/adr/**`, `docs/traceability.md`, `docs/HANDOFF.md` |
-| 4 | `wrk-rust-core` | `inherit` | `lead-core-data` | `rust/crates/kairem-ir/**`, `rust/crates/kairem-sse/**`, `rust/crates/kairem-security/**`, `rust/crates/kairem-profiles/**`, `rust/crates/kairem-registry/**`, `rust/crates/kairem-storage/**`, `rust/crates/kairem-router/**`, `rust/migrations/**` |
+| 4 | `wrk-rust-core` | `inherit` | `lead-core-data` | `rust/crates/kairem-ir/**`, `rust/crates/kairem-sse/**`, `rust/crates/kairem-security/**`, `rust/crates/kairem-profiles/**`, `rust/crates/kairem-registry/**`, `rust/crates/kairem-storage/**`, `rust/crates/kairem-router/**`, `rust/migrations/**`, `rust/tests/invariants/**` |
 | 5 | `wrk-rust-net` | `inherit` | `lead-core-data` | `rust/crates/kairem-proto-openai/**`, `rust/crates/kairem-proto-anthropic/**`, `rust/crates/kairem-proto-gemini/**`, `rust/crates/kairem-proto-ollama/**`, `rust/crates/kairem-gateway/**`, `rust/crates/kairem-node/**` |
 | 6 | `wrk-py-oracle` | `inherit` | `lead-core-data` | `ml/**`, `benchmarks/**` |
 | 7 | `wrk-web-fe` | `inherit` | `lead-app-ops` | `frontend/**` |
 | 8 | `wrk-infra` | `flash` | `lead-app-ops` | `compose.yml`, `compose.prod.yml`, `infra/**`, `scripts/ci/verify_compose_env.py` |
-| 9 | `wrk-metatest` | `inherit` | `lead-app-ops` | `docs/04-quality/**`, `.githooks/**`, `scripts/verify.sh`, `scripts/verify.ps1`, `scripts/ci/run_checks.py`, `scripts/ci/check_governance.py`, `scripts/ci/check_invariants.py`, `scripts/ci/check_action_shas.py`, `scripts/ci/check_single_owner.py`, `scripts/ci/check_no_skips.py`, `scripts/ci/check_path_ownership.py`, `scripts/ci/check_docs_consistency.py`, `scripts/ci/check_mutations.py`, `scripts/ci/check_pr_hygiene.py` |
+| 9 | `wrk-metatest` | `inherit` | `lead-app-ops` | `docs/04-quality/**`, `.githooks/**`, `scripts/verify.sh`, `scripts/verify.ps1`, `scripts/ci/run_checks.py`, `scripts/ci/check_governance.py`, `scripts/ci/check_invariants.py`, `scripts/ci/check_action_shas.py`, `scripts/ci/check_single_owner.py`, `scripts/ci/check_no_skips.py`, `scripts/ci/check_path_ownership.py`, `scripts/ci/check_docs_consistency.py`, `scripts/ci/check_mutations.py`, `scripts/ci/check_pr_hygiene.py`, `scripts/ci/check_rust_boundaries.py` |
 | 10 | `wrk-cicd` | `inherit` | `lead-app-ops` | `.github/**`, `scripts/ci/check_ci_gate_logic.py` |
 
 ## 3. Independent Adversarial Supervisors — Read-Only on Worker Branches (Baseline: 6)

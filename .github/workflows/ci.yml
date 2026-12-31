@@ -267,11 +267,18 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo deny --locked check bans sources
+          cargo deny --locked check bans licenses sources
           cargo nextest run --workspace --locked --profile ci --config-file ../.github/nextest.toml --no-tests fail
           python ../scripts/ci/check_no_skips.py --junit target/nextest/ci/junit.xml
-      - name: Prepare PostgreSQL 16 migration tools
+      - name: Cache sqlx-cli binary
+        id: sqlx-cache
         if: runner.os == 'Linux'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/sqlx
+          key: sqlx-cli-0.8.6-${{ runner.os }}-${{ runner.arch }}
+      - name: Prepare PostgreSQL 16 migration tools
+        if: runner.os == 'Linux' && steps.sqlx-cache.outputs.cache-hit != 'true'
         run: |
           cargo install sqlx-cli --version 0.8.6 --locked --debug --no-default-features --features postgres,rustls
       - name: Verify migrations and tenant access on an empty database
