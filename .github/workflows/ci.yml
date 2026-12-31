@@ -1,0 +1,124 @@
+name: Continuous Integration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  detect-changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      docs: ${{ steps.filter.outputs.docs }}
+      governance: ${{ steps.filter.outputs.governance }}
+      compose: ${{ steps.filter.outputs.compose }}
+      rust: ${{ steps.filter.outputs.rust }}
+      python: ${{ steps.filter.outputs.python }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Filter changed paths
+        id: filter
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
+        with:
+          filters: |
+            docs:
+              - 'docs/**'
+              - '*.md'
+            governance:
+              - '.github/**'
+              - 'scripts/**'
+              - 'AGENTS.md'
+              - '.ai/**'
+              - 'docs/BUILD-CONTRACT.md'
+              - 'docs/04-quality/invariant-matrix.json'
+              - 'docs/adr/**'
+            compose:
+              - 'compose*.yml'
+              - '.env.example'
+              - 'scripts/ci/verify_compose_env.py'
+            rust:
+              - 'rust/**'
+            python:
+              - 'ml/**'
+              - 'benchmarks/**'
+            frontend:
+              - 'frontend/**'
+
+  governance-and-meta:
+    name: Governance & Meta-Tests
+    needs: [detect-changes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Run CI script self-tests
+        run: |
+          for s in check_governance check_invariants check_action_shas check_single_owner check_no_skips verify_compose_env check_ci_gate_logic; do
+            python3 "scripts/ci/${s}.py" --self-test
+          done
+      - name: Run live governance and invariant checks
+        run: |
+          for s in check_governance check_invariants check_action_shas check_single_owner check_no_skips; do
+            python3 "scripts/ci/${s}.py"
+          done
+
+  compose-validate:
+    name: Compose Validate
+    needs: [detect-changes]
+    if: github.event_name == 'push' || needs.detect-changes.outputs.compose == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Validate compose environment and schemas
+        run: |
+          python3 scripts/ci/verify_compose_env.py
+          docker compose --env-file .env.example -f compose.yml config -q
+          docker compose --env-file .env.example -f compose.prod.yml config -q
+
+  ci-gate:
+    name: CI Gate
+    needs: [detect-changes, governance-and-meta, compose-validate]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Evaluate CI Gate outcomes
+        run: |
+          python3 scripts/ci/check_ci_gate_logic.py \
+            --event "${{ github.event_name }}" \
+            --jobs \
+              "detect=${{ needs.detect-changes.result }}" \
+              "governance=${{ needs.governance-and-meta.result }}" \
+              "compose=${{ needs.compose-validate.result }}"
