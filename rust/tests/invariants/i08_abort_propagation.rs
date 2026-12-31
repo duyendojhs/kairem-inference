@@ -15,6 +15,56 @@ use tokio::sync::Notify;
 
 const ABORT_BUDGET: Duration = Duration::from_millis(50);
 
+#[tokio::test]
+async fn bridge_queue_cap_is_bounded_for_untrusted_buffer_sizes() {
+    for (requested, expected) in [(0, 1), (4, 4), (usize::MAX, 64)] {
+        let (report, capacity) = tokio::sync::oneshot::channel();
+        let mut stream = bridge_stream(
+            GatewayRoute::direct(Dialect::OpenAi, Dialect::OpenAi),
+            requested,
+            move |_, tx| async move {
+                report.send(tx.max_capacity()).unwrap();
+                for _ in 0..expected {
+                    tx.send(vec![1]).await.unwrap();
+                }
+            },
+        );
+        assert_eq!(capacity.await.unwrap(), expected);
+        for _ in 0..expected {
+            assert_eq!(stream.next_chunk().await.unwrap().unwrap(), [1]);
+        }
+        assert!(stream.next_chunk().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn fragmented_oversize_frame_fails_before_slow_sender_finishes() {
+    use kairem_gateway::pipeline::ProtocolError;
+    use kairem_sse::{SseDecoder, SseError};
+
+    let limit = SseDecoder::DEFAULT_MAX_FRAME_BYTES;
+    let mut stream = bridge_stream(
+        GatewayRoute::direct(Dialect::OpenAi, Dialect::Anthropic),
+        1,
+        move |_, tx| async move {
+            for chunk in vec![b'x'; limit].chunks(4096) {
+                tx.send(chunk.to_vec()).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            tx.send(vec![b'x']).await.unwrap();
+            std::future::pending::<()>().await;
+        },
+    );
+    let result = tokio::time::timeout(Duration::from_secs(5), stream.next_chunk())
+        .await
+        .expect("limit must apply without a newline or EOF");
+    assert_eq!(
+        result,
+        Some(Err(ProtocolError::Sse(SseError::FrameTooLarge { limit })))
+    );
+    assert!(stream.next_chunk().await.is_none());
+}
+
 struct UpstreamDropGuard {
     dropped: Arc<AtomicBool>,
     notify: Arc<Notify>,
