@@ -1,0 +1,91 @@
+{
+  "schema_version": "1.0",
+  "owner": "@duyendojhs",
+  "total_roles": 20,
+  "shared_chore_paths": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust/Cargo.toml",
+    "rust/Cargo.lock",
+    ".env.example",
+    ".gitignore",
+    ".gitattributes",
+    ".editorconfig",
+    "README.md",
+    "LICENSE"
+  ],
+  "director": {
+    "id": "dir-kairem",
+    "tier": "pro",
+    "prompt": ".ai/prompts/director.md",
+    "scope": "Sprint orchestration, contract/ADR approval, P0 escalation owner, final merge authority"
+  },
+  "team_leads": [
+    { "id": "lead-spec-sec", "tier": "inherit", "scope": "Contracts, ADRs, requirements, privacy, security, threat model" },
+    { "id": "lead-core-data", "tier": "inherit", "scope": "13 Rust crates, Postgres/Redis Lua, ml/, benchmarks/" },
+    { "id": "lead-app-ops", "tier": "inherit", "scope": "frontend/, Docker Compose/VPS infra, CI/CD, meta-tests" }
+  ],
+  "workers": [
+    {
+      "id": "wrk-contract", "tier": "inherit", "lead": "lead-spec-sec",
+      "paths": ["docs/BUILD-CONTRACT.md", "PRIVACY.md", "SECURITY.md", "CONTRIBUTING.md", "AGENTS.md", ".ai/**"]
+    },
+    {
+      "id": "wrk-arch", "tier": "inherit", "lead": "lead-spec-sec",
+      "paths": ["docs/01-requirements/**", "docs/02-architecture/**"]
+    },
+    {
+      "id": "wrk-adr", "tier": "inherit", "lead": "lead-spec-sec",
+      "paths": ["docs/adr/**", "docs/traceability.md", "docs/HANDOFF.md"]
+    },
+    {
+      "id": "wrk-rust-core", "tier": "inherit", "lead": "lead-core-data",
+      "paths": [
+        "rust/crates/kairem-ir/**", "rust/crates/kairem-sse/**", "rust/crates/kairem-security/**",
+        "rust/crates/kairem-profiles/**", "rust/crates/kairem-registry/**",
+        "rust/crates/kairem-storage/**", "rust/crates/kairem-router/**", "rust/migrations/**"
+      ]
+    },
+    {
+      "id": "wrk-rust-net", "tier": "inherit", "lead": "lead-core-data",
+      "paths": [
+        "rust/crates/kairem-proto-openai/**", "rust/crates/kairem-proto-anthropic/**",
+        "rust/crates/kairem-proto-gemini/**", "rust/crates/kairem-proto-ollama/**",
+        "rust/crates/kairem-gateway/**", "rust/crates/kairem-node/**"
+      ]
+    },
+    {
+      "id": "wrk-py-oracle", "tier": "inherit", "lead": "lead-core-data",
+      "paths": ["ml/**", "benchmarks/**"]
+    },
+    {
+      "id": "wrk-web-fe", "tier": "inherit", "lead": "lead-app-ops",
+      "paths": ["frontend/**"]
+    },
+    {
+      "id": "wrk-infra", "tier": "flash", "lead": "lead-app-ops",
+      "paths": ["compose.yml", "compose.prod.yml", "infra/**", "scripts/ci/verify_compose_env.py"]
+    },
+    {
+      "id": "wrk-metatest", "tier": "inherit", "lead": "lead-app-ops",
+      "paths": [
+        "docs/04-quality/**", ".githooks/**", "scripts/verify.sh", "scripts/verify.ps1",
+        "scripts/ci/run_checks.py", "scripts/ci/check_governance.py", "scripts/ci/check_invariants.py",
+        "scripts/ci/check_action_shas.py", "scripts/ci/check_single_owner.py",
+        "scripts/ci/check_no_skips.py", "scripts/ci/check_path_ownership.py", "scripts/ci/check_docs_consistency.py"
+      ]
+    },
+    {
+      "id": "wrk-cicd", "tier": "inherit", "lead": "lead-app-ops",
+      "paths": [".github/**", "scripts/ci/check_ci_gate_logic.py"]
+    }
+  ],
+  "supervisors": [
+    { "id": "rev-sec", "tier": "pro", "invariants": ["I-01", "I-02", "I-03", "I-04", "I-10", "I-11", "I-17", "I-18"], "focus": "ZPR, BYOK crypto, SSRF IP-pinning, fail-closed spend, HMAC audit" },
+    { "id": "rev-arch", "tier": "pro", "invariants": ["I-05", "I-06", "I-07", "I-08", "I-09", "I-16"], "focus": "Contract compliance, 13-crate DAG, Canonical IR, SSE/abort/retry" },
+    { "id": "rev-test", "tier": "inherit", "invariants": ["I-12", "I-13", "I-14", "I-15"], "focus": "Offline deterministic PR tests, zero skips, bijection, --self-test & mutation" },
+    { "id": "rev-perf", "tier": "inherit", "invariants": ["I-05", "I-19"], "focus": "Rust-vs-Python Reference Oracle 100% parity, >=2.0x RPS, <=1/3 p99 & RSS" },
+    { "id": "rev-ci", "tier": "flash", "invariants": ["I-12", "I-15", "I-16"], "focus": "Workflow SHA pinning, path filters, CI/Security Gate integrity, Compose" },
+    { "id": "rev-docs", "tier": "flash", "invariants": ["I-14", "I-16"], "focus": "ADR/traceability/contract cross-doc consistency, English-only & single-owner" }
+  ]
+}
