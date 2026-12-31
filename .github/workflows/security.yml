@@ -6,6 +6,7 @@ on:
   pull_request:
   schedule:
     - cron: "0 3 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -73,9 +74,8 @@ jobs:
           python-version: "3.12"
       - name: Run Bandit SAST on CI scripts
         run: |
-          python -m pip install --upgrade pip bandit
-          # B314: check_no_skips.py is stdlib-only and parses local CI JUnit XML files.
-          bandit -r scripts/ci -ll -ii -s B314
+          python -m pip install --no-cache-dir bandit==1.8.3
+          bandit -r scripts/ci -ll -ii
 
   dependency-review:
     name: Dependency Review

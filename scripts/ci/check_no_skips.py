@@ -10,13 +10,17 @@ SKIP_RES = tuple(re.compile(p) for p in (
     r"\.(?:skip|fixme|only)\s*(?:\(|\.each\s*\()", r"\bx(?:it|test|describe)\s*\(",
 ))
 EXTS, SKIP_DIRS = {".rs", ".py", ".ts", ".tsx", ".js", ".jsx"}, {".git", "node_modules", "target", ".venv"}
+XML_DTD_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 def _to_int(val: str | None) -> int:
     return int(s) if (s := (val or "").strip()).isdigit() else 0
 
 def check_junit(path: Path) -> list[str]:
+    raw = path.read_text(encoding="utf-8")
+    if XML_DTD_RE.search(raw):
+        return [f"{path.name}: forbidden XML DOCTYPE/ENTITY declaration"]
     errs: list[str] = []
-    for el in ET.parse(path).getroot().iter():
+    for el in ET.fromstring(raw).iter():  # nosec B314 - DOCTYPE/ENTITY blocked above; local CI JUnit XML only
         tag = el.tag.rsplit("}", 1)[-1]
         if tag in {"testsuite", "testsuites"}:
             if _to_int(el.attrib.get("skipped")) > 0: errs.append(f"{path.name}: JUnit reports skipped tests (skipped={el.attrib['skipped']})")
@@ -42,6 +46,7 @@ def run_self_tests() -> int:
         ok_x = mk("ok.xml", '<testsuite tests="2" skipped="0"><testcase name="a"/></testsuite>')
         bad_s = mk("bad_s.xml", '<ns:testsuite xmlns:ns="u" tests="2" skipped="1"><ns:testcase name="a"><ns:skipped/></ns:testcase></ns:testsuite>')
         bad_0 = mk("bad_0.xml", '<testsuite tests="0" skipped=""></testsuite>')
+        bad_xxe = mk("bad_xxe.xml", '<!DOCTYPE x [<!ENTITY e "x">]><testsuite tests="1" skipped="0"/>')
         mk("ok/t.rs", "#[test]\nfn works() {}\n"); mk("rs_ign/t.rs", "#[test]\n#[ignore]\nfn s() {}\n")
         mk("rs_cfg/t.rs", '#[cfg_attr(feature = "x", ignore)]\nfn s() {}\n'); mk("py_sk/t.py", '@pytest.mark.skipif(True, reason="x")\ndef test_x(): pass\n')
         mk("js_xt/t.ts", 'xtest("skipped", () => {});\n')
@@ -49,6 +54,7 @@ def run_self_tests() -> int:
             ("pos_clean", check_junit(ok_x) + scan_dir(r / "ok"), None),
             ("neg_junit_skipped", check_junit(bad_s), "JUnit reports skipped tests"),
             ("neg_junit_empty", check_junit(bad_0), "JUnit reports empty test suite"),
+            ("neg_junit_xxe", check_junit(bad_xxe), "forbidden XML DOCTYPE/ENTITY"),
             ("neg_rust_ignore", scan_dir(r / "rs_ign"), "forbidden skip pattern"),
             ("neg_rust_cfg_attr", scan_dir(r / "rs_cfg"), "forbidden skip pattern"),
             ("neg_py_skipif", scan_dir(r / "py_sk"), "forbidden skip pattern"),

@@ -28,10 +28,10 @@ jobs:
           python-version: "3.12"
       - name: Run full governance, meta-test, and compose verification
         run: |
-          ./scripts/verify.sh --all
+          bash scripts/verify.sh --all
           python3 scripts/ci/check_ci_gate_logic.py --self-test
           docker compose --env-file .env.example -f compose.yml config -q
           docker compose --env-file .env.example -f compose.prod.yml config -q
-      # Sprint S1 plug: cargo-mutants mutation testing on kairem-security, kairem-ir, kairem-sse.
-      # Sprint S1/S5 plug: Rust-vs-Python benchmark suite (benchmarks/rust-vs-python/, I-19).
-      # Sprint S6 plug: Scheduled 62-provider live health and protocol conformance probe.
+      # Early S1 plug-in / mandatory S5 exit gate (I-15): cargo-mutants on kairem-security, kairem-ir, kairem-sse.
+      # Early S1 plug-in / mandatory S5 exit gate (I-19): Rust-vs-Python benchmark suite (benchmarks/rust-vs-python/).
+      # Sprint S6 plug-in: Scheduled 62-provider live health and protocol conformance probe.
