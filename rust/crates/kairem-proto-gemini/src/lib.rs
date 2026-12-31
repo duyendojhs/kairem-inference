@@ -26,6 +26,7 @@ struct GeminiRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tools: Vec<GeminiTool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "generation_config")]
     generation_config: Option<GeminiGenerationConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
@@ -34,6 +35,8 @@ struct GeminiRequest {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GeminiGenerationConfig {
+    #[serde(skip_serializing, alias = "candidate_count")]
+    candidate_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,6 +143,8 @@ struct GeminiResponse {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GeminiCandidate {
+    #[serde(default, skip_serializing)]
+    index: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     content: Option<GeminiContent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -393,6 +398,18 @@ fn decode_arguments_delta(raw: &RawJson) -> String {
     s.to_owned()
 }
 
+fn single_candidate(
+    mut candidates: Vec<GeminiCandidate>,
+) -> Result<Option<GeminiCandidate>, CodecError> {
+    let candidate = candidates.pop();
+    if !candidates.is_empty() || candidate.as_ref().is_some_and(|c| c.index != 0) {
+        return Err(CodecError::UnsupportedFeature(
+            "multiple Gemini candidates".into(),
+        ));
+    }
+    Ok(candidate)
+}
+
 impl ProtocolCodec for GeminiCodec {
     fn dialect(&self) -> Dialect {
         Dialect::Gemini
@@ -400,6 +417,16 @@ impl ProtocolCodec for GeminiCodec {
 
     fn decode_request(&self, payload: &[u8]) -> Result<CanonicalRequest, CodecError> {
         let wire: GeminiRequest = parse_utf8_json(payload)?;
+        if wire
+            .generation_config
+            .as_ref()
+            .and_then(|config| config.candidate_count)
+            .is_some_and(|n| n != 1)
+        {
+            return Err(CodecError::UnsupportedFeature(
+                "Gemini candidateCount must be one".into(),
+            ));
+        }
         let raw_contents = wire.contents.ok_or(CodecError::MissingField("contents"))?;
 
         let system = wire.system_instruction.and_then(|sys| {
@@ -520,6 +547,7 @@ impl ProtocolCodec for GeminiCodec {
 
         let generation_config = if req.max_tokens.is_some() || req.temperature.is_some() {
             Some(GeminiGenerationConfig {
+                candidate_count: None,
                 max_output_tokens: req.max_tokens,
                 temperature: req.temperature,
             })
@@ -541,11 +569,8 @@ impl ProtocolCodec for GeminiCodec {
 
     fn decode_response(&self, payload: &[u8]) -> Result<CanonicalResponse, CodecError> {
         let wire: GeminiResponse = parse_utf8_json(payload)?;
-        let candidate = wire
-            .candidates
-            .into_iter()
-            .next()
-            .ok_or(CodecError::MissingField("candidates"))?;
+        let candidate =
+            single_candidate(wire.candidates)?.ok_or(CodecError::MissingField("candidates"))?;
 
         let parts = candidate.content.map(|c| c.parts).unwrap_or_default();
         let blocks = parts
@@ -584,6 +609,7 @@ impl ProtocolCodec for GeminiCodec {
             response_id: opt_non_empty(&resp.id),
             model_version: opt_non_empty(&resp.model),
             candidates: vec![GeminiCandidate {
+                index: 0,
                 content: Some(GeminiContent {
                     role: Some(String::from("model")),
                     parts,
@@ -611,7 +637,7 @@ impl ProtocolCodec for GeminiCodec {
             serde_json::from_str(trimmed).map_err(|e| CodecError::InvalidJson(e.to_string()))?;
         let mut events = Vec::new();
 
-        let candidate = wire.candidates.into_iter().next();
+        let candidate = single_candidate(wire.candidates)?;
         let (parts, finish_reason) = match candidate {
             Some(cand) => (
                 cand.content.map(|c| c.parts).unwrap_or_default(),
@@ -707,6 +733,7 @@ impl ProtocolCodec for GeminiCodec {
             },
             StreamEvent::TextDelta { text } => GeminiResponse {
                 candidates: vec![GeminiCandidate {
+                    index: 0,
                     content: Some(GeminiContent {
                         role: Some(String::from("model")),
                         parts: vec![GeminiPart::text(text.clone())],
@@ -717,6 +744,7 @@ impl ProtocolCodec for GeminiCodec {
             },
             StreamEvent::ThinkingDelta { text, signature } => GeminiResponse {
                 candidates: vec![GeminiCandidate {
+                    index: 0,
                     content: Some(GeminiContent {
                         role: Some(String::from("model")),
                         parts: vec![GeminiPart {
@@ -732,6 +760,7 @@ impl ProtocolCodec for GeminiCodec {
             },
             StreamEvent::ToolCallStart { index: _, id, name } => GeminiResponse {
                 candidates: vec![GeminiCandidate {
+                    index: 0,
                     content: Some(GeminiContent {
                         role: Some(String::from("model")),
                         parts: vec![GeminiPart {
@@ -752,6 +781,7 @@ impl ProtocolCodec for GeminiCodec {
                 arguments_delta,
             } => GeminiResponse {
                 candidates: vec![GeminiCandidate {
+                    index: 0,
                     content: Some(GeminiContent {
                         role: Some(String::from("model")),
                         parts: vec![GeminiPart {
@@ -773,6 +803,7 @@ impl ProtocolCodec for GeminiCodec {
             },
             StreamEvent::Done { finish_reason } => GeminiResponse {
                 candidates: vec![GeminiCandidate {
+                    index: 0,
                     content: None,
                     finish_reason: Some(encode_finish_reason(finish_reason)),
                 }],
