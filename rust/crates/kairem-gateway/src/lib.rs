@@ -1,6 +1,8 @@
-//! HTTP gateway ingress and fail-closed authentication boundary (ADR-005, I-02, I-03).
+//! HTTP gateway ingress, fail-closed authentication, and redacted dispatch boundary (ADR-003, ADR-005, I-01, I-02, I-03).
 
 #![forbid(unsafe_code)]
+
+pub mod dispatch;
 
 use http::Request;
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
