@@ -48,7 +48,7 @@ def check_repo(root: Path) -> list[str]:
                 errs.append(f"{iid}: unsafe verifier path: {v}")
             elif st == "active" and not (root / vp).is_file():
                 errs.append(f"{iid}: missing active verifier: {v}")
-            elif st == "planned" and (root / vp).is_file():
+            elif st == "planned" and (root / vp).exists():
                 errs.append(f"{iid}: planned verifier already exists on disk (promote to active): {v}")
         if st == "planned" and not SPRINT_RE.match(str(it.get("target_sprint", ""))):
             errs.append(f"{iid}: planned invariant missing valid target_sprint")

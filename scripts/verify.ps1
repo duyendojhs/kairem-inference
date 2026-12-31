@@ -1,7 +1,11 @@
 #!/usr/bin/env pwsh
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-$Arg = if ($args.Count -gt 0) { $args[0] } else { "--all" }
+if ($args.Count -gt 1) {
+    [Console]::Error.WriteLine("Usage: verify.ps1 [--all|--governance|--compose|--self-test|--self-test-only]")
+    exit 2
+}
+$Arg = if ($args.Count -eq 1) { $args[0] } else { "--all" }
 $Mode = switch ($Arg) {
     "--all"            { "all" }
     "--governance"     { "governance" }

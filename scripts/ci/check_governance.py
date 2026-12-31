@@ -36,7 +36,7 @@ def check_repo(root: Path) -> list[str]:
             errs.append("corrupted LICENSE: must contain 'Apache License' and 'Version 2.0'")
     adr_dir = root / "docs/adr"
     for n in range(1, 13):
-        matches = [p for p in adr_dir.glob(f"ADR-{n:03d}-*.md") if p.is_file()] if adr_dir.is_dir() else []
+        matches = sorted(p for p in adr_dir.glob(f"ADR-{n:03d}-*.md") if p.is_file()) if adr_dir.is_dir() else []
         if not matches:
             errs.append(f"missing ADR-{n:03d} file in docs/adr/")
         elif not matches[0].read_text(encoding="utf-8", errors="ignore").strip():

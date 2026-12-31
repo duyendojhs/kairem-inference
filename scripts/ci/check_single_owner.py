@@ -18,7 +18,7 @@ ALLOWED_DOC_EMAILS = {
     "noreply@github.com",
 }
 HANDLE_RE = re.compile(r"(?<!\w)@([A-Za-z][A-Za-z0-9-]{1,38})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])")
-EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})(?![A-Za-z0-9.-])")
+EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![A-Za-z0-9-]|\.[A-Za-z0-9])")
 INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 SCAN_SUFFIXES = {".md", ".yml", ".yaml", ".json", ".txt"}
 
@@ -27,14 +27,16 @@ def check_git_range(root: Path, git_range: str) -> list[str]:
     if not git_range or git_range.startswith("-"):
         return [f"invalid git range (cannot start with '-'): {git_range}"]
     res = subprocess.run(
-        ["git", "-C", str(root), "log", "--format=%H%x1f%an <%ae>%x1f%cn <%ce>", git_range],
+        ["git", "-C", str(root), "log", "--format=%H%x1f%an <%ae>%x1f%cn <%ce>", git_range, "--"],
         capture_output=True, text=True, check=False,
     )
     if res.returncode != 0:
         return [f"git log failed for range '{git_range}': {res.stderr.strip() or res.stdout.strip()}"]
+    lines = [raw for raw in res.stdout.splitlines() if raw.strip()]
+    if not lines:
+        return [f"empty git range (0 commits audited): {git_range}"]
     errs: list[str] = []
-    for raw in res.stdout.splitlines():
-        if not raw.strip(): continue
+    for raw in lines:
         parts = raw.split("\x1f")
         if len(parts) != 3:
             errs.append(f"malformed git log line: {raw!r}"); continue
@@ -86,15 +88,15 @@ def run_self_tests() -> int:
                 p = root / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(txt, encoding="utf-8")
             return check_repo(root, git_author=author)
 
-    def run_git_case(an: str, ae: str, cn: str, ce: str) -> list[str]:
+    def run_git_case(an: str, ae: str, cn: str, ce: str, rev: str = "HEAD") -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             r = Path(tmp)
             env = {**os.environ, "GIT_AUTHOR_NAME": an, "GIT_AUTHOR_EMAIL": ae, "GIT_COMMITTER_NAME": cn, "GIT_COMMITTER_EMAIL": ce}
             subprocess.run(["git", "init", "-q", str(r)], check=True, env=env)
             (r / "a.txt").write_text("1\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(r), "add", "a.txt"], check=True, env=env)
-            subprocess.run(["git", "-C", str(r), "commit", "-q", "-m", "init"], check=True, env=env)
-            return check_git_range(r, "HEAD")
+            subprocess.run(["git", "-C", str(r), "-c", "commit.gpgsign=false", "-c", "core.hooksPath=", "commit", "-q", "-m", "init"], check=True, env=env)
+            return check_git_range(r, rev)
 
     cases = [
         ("pos_single_owner", run_case(), None),
@@ -103,12 +105,16 @@ def run_self_tests() -> int:
         ("neg_foreign_codeowner", run_case(co="* @duyendojhs @outsider\n"), "unauthorized CODEOWNERS handle: @outsider"),
         ("neg_empty_codeowners", run_case(co="# only comment\n"), "empty CODEOWNERS"),
         ("neg_doc_handle_punct", run_case(doc="Owner: @outsider.\n"), "unauthorized handle @outsider"),
+        ("neg_doc_unauthorized_email", run_case(extra={".ai/skills/s/SKILL.md": "Mail outsider@evil.com.\n"}), "unauthorized email outsider@evil.com"),
         ("neg_ai_workflow_handle", run_case(extra={".ai/workflows/w.md": "Reviewer: @outsider\n"}), "unauthorized handle @outsider"),
         ("neg_ai_skill_handle", run_case(extra={".ai/skills/s/SKILL.md": "Contact @outsider.\n"}), "unauthorized handle @outsider"),
         ("neg_bad_git_author", run_case(author="other <o@x.com>"), "unauthorized git author"),
         ("neg_git_range_flag_inject", check_git_range(Path("."), "--all"), "cannot start with '-'"),
         ("neg_foreign_commit_author", run_git_case("outsider", "o@example.com", "duyendojhs", "duyendo.1603@gmail.com"), "unauthorized commit author"),
+        ("neg_github_bot_as_author", run_git_case("GitHub", "noreply@github.com", "GitHub", "noreply@github.com"), "unauthorized commit author"),
         ("neg_foreign_committer", run_git_case("duyendojhs", "duyendo.1603@gmail.com", "outsider", "o@example.com"), "unauthorized commit committer"),
+        ("neg_empty_git_range", run_git_case("duyendojhs", "duyendo.1603@gmail.com", "duyendojhs", "duyendo.1603@gmail.com", rev="HEAD..HEAD"), "empty git range (0 commits audited)"),
+        ("neg_invalid_git_range", run_git_case("duyendojhs", "duyendo.1603@gmail.com", "duyendojhs", "duyendo.1603@gmail.com", rev="nonexistent..HEAD"), "git log failed"),
     ]
     res = [(n, (not e) if x is None else any(x in m for m in e), len(e)) for n, e, x in cases]
     for n, ok, cnt in res: print(f"[self-test] {'PASS' if ok else 'FAIL'}: {n} (errors={cnt})")

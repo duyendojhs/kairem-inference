@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ $# -gt 1 ]]; then
+  echo "Usage: $0 [--all|--governance|--compose|--self-test|--self-test-only]" >&2; exit 2
+fi
 case "${1:---all}" in
   --all) MODE="all" ;;
   --governance) MODE="governance" ;;
