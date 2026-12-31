@@ -65,6 +65,12 @@ jobs:
               - '.github/workflows/ci.yml'
             rust:
               - 'rust/**'
+              - 'compose*.yml'
+              - '.github/nextest.toml'
+              - '.github/workflows/ci.yml'
+              - 'scripts/ci/check_rust_boundaries.py'
+              - 'scripts/ci/check_ci_gate_logic.py'
+              - 'scripts/ci/check_no_skips.py'
             python:
               - 'ml/**'
               - 'benchmarks/**'
@@ -222,9 +228,52 @@ jobs:
           docker compose --env-file .env.example -f compose.yml config -q
           docker compose --env-file .env.example -f compose.prod.yml config -q
 
+  rust:
+    name: Rust (${{ matrix.os }})
+    needs: [detect-changes]
+    if: github.event_name != 'pull_request' || needs.detect-changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: rust
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load pinned toolchain
+        run: rustc -Vv
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
+        with:
+          tool: cargo-nextest@0.9.155,cargo-deny@0.22.3
+          fallback: none
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Verify workspace boundaries
+        working-directory: .
+        run: python scripts/ci/check_rust_boundaries.py
+      - name: Lint and test offline
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo deny --locked check bans sources
+          cargo nextest run --workspace --locked --profile ci --config-file ../.github/nextest.toml --no-tests fail
+          python ../scripts/ci/check_no_skips.py --junit target/nextest/ci/junit.xml
+
   ci-gate:
     name: CI Gate
-    needs: [detect-changes, governance-and-meta, workflow-lint, python-quality, windows-verify, compose-validate]
+    needs: [detect-changes, governance-and-meta, workflow-lint, python-quality, windows-verify, compose-validate, rust]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -242,14 +291,18 @@ jobs:
           RES_PY_QUALITY: ${{ needs.python-quality.result }}
           RES_WIN: ${{ needs.windows-verify.result }}
           RES_COMPOSE: ${{ needs.compose-validate.result }}
+          RES_RUST: ${{ needs.rust.result }}
+          RUST_CHANGED: ${{ needs.detect-changes.outputs.rust }}
         run: |
           set -euo pipefail
           python3 scripts/ci/check_ci_gate_logic.py \
             --event "$EVENT_NAME" \
+            --rust-changed "$RUST_CHANGED" \
             --jobs \
               "detect=$RES_DETECT" \
               "governance=$RES_GOV" \
               "workflow_lint=$RES_LINT" \
               "python_quality=$RES_PY_QUALITY" \
               "windows_verify=$RES_WIN" \
-              "compose=$RES_COMPOSE"
+              "compose=$RES_COMPOSE" \
+              "rust=$RES_RUST"

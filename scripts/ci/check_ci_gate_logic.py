@@ -10,13 +10,12 @@ from pathlib import Path
 
 VALID_OUTCOMES = {"success", "failure", "cancelled", "skipped"}
 PLACEHOLDER_DIRS: dict[str, tuple[str, ...]] = {
-    "rust": ("rust",),
     "python": ("ml", "benchmarks"),
     "frontend": ("frontend",),
     "benchmarks": ("benchmarks",),
 }
 PATH_FILTERED = {"compose", "workflow_lint", "python_quality", "windows_verify", *PLACEHOLDER_DIRS}
-REQUIRED_JOBS = ("detect", "governance")
+REQUIRED_JOBS = ("detect", "governance", "rust")
 STRICT_EVENTS = {"push", "merge_group"}
 VALID_EVENTS = ("pull_request", "push", "merge_group")
 
@@ -63,7 +62,7 @@ def parse_jobs(raw: list[str]) -> tuple[dict[str, str], list[str]]:
     return jobs, errs
 
 
-def evaluate_gate(event: str, jobs: dict[str, str], root: Path) -> list[str]:
+def evaluate_gate(event: str, jobs: dict[str, str], root: Path, rust_changed: str) -> list[str]:
     if event not in VALID_EVENTS:
         return [f"unsupported event '{event}'"]
     errs = [f"missing required job '{req}'" for req in REQUIRED_JOBS if req not in jobs]
@@ -73,6 +72,8 @@ def evaluate_gate(event: str, jobs: dict[str, str], root: Path) -> list[str]:
         elif outcome in {"failure", "cancelled"}:
             errs.append(f"job '{job}' ended with '{outcome}'")
         elif outcome == "skipped":
+            if job == "rust" and event == "pull_request" and rust_changed == "false":
+                continue
             if job not in PATH_FILTERED:
                 errs.append(f"required job '{job}' cannot be skipped")
             elif event in STRICT_EVENTS:
@@ -84,21 +85,22 @@ def evaluate_gate(event: str, jobs: dict[str, str], root: Path) -> list[str]:
 
 def run_self_tests() -> int:
     with tempfile.TemporaryDirectory() as tmp:
-        s0, s1 = Path(tmp) / "s0", Path(tmp) / "s1"
+        s0 = Path(tmp) / "s0"
         s0.mkdir()
-        (s1 / "rust").mkdir(parents=True)
 
-        def run_case(event: str, args: list[str], root: Path = s0) -> list[str]:
+        def run_case(event: str, args: list[str], rust_changed: str = "") -> list[str]:
             jobs, parse_errs = parse_jobs(args)
-            return parse_errs or evaluate_gate(event, jobs, root)
+            return parse_errs or evaluate_gate(event, jobs, s0, rust_changed)
 
+        required = ["detect=success", "governance=success"]
+        skipped = [*required, "rust=skipped"]
         cases: list[tuple[str, list[str], str | None]] = [
-            ("pos_pr_compose_skipped", run_case("pull_request", ["detect=success", "governance=success", "compose=skipped"]), None),
-            ("pos_pr_all_filtered_skipped", run_case("pull_request", ["detect=success", "governance=success", "workflow_lint=skipped", "python_quality=skipped", "windows_verify=skipped", "compose=skipped"]), None),
-            ("pos_push_active_success", run_case("push", ["detect=success", "governance=success", "workflow_lint=success", "python_quality=success", "windows_verify=success", "compose=success"]), None),
-            ("pos_merge_group_active_success", run_case("merge_group", ["detect=success", "governance=success", "workflow_lint=success", "python_quality=success", "windows_verify=success", "compose=success"]), None),
-            ("pos_push_placeholder_skipped", run_case("push", ["detect=success", "governance=success", "compose=success", "rust=skipped"]), None),
-            ("pos_json_pr", run_case("pull_request", ['{"detect":"success","governance":"success","compose":"skipped"}']), None),
+            ("pos_pr_compose_skipped", run_case("pull_request", [*required, "rust=success", "compose=skipped"]), None),
+            ("pos_pr_all_filtered_skipped", run_case("pull_request", [*skipped, "workflow_lint=skipped", "python_quality=skipped", "windows_verify=skipped", "compose=skipped"], "false"), None),
+            ("pos_push_active_success", run_case("push", [*required, "rust=success", "workflow_lint=success", "python_quality=success", "windows_verify=success", "compose=success"]), None),
+            ("pos_merge_group_active_success", run_case("merge_group", [*required, "rust=success", "workflow_lint=success", "python_quality=success", "windows_verify=success", "compose=success"]), None),
+            ("pos_push_placeholder_skipped", run_case("push", [*required, "rust=success", "compose=success", "frontend=skipped"]), None),
+            ("pos_json_pr", run_case("pull_request", ['{"detect":"success","governance":"success","rust":"success","compose":"skipped"}']), None),
             ("neg_governance_skipped", run_case("pull_request", ["detect=success", "governance=skipped", "compose=success"]), "required job 'governance' cannot be skipped"),
             ("neg_detect_skipped", run_case("pull_request", ["detect=skipped", "governance=success", "compose=success"]), "required job 'detect' cannot be skipped"),
             ("neg_compose_failure", run_case("pull_request", ["detect=success", "governance=success", "compose=failure"]), "job 'compose' ended with 'failure'"),
@@ -109,7 +111,12 @@ def run_self_tests() -> int:
             ("neg_push_python_quality_skipped", run_case("push", ["detect=success", "governance=success", "workflow_lint=success", "python_quality=skipped", "windows_verify=success", "compose=success"]), "active job 'python_quality' cannot be skipped on push"),
             ("neg_push_windows_skipped", run_case("push", ["detect=success", "governance=success", "workflow_lint=success", "windows_verify=skipped", "compose=success"]), "active job 'windows_verify' cannot be skipped on push"),
             ("neg_merge_group_lint_skipped", run_case("merge_group", ["detect=success", "governance=success", "workflow_lint=skipped", "windows_verify=success", "compose=success"]), "active job 'workflow_lint' cannot be skipped on merge_group"),
-            ("neg_push_active_rust_skipped", run_case("push", ["detect=success", "governance=success", "compose=success", "rust=skipped"], s1), "active job 'rust' cannot be skipped on push"),
+            ("neg_push_active_rust_skipped", run_case("push", skipped, "false"), "required job 'rust' cannot be skipped"),
+            ("neg_merge_group_rust_skipped", run_case("merge_group", skipped), "required job 'rust' cannot be skipped"),
+            ("neg_rust_changed", run_case("pull_request", skipped, "true"), "required job 'rust' cannot be skipped"),
+            ("neg_missing_filter", run_case("pull_request", skipped), "required job 'rust' cannot be skipped"),
+            ("neg_missing_rust", run_case("pull_request", required, "false"), "missing required job 'rust'"),
+            ("neg_rust_failed", run_case("pull_request", [*required, "rust=failure"], "true"), "job 'rust' ended with 'failure'"),
             ("neg_missing_detect", run_case("pull_request", ["governance=success", "compose=success"]), "missing required job 'detect'"),
             ("neg_missing_governance", run_case("pull_request", ["detect=success", "compose=success"]), "missing required job 'governance'"),
             ("neg_invalid_outcome", run_case("pull_request", ["detect=success", "governance=success", "compose=timed_out"]), "invalid outcome 'timed_out' for job 'compose'"),
@@ -124,6 +131,7 @@ def main() -> int:
     p = argparse.ArgumentParser(description="Evaluate upstream CI job outcomes for CI Gate.")
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--event", choices=VALID_EVENTS, default=None)
+    p.add_argument("--rust-changed", default="", help="Rust path-filter output on pull requests.")
     p.add_argument("--jobs", nargs="+", default=None, help="JSON map or KEY=VALUE job outcomes.")
     p.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
     a = p.parse_args()
@@ -132,7 +140,7 @@ def main() -> int:
     if not a.event or not a.jobs:
         p.error("--event and --jobs are required unless --self-test is set")
     jobs, errs = parse_jobs(a.jobs)
-    errs = errs or evaluate_gate(a.event, jobs, a.root)
+    errs = errs or evaluate_gate(a.event, jobs, a.root, a.rust_changed)
     if errs:
         print("\n".join(f"ERROR: {e}" for e in errs), file=sys.stderr)
         return 1
