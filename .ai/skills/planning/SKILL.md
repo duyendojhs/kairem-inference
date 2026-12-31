@@ -1,6 +1,6 @@
 ---
 name: planning
-description: Spec-first RFC/ADR planning, failure-mode declaration, and bite-sized PR slicing before writing code.
+description: "Spec-first RFC/ADR planning, failure-mode declaration, and bite-sized PR slicing before writing code."
 ---
 
 # Spec-First Planning & Task Slicing

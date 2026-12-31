@@ -1,6 +1,6 @@
 ---
 name: incident-handoff
-description: Zero-downtime release checks, canary auto-rollback triggers, HANDOFF/traceability updates, and clean worktree/ledger handoff.
+description: "Zero-downtime release checks, canary auto-rollback triggers, HANDOFF/traceability updates, and clean worktree/ledger handoff."
 ---
 
 # Release, Rollback & Cross-Session Handoff

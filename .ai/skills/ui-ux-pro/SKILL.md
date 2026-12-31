@@ -1,6 +1,6 @@
 ---
 name: ui-ux-pro
-description: Production UI/UX and 60fps AI streaming standards for kairem.com and app.kairem.com with tokens, a11y, and Playwright/Lighthouse gates.
+description: "Production UI/UX and 60fps AI streaming standards for kairem.com and app.kairem.com with tokens, a11y, and Playwright/Lighthouse gates."
 ---
 
 # Production UI/UX & AI Streaming Interface

@@ -1,6 +1,6 @@
 ---
 name: adversarial-review
-description: Staff-level adversarial PR review requiring file:line evidence, ownership checks, I-01..I-19 audit, P0/P1/P2 triage, and GitHub verdicts.
+description: "Staff-level adversarial PR review requiring file:line evidence, ownership checks, I-01..I-19 audit, P0/P1/P2 triage, and GitHub verdicts."
 ---
 
 # Staff-Level Adversarial Code Review
@@ -14,7 +14,7 @@ Rubber-stamp "LGTM" reviews are strictly forbidden. Assume every PR has a hidden
 
 ## 2. Evidence-Based Invariant Audit (`I-01..I-19`)
 Inspect actual code and tests, citing exact `file:line` references for every check:
-- **Security:** ZPR default (`I-01`), zero secret leaks (`I-02`), strict `tenant_id` derivation (`I-03`), SSRF connect-time IP pinning + redirects (`I-04`), outbound-only mTLS (`I-11`).
+- **Security & Audit:** ZPR default (`I-01`), zero secret leaks (`I-02`), strict `tenant_id` derivation (`I-03`), SSRF connect-time IP pinning + redirects (`I-04`), idempotent usage ledger & keyed HMAC-SHA256 audit chain (`I-10`), outbound-only mTLS (`I-11`).
 - **Correctness & Spend:** Zero-DOM fast-path (`I-05`), `tool_call_id`/`thinking`/`finish_reason` integrity (`I-06`), 1-byte SSE (`I-07`), `< 50ms` abort (`I-08`), pre-first-byte retry (`I-09`), fail-closed budget & `strict-free` (`I-17`), capability parity (`I-18`).
 - **Quality:** Invariant matrix bijection (`I-14`), negative/boundary tests & `--self-test`/`cargo-mutants` (`I-15`), `I-19` perf floor.
 

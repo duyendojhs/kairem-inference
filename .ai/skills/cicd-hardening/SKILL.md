@@ -1,6 +1,6 @@
 ---
 name: cicd-hardening
-description: Supply-chain and CI/CD hardening: 40-char Action SHA pinning, least privilege, path filtering, SAST/SBOM, and canary rollback.
+description: "Supply-chain and CI/CD hardening: 40-char Action SHA pinning, least privilege, path filtering, SAST/SBOM, and canary rollback."
 ---
 
 # CI/CD & Supply-Chain Hardening (`I-12`, `I-16`)

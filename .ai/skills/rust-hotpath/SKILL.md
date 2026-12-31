@@ -1,6 +1,6 @@
 ---
 name: rust-hotpath
-description: Systems-grade Rust hot-path rules: zero-DOM streaming, non-blocking Tokio, pooled TLS, EVALSHA, zeroize, and I-19 perf floor.
+description: "Systems-grade Rust hot-path rules: zero-DOM streaming, non-blocking Tokio, pooled TLS, EVALSHA, zeroize, and I-19 perf floor."
 ---
 
 # Rust Hot-Path Engineering (`I-05`, `I-08`, `I-19`)

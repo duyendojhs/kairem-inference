@@ -1,6 +1,6 @@
 ---
 name: tdd-invariants
-description: Red-Green-Refactor TDD, negative/boundary invariant testing, zero skips, and Test-the-Tests enforcement.
+description: "Red-Green-Refactor TDD, negative/boundary invariant testing, zero skips, and Test-the-Tests enforcement."
 ---
 
 # TDD & Invariant Verification (`I-12..I-15`)

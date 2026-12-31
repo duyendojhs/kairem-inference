@@ -1,6 +1,6 @@
 ---
 name: systematic-debugging
-description: 4-phase root-cause debugging with deterministic offline repro, Rust/Tokio profiling evidence, and permanent regression tests.
+description: "4-phase root-cause debugging with deterministic offline repro, Rust/Tokio profiling evidence, and permanent regression tests."
 ---
 
 # 4-Phase Root-Cause Debugging

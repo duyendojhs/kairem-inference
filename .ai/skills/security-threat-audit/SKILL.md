@@ -1,6 +1,6 @@
 ---
 name: security-threat-audit
-description: STRIDE and Zero-Trust security audit covering ZPR, zero secret leaks, tenant isolation, SSRF pinning, BYOK crypto, mTLS, and fail-closed spend.
+description: "STRIDE and Zero-Trust security audit covering ZPR, zero secret leaks, tenant isolation, SSRF pinning, BYOK crypto, mTLS, and fail-closed spend."
 ---
 
 # STRIDE & Zero-Trust Security Audit (`I-01..I-04`, `I-10`, `I-11`, `I-17`)

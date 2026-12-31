@@ -1,6 +1,6 @@
 ---
 name: protocol-adapter
-description: Multi-protocol translation playbook for OpenAI, Anthropic, Gemini, Ollama, and client/provider profiles with I-05..I-07 guarantees.
+description: "Multi-protocol translation playbook for OpenAI, Anthropic, Gemini, Ollama, and client/provider profiles with I-05..I-07 guarantees."
 ---
 
 # Multi-Protocol Adapter Playbook (`I-05`, `I-06`, `I-07`)
