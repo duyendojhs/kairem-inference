@@ -23,14 +23,21 @@ version.workspace = true
 publish = false
 
 [dev-dependencies]
+http = "1"
+kairem-gateway = { path = "crates/kairem-gateway" }
 kairem-ir = { path = "crates/kairem-ir" }
 kairem-security = { path = "crates/kairem-security" }
 kairem-sse = { path = "crates/kairem-sse" }
+kairem-storage = { path = "crates/kairem-storage" }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [[test]]
 name = "workspace_smoke"
 path = "tests/invariants/workspace_smoke.rs"
+
+[[test]]
+name = "i01_zpr"
+path = "tests/invariants/i01_zpr.rs"
 
 [[test]]
 name = "i02_secret_redaction"
@@ -39,3 +46,7 @@ path = "tests/invariants/i02_secret_redaction.rs"
 [[test]]
 name = "i03_tenant_isolation"
 path = "tests/invariants/i03_tenant_isolation.rs"
+
+[[test]]
+name = "i04_ssrf_guard"
+path = "tests/invariants/i04_ssrf_guard.rs"

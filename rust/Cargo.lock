@@ -380,9 +380,12 @@ dependencies = [
 name = "kairem-invariant-tests"
 version = "0.1.0"
 dependencies = [
+ "http",
+ "kairem-gateway",
  "kairem-ir",
  "kairem-security",
  "kairem-sse",
+ "kairem-storage",
  "tracing",
 ]
 
