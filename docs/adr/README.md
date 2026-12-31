@@ -1,0 +1,26 @@
+# Architecture Decision Records (ADRs)
+
+This directory holds immutable Architecture Decision Records for **Kairem Universal AI Inference Mesh**.
+
+## Index
+
+| ID | Title | Status | Date | Linked Invariants |
+| :--- | :--- | :--- | :--- | :--- |
+| [ADR-001](ADR-001-rust-modular-monolith.md) | Rust Modular Monolith & Polyglot Boundaries | Accepted | 2026-12-31 | `I-19` |
+| [ADR-002](ADR-002-canonical-ir-and-fast-path.md) | Hub-and-Spoke Canonical IR v1 & Lossless Fast-Path | Accepted | 2026-12-31 | `I-01`, `I-19` |
+| [ADR-003](ADR-003-zero-prompt-retention.md) | Zero-Prompt-Retention by Default | Accepted | 2026-12-31 | `I-01`, `I-02` |
+| [ADR-004](ADR-004-routing-dsl-and-key-pool.md) | Declarative Routing DSL, 2-Tier Key Pool & Failover | Accepted | 2026-12-31 | `I-17`, `I-18` |
+| [ADR-005](ADR-005-multi-tenant-byok-crypto.md) | Multi-Tenant Isolation & BYOK Envelope Encryption | Accepted | 2026-12-31 | `I-03` |
+| [ADR-006](ADR-006-postgres-redis-lua-data-layer.md) | PostgreSQL 16, Redis 7 Atomic Lua & `arc-swap` Cache | Accepted | 2026-12-31 | `I-03`, `I-19` |
+| ADR-007 | Outbound Tunnel Architecture | Pending S0 Batch 2 | — | TBD |
+| ADR-008 | SSRF Defense-in-Depth | Pending S0 Batch 2 | — | TBD |
+| ADR-009 | Cryptographic Audit Hash Chain | Pending S0 Batch 2 | — | TBD |
+| ADR-010 | Edge + VPS Deployment Topology | Pending S0 Batch 2 | — | TBD |
+| ADR-011 | Smart Path-Filtered CI/CD | Pending S0 Batch 2 | — | TBD |
+| ADR-012 | Test-the-Tests & Rust-vs-Python Reference Oracle | Pending S0 Batch 2 | — | TBD |
+
+## Immutability & Superseding Rule
+
+1. **Never edit an `Accepted` ADR retroactively.** Accepted records are permanent architectural audit trail entries.
+2. **To change or reverse a decision**, author a new ADR (`ADR-NNN`) detailing the revised context, decision, and migration path.
+3. **Mark supersession in headers only:** When the new ADR is accepted, update only the prior ADR's status to `Superseded by ADR-NNN` and refresh the Index table above.
