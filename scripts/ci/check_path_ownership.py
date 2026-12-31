@@ -74,14 +74,26 @@ def check_repo(root: Path, role: str | None = None, files: list[str] | None = No
     except ValueError as exc: return [f"invalid .ai/ownership.json: {exc}"]
     errs: list[str] = []
     if data.get("owner") != "@duyendojhs": errs.append(f"invalid owner: {data.get('owner')!r}")
-    director, leads = data.get("director"), data.get("team_leads", [])
-    workers, sups = data.get("workers", []), data.get("supervisors", [])
+    director, leads = data.get("director"), data.get("team_leads")
+    workers, sups = data.get("workers"), data.get("supervisors")
+    leads = leads if isinstance(leads, list) else []
+    workers = workers if isinstance(workers, list) else []
+    sups = sups if isinstance(sups, list) else []
     d_list = [director] if isinstance(director, dict) else []
+    if len(d_list) != 1: errs.append(f"expected exactly 1 director, got {len(d_list)}")
+    if len(leads) < 1: errs.append("at least 1 team_lead is required")
+    if len(workers) < 1: errs.append("at least 1 worker is required")
+    if len(sups) < 1: errs.append("at least 1 supervisor is required")
     raw_ids = [r.get("id") if isinstance(r, dict) else None for r in (*d_list, *leads, *workers, *sups)]
     if any(not isinstance(x, str) or not x.strip() for x in raw_ids):
         errs.append("blank or non-string role ID in .ai/ownership.json")
-    if (len(d_list), len(leads), len(workers), len(sups)) != (1, 3, 10, 6) or len(raw_ids) != data.get("total_roles") or len(set(raw_ids)) != len(raw_ids):
-        errs.append(f"invalid role counts or duplicate IDs: got {len(d_list)}+{len(leads)}+{len(workers)}+{len(sups)} (total_roles={data.get('total_roles')})")
+    if len(set(raw_ids)) != len(raw_ids):
+        errs.append("duplicate role ID in .ai/ownership.json")
+    if "total_roles" in data:
+        tr = data["total_roles"]
+        if type(tr) is not int or tr != len(raw_ids):
+            errs.append(f"total_roles mismatch: declared {tr!r}, actual {len(raw_ids)}")
+    lead_ids = {r.get("id") for r in leads if isinstance(r, dict) and isinstance(r.get("id"), str) and r.get("id").strip()}
     entries: list[tuple[str, str]] = []
     for p in data.get("shared_chore_paths", []):
         if _is_unsafe(p): errs.append(f"unsafe path pattern in shared_chore_paths: {p!r}")
@@ -89,7 +101,10 @@ def check_repo(root: Path, role: str | None = None, files: list[str] | None = No
     worker_map: dict[str, list[str]] = {}
     owned_crates: set[str] = set()
     for w in workers:
-        wid, paths = w.get("id", ""), w.get("paths")
+        if not isinstance(w, dict): errs.append("non-object entry in workers"); continue
+        wid, paths, wlead = w.get("id", ""), w.get("paths"), w.get("lead")
+        if not isinstance(wlead, str) or wlead not in lead_ids:
+            errs.append(f"worker '{wid}' references unknown lead: {wlead!r}")
         if not isinstance(paths, list) or not paths: errs.append(f"empty paths for worker '{wid}'"); continue
         worker_map[wid] = []
         for p in paths:
@@ -114,14 +129,20 @@ def check_repo(root: Path, role: str | None = None, files: list[str] | None = No
 
 
 def run_self_tests() -> int:
-    def mk_own(extra_w0: list[str] | None = None, w1_paths: list[str] | None = None, shared: list[str] | None = None, blank_id: bool = False) -> dict:
-        ws = [{"id": f"wrk-{i}", "paths": [f"dir-{i}/**"]} for i in range(10)]
-        ws[0]["paths"] = ["rust/crates/kairem-ir/**", "docs/*.md"] + (extra_w0 or [])
-        ws[1]["paths"] = w1_paths if w1_paths is not None else ["rust/crates/kairem-gateway/**", "docs/adr/**"]
-        if blank_id: ws[2]["id"] = "  "
-        return {"owner": "@duyendojhs", "total_roles": 20, "shared_chore_paths": shared if shared is not None else ["Cargo.toml"],
-                "director": {"id": "dir-1"}, "team_leads": [{"id": f"l-{i}"} for i in range(3)],
-                "workers": ws, "supervisors": [{"id": f"s-{i}"} for i in range(6)]}
+    def mk_own(extra_w0: list[str] | None = None, w1_paths: list[str] | None = None, shared: list[str] | None = None,
+               blank_id: bool = False, workers: list[dict] | None = None, sups: list[dict] | None = None,
+               w0_lead: str = "l-0", total_roles: int | None = None) -> dict:
+        ws = workers if workers is not None else [
+            {"id": "wrk-0", "lead": w0_lead, "paths": ["rust/crates/kairem-ir/**", "docs/*.md"] + (extra_w0 or [])},
+            {"id": "  " if blank_id else "wrk-1", "lead": "l-0", "paths": w1_paths if w1_paths is not None else ["rust/crates/kairem-gateway/**", "docs/adr/**"]},
+        ]
+        own: dict[str, object] = {
+            "owner": "@duyendojhs", "shared_chore_paths": shared if shared is not None else ["Cargo.toml"],
+            "director": {"id": "dir-1"}, "team_leads": [{"id": "l-0"}],
+            "workers": ws, "supervisors": sups if sups is not None else [{"id": "s-0"}, {"id": "s-1"}],
+        }
+        if total_roles is not None: own["total_roles"] = total_roles
+        return own
 
     def run_case(own: dict, arch: str = "`kairem-ir` `kairem-gateway`\n", role: str | None = None, files: list[str] | None = None) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
@@ -132,9 +153,9 @@ def run_self_tests() -> int:
 
     seg_ok = [] if (not _match_pattern("docs/adr/a.md", "docs/*.md") and _patterns_overlap("scripts/a*.py", "scripts/*b.py")) else ["segment glob bug"]
     cases = [
-        ("pos_valid_and_disjoint_seg_glob", run_case(mk_own(), role="wrk-0", files=["rust/crates/kairem-ir/src/lib.rs"]) + seg_ok, None),
+        ("pos_dynamic_6role_no_total", run_case(mk_own(), role="wrk-0", files=["rust/crates/kairem-ir/src/lib.rs"]) + seg_ok, None),
         ("neg_overlap_paths", run_case(mk_own(extra_w0=["docs/**"])), "overlapping path ownership"),
-        ("neg_shared_chore_overlap", run_case(mk_own(shared=["dir-3/foo.toml"])), "overlapping path ownership: shared_chore_paths"),
+        ("neg_shared_chore_overlap", run_case(mk_own(shared=["docs/adr/foo.md"])), "overlapping path ownership: shared_chore_paths"),
         ("neg_midpath_glob_overlap", run_case(mk_own(w1_paths=["rust/crates/kairem-gateway/**", "rust/**/Cargo.toml"])), "overlapping path ownership"),
         ("neg_unowned_crate", run_case(mk_own(), arch="`kairem-ir` `kairem-gateway` `kairem-extra`\n"), "unowned crate from architecture.md: kairem-extra"),
         ("neg_phantom_crate", run_case(mk_own(extra_w0=["rust/crates/kairem-ghost/**"])), "phantom crate not in architecture.md: kairem-ghost"),
@@ -142,6 +163,10 @@ def run_self_tests() -> int:
         ("neg_unknown_role", run_case(mk_own(), role="wrk-missing", files=["a.py"]), "unknown worker role: wrk-missing"),
         ("neg_blank_role_id", run_case(mk_own(blank_id=True)), "blank or non-string role ID"),
         ("neg_traversal_in_files", run_case(mk_own(), role="wrk-0", files=["rust/crates/kairem-ir/../../x.rs"]), "unauthorized file for wrk-0"),
+        ("neg_no_workers", run_case(mk_own(workers=[])), "at least 1 worker is required"),
+        ("neg_no_supervisors", run_case(mk_own(sups=[])), "at least 1 supervisor is required"),
+        ("neg_unknown_lead", run_case(mk_own(w0_lead="l-missing")), "references unknown lead: 'l-missing'"),
+        ("neg_mismatched_total_roles", run_case(mk_own(total_roles=99)), "total_roles mismatch"),
     ]
     res = [(n, (not e) if x is None else any(x in m for m in e), len(e)) for n, e, x in cases]
     for n, ok, cnt in res: print(f"[self-test] {'PASS' if ok else 'FAIL'}: {n} (errors={cnt})")
