@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Evaluate upstream CI job outcomes for the required CI Gate check."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+VALID_OUTCOMES = {"success", "failure", "cancelled", "skipped"}
+PLACEHOLDER_DIRS: dict[str, tuple[str, ...]] = {
+    "rust": ("rust",),
+    "python": ("ml", "benchmarks"),
+    "frontend": ("frontend",),
+    "benchmarks": ("benchmarks",),
+}
+PATH_FILTERED = {"compose", *PLACEHOLDER_DIRS}
+
+
+def _no_dup_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"duplicate JSON key '{k}'")
+        obj[k] = v
+    return obj
+
+
+def parse_jobs(raw: list[str]) -> tuple[dict[str, str], list[str]]:
+    if not raw:
+        return {}, ["no jobs provided"]
+    if len(raw) == 1 and raw[0].strip().startswith("{"):
+        try:
+            data = json.loads(raw[0], object_pairs_hook=_no_dup_keys)
+        except ValueError as exc:
+            return {}, [f"invalid JSON jobs map: {exc}"]
+        if not isinstance(data, dict) or not data:
+            return {}, ["jobs JSON must be a non-empty object"]
+        jobs, errs = {}, []
+        for k, v in data.items():
+            if not isinstance(k, str) or not k.strip() or not isinstance(v, str):
+                errs.append(f"invalid JSON entry for key '{k}'")
+            else:
+                jobs[k.strip()] = v.strip()
+        return jobs, errs
+
+    jobs, errs = {}, []
+    for item in raw:
+        if "=" not in item:
+            errs.append(f"malformed job arg '{item}' (expected KEY=VALUE)")
+            continue
+        k, v = (part.strip() for part in item.split("=", 1))
+        if not k:
+            errs.append(f"empty job name in '{item}'")
+        elif k in jobs:
+            errs.append(f"duplicate job '{k}'")
+        else:
+            jobs[k] = v
+    return jobs, errs
+
+
+def evaluate_gate(event: str, jobs: dict[str, str], root: Path) -> list[str]:
+    if event not in {"pull_request", "push"}:
+        return [f"unsupported event '{event}'"]
+    errs = [] if "governance" in jobs else ["missing required job 'governance'"]
+    for job, outcome in jobs.items():
+        if outcome not in VALID_OUTCOMES:
+            errs.append(f"invalid outcome '{outcome}' for job '{job}'")
+        elif outcome in {"failure", "cancelled"}:
+            errs.append(f"job '{job}' ended with '{outcome}'")
+        elif outcome == "skipped":
+            if job not in PATH_FILTERED:
+                errs.append(f"required job '{job}' cannot be skipped")
+            elif event == "push":
+                dirs = PLACEHOLDER_DIRS.get(job)
+                if dirs is None or any((root / d).is_dir() for d in dirs):
+                    errs.append(f"active job '{job}' cannot be skipped on push")
+    return errs
+
+
+def run_self_tests() -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        s0, s1 = Path(tmp) / "s0", Path(tmp) / "s1"
+        s0.mkdir()
+        (s1 / "rust").mkdir(parents=True)
+
+        def run_case(event: str, args: list[str], root: Path = s0) -> list[str]:
+            jobs, parse_errs = parse_jobs(args)
+            return parse_errs or evaluate_gate(event, jobs, root)
+
+        cases: list[tuple[str, list[str], str | None]] = [
+            ("pos_pr_compose_skipped", run_case("pull_request", ["governance=success", "compose=skipped"]), None),
+            ("pos_push_active_success", run_case("push", ["governance=success", "compose=success"]), None),
+            ("pos_push_placeholder_skipped", run_case("push", ["governance=success", "compose=success", "rust=skipped"]), None),
+            ("pos_json_pr", run_case("pull_request", ['{"detect":"success","governance":"success","compose":"skipped"}']), None),
+            ("neg_governance_skipped", run_case("pull_request", ["governance=skipped", "compose=success"]), "required job 'governance' cannot be skipped"),
+            ("neg_detect_skipped", run_case("pull_request", ["detect=skipped", "governance=success", "compose=success"]), "required job 'detect' cannot be skipped"),
+            ("neg_compose_failure", run_case("pull_request", ["governance=success", "compose=failure"]), "job 'compose' ended with 'failure'"),
+            ("neg_compose_cancelled", run_case("pull_request", ["governance=success", "compose=cancelled"]), "job 'compose' ended with 'cancelled'"),
+            ("neg_push_compose_skipped", run_case("push", ["governance=success", "compose=skipped"]), "active job 'compose' cannot be skipped on push"),
+            ("neg_push_active_rust_skipped", run_case("push", ["governance=success", "compose=success", "rust=skipped"], s1), "active job 'rust' cannot be skipped on push"),
+            ("neg_missing_governance", run_case("pull_request", ["compose=success"]), "missing required job 'governance'"),
+            ("neg_invalid_outcome", run_case("pull_request", ["governance=success", "compose=timed_out"]), "invalid outcome 'timed_out' for job 'compose'"),
+        ]
+        res = [(n, (not e) if x is None else any(x in m for m in e), len(e)) for n, e, x in cases]
+        for n, ok, cnt in res:
+            print(f"[self-test] {'PASS' if ok else 'FAIL'}: {n} (errors={cnt})")
+        return 0 if all(ok for _, ok, _ in res) else 1
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Evaluate upstream CI job outcomes for CI Gate.")
+    p.add_argument("--self-test", action="store_true")
+    p.add_argument("--event", choices=("pull_request", "push"), default=None)
+    p.add_argument("--jobs", nargs="+", default=None, help="JSON map or KEY=VALUE job outcomes.")
+    p.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    a = p.parse_args()
+    if a.self_test:
+        return run_self_tests()
+    if not a.event or not a.jobs:
+        p.error("--event and --jobs are required unless --self-test is set")
+    jobs, errs = parse_jobs(a.jobs)
+    errs = errs or evaluate_gate(a.event, jobs, a.root)
+    if errs:
+        print("\n".join(f"ERROR: {e}" for e in errs), file=sys.stderr)
+        return 1
+    print(f"OK: CI Gate passed for event={a.event} ({', '.join(f'{k}={v}' for k, v in jobs.items())}).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
