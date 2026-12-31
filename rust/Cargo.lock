@@ -246,6 +246,9 @@ version = "0.1.0"
 [[package]]
 name = "kairem-sse"
 version = "0.1.0"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "kairem-storage"
