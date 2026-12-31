@@ -1,7 +1,8 @@
-//! HTTP gateway ingress, fail-closed authentication, and SSRF-guarded egress transport (ADR-005, ADR-008, I-02, I-03, I-04).
+//! HTTP gateway ingress, fail-closed authentication, and redacted dispatch boundary (ADR-003, ADR-005, I-01, I-02, I-03).
 
 #![forbid(unsafe_code)]
 
+pub mod dispatch;
 pub mod transport;
 
 use http::Request;
