@@ -4,6 +4,7 @@ members = [
     "crates/kairem-ir",
     "crates/kairem-security",
     "crates/kairem-sse",
+    "crates/kairem-storage",
 ]
 
 [workspace.package]
