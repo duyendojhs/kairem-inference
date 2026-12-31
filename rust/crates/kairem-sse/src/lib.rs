@@ -203,6 +203,7 @@ mod tests {
             b"data: a\n\r",
             b"data: a\r\ndata: b\r\n\r\n",
             "event: x\rdata: 🌊\r\r\n\r\ndata: 中文\n\n\u{007f}tail".as_bytes(),
+            b"a\rb\n\n",
             b"a\r\rb\r\n\r\nc\n\nd\r\n\ne\n\r\nf\n\rg\r\r\nh",
             b"\n\n\r\n\r\n: keepalive\n\n\xff\xfe\r\n\r\n",
         ];

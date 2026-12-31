@@ -19,7 +19,8 @@ impl Route<'_> {
     /// profile rewrite, content middleware, or stream rewrite active.
     #[must_use]
     pub fn passthrough<'a>(&self, payload: &'a [u8]) -> Option<&'a [u8]> {
-        if self.ingress == self.egress
+        if !self.ingress.is_empty()
+            && self.ingress == self.egress
             && !self.profile_rewrite
             && !self.content_middleware
             && !self.stream_rewrite
@@ -91,5 +92,12 @@ mod tests {
         };
         assert!(mismatch.passthrough(empty).is_none());
         assert!(mismatch.passthrough(b"\xff\x00vendor").is_none());
+
+        let empty_dialect = Route {
+            ingress: "",
+            egress: "",
+            ..fast
+        };
+        assert!(empty_dialect.passthrough(b"{}").is_none());
     }
 }
