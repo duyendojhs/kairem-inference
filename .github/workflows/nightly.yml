@@ -28,10 +28,48 @@ jobs:
           python-version: "3.12"
       - name: Run full governance, meta-test, and compose verification
         run: |
-          bash scripts/verify.sh --all
-          python3 scripts/ci/check_ci_gate_logic.py --self-test
+          set -euo pipefail
+          python3 scripts/ci/run_checks.py --self-test
+          python3 scripts/ci/run_checks.py --mode all
           docker compose --env-file .env.example -f compose.yml config -q
           docker compose --env-file .env.example -f compose.prod.yml config -q
       # Early S1 plug-in / mandatory S5 exit gate (I-15): cargo-mutants on kairem-security, kairem-ir, kairem-sse.
       # Early S1 plug-in / mandatory S5 exit gate (I-19): Rust-vs-Python benchmark suite (benchmarks/rust-vs-python/).
       # Sprint S6 plug-in: Scheduled 62-provider live health and protocol conformance probe.
+
+  notify-failure:
+    name: Report Nightly Failure
+    needs: [nightly-verify]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Open or update nightly failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ISSUE_NUM="$(gh issue list \
+            --repo "$REPO" \
+            --state open \
+            --label "type:bug" \
+            --label "mod:cicd" \
+            --limit 20 \
+            --json number,title \
+            --jq '[.[] | select(.title == "ci(nightly): Nightly Verification failure")][0].number // empty')"
+          if [[ -n "$ISSUE_NUM" ]]; then
+            gh issue comment "$ISSUE_NUM" \
+              --repo "$REPO" \
+              --body "Nightly Verification failed again: ${RUN_URL}"
+          else
+            gh issue create \
+              --repo "$REPO" \
+              --title "ci(nightly): Nightly Verification failure" \
+              --label "type:bug,prio:p1-high,mod:cicd" \
+              --body "Nightly Verification workflow failed. Inspect logs: ${RUN_URL}"
+          fi
