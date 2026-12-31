@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 pub const MAX_IDENTIFIER_LEN: usize = 128;
+pub const MAX_PG_BIGINT_METRIC: u64 = i64::MAX as u64;
 
 /// Errors returned when validating or persisting usage ledger entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,7 @@ pub enum LedgerError {
     InvalidModelId,
     InvalidProviderId,
     InvalidStatusCode,
+    MetricOutOfRange,
     TenantMismatch,
     TransactionAborted,
 }
@@ -30,6 +32,7 @@ impl fmt::Display for LedgerError {
             Self::InvalidModelId => "model ID must be 1..=128 non-whitespace characters",
             Self::InvalidProviderId => "provider ID must be 1..=128 non-whitespace characters",
             Self::InvalidStatusCode => "HTTP status code must be within 100..=599",
+            Self::MetricOutOfRange => "token and micro-USD metrics must fit within PostgreSQL bigint (0..=i64::MAX)",
             Self::TenantMismatch => "usage entry tenant does not match verified tenant context",
             Self::TransactionAborted => "usage ledger transaction aborted and rolled back",
         };
@@ -85,6 +88,12 @@ impl UsageEntry {
         }
         if !(100..=599).contains(&status_code) {
             return Err(LedgerError::InvalidStatusCode);
+        }
+        if input_tokens > MAX_PG_BIGINT_METRIC
+            || output_tokens > MAX_PG_BIGINT_METRIC
+            || cost_micro_usd > MAX_PG_BIGINT_METRIC
+        {
+            return Err(LedgerError::MetricOutOfRange);
         }
         Ok(Self {
             tenant_id,
@@ -150,6 +159,11 @@ pub enum LedgerWriteOutcome {
 }
 
 /// Tenant-scoped append-only usage ledger storage boundary.
+///
+/// Batches are strictly isolated to `ctx.tenant()` (matching PostgreSQL RLS on
+/// `kairem.usage_ledger`); a tenant-scoped background flush may contain entries
+/// attributed to multiple verified `principal_id`s belonging to that same tenant
+/// (enforced by composite FK `(tenant_id, principal_id) REFERENCES kairem.memberships`).
 pub trait UsageLedgerStore {
     fn record_idempotent(
         &self,
@@ -418,6 +432,51 @@ mod tests {
             ])
         );
         assert_eq!(ledger.total_len(), 3);
+
+        // Pre-existing committed rows MUST survive a subsequent aborted or mismatched batch.
+        let baseline = ledger.list_for_tenant(&ctx_a);
+        assert_eq!(
+            ledger.record_batch_atomic(
+                &ctx_a,
+                vec![sample_entry(1, 204, 10, 400), sample_entry(2, 205, 20, 500)]
+            ),
+            Err(LedgerError::TenantMismatch)
+        );
+        assert_eq!(ledger.list_for_tenant(&ctx_a), baseline);
+
+        ledger.fail_next_commit();
+        assert_eq!(
+            ledger.record_batch_atomic(&ctx_a, vec![sample_entry(1, 204, 10, 400)]),
+            Err(LedgerError::TransactionAborted)
+        );
+        assert_eq!(ledger.list_for_tenant(&ctx_a), baseline);
+
+        // Intra-batch duplicate request_id and mixed existing+new entries preserve first values.
+        let first_new = sample_entry(1, 204, 10, 400);
+        let intra_dup = sample_entry(1, 204, 10, 999_999);
+        assert_eq!(
+            ledger.record_batch_atomic(
+                &ctx_a,
+                vec![sample_entry(1, 201, 10, 777), first_new.clone(), intra_dup]
+            ),
+            Ok(vec![
+                LedgerWriteOutcome::DuplicateIgnored,
+                LedgerWriteOutcome::Inserted,
+                LedgerWriteOutcome::DuplicateIgnored,
+            ])
+        );
+        assert_eq!(ledger.total_len(), 4);
+        assert_eq!(
+            ledger.get_by_request_id(&ctx_a, Uuid::from_u128(204)),
+            Some(first_new)
+        );
+        assert_eq!(
+            ledger
+                .get_by_request_id(&ctx_a, Uuid::from_u128(201))
+                .unwrap()
+                .cost_micro_usd(),
+            100
+        );
     }
 
     #[test]
@@ -470,6 +529,8 @@ mod tests {
             "   ",
             "gpt 5",
             "gpt\n5",
+            "gpt\x005",
+            "gpt\x075",
             &"m".repeat(MAX_IDENTIFIER_LEN + 1),
         ] {
             assert_eq!(
@@ -487,6 +548,36 @@ mod tests {
                 Err(LedgerError::InvalidStatusCode)
             );
         }
+
+        // Exact valid boundary values (128-byte identifiers, status 100 & 599, i64::MAX metrics).
+        let max_id = "m".repeat(MAX_IDENTIFIER_LEN);
+        assert!(UsageEntry::new(t, r, p, max_id.clone(), max_id, 100, 0, 0, 0).is_ok());
+        assert!(
+            UsageEntry::new(
+                t,
+                r,
+                p,
+                "gpt-5",
+                "openai",
+                599,
+                MAX_PG_BIGINT_METRIC,
+                MAX_PG_BIGINT_METRIC,
+                MAX_PG_BIGINT_METRIC
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            UsageEntry::new(t, r, p, "gpt-5", "openai", 200, MAX_PG_BIGINT_METRIC + 1, 0, 0),
+            Err(LedgerError::MetricOutOfRange)
+        );
+        assert_eq!(
+            UsageEntry::new(t, r, p, "gpt-5", "openai", 200, 0, MAX_PG_BIGINT_METRIC + 1, 0),
+            Err(LedgerError::MetricOutOfRange)
+        );
+        assert_eq!(
+            UsageEntry::new(t, r, p, "gpt-5", "openai", 200, 0, 0, MAX_PG_BIGINT_METRIC + 1),
+            Err(LedgerError::MetricOutOfRange)
+        );
 
         let ok = UsageEntry::new(t, r, p, "openai/gpt-5", "openai", 200, 10, 20, 300).unwrap();
         assert_eq!(ok.tenant_id(), t);
@@ -506,6 +597,7 @@ mod tests {
             LedgerError::InvalidModelId,
             LedgerError::InvalidProviderId,
             LedgerError::InvalidStatusCode,
+            LedgerError::MetricOutOfRange,
             LedgerError::TenantMismatch,
             LedgerError::TransactionAborted,
         ];

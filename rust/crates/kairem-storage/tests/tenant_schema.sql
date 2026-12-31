@@ -195,6 +195,58 @@ BEGIN
         RAISE EXCEPTION 'subtransaction rollback left partial usage_ledger row';
     END IF;
 
+    -- Negative token/cost checks and composite membership FK on usage_ledger.
+    BEGIN
+        INSERT INTO kairem.usage_ledger (
+            request_id, tenant_id, principal_id, model_id, provider_id,
+            status_code, input_tokens, output_tokens, cost_micro_usd
+        ) VALUES (
+            ledger_req_4, tenant_a, tenant_a, 'gpt-5', 'openai', 200, -1, 10, 100
+        );
+        RAISE EXCEPTION 'negative input_tokens succeeded';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        INSERT INTO kairem.usage_ledger (
+            request_id, tenant_id, principal_id, model_id, provider_id,
+            status_code, input_tokens, output_tokens, cost_micro_usd
+        ) VALUES (
+            ledger_req_4, tenant_a, tenant_a, 'gpt-5', 'openai', 200, 10, -1, 100
+        );
+        RAISE EXCEPTION 'negative output_tokens succeeded';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        INSERT INTO kairem.usage_ledger (
+            request_id, tenant_id, principal_id, model_id, provider_id,
+            status_code, input_tokens, output_tokens, cost_micro_usd
+        ) VALUES (
+            ledger_req_4, tenant_a, tenant_a, 'gpt-5', 'openai', 200, 10, 10, -1
+        );
+        RAISE EXCEPTION 'negative cost_micro_usd succeeded';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        INSERT INTO kairem.usage_ledger (
+            request_id, tenant_id, principal_id, model_id, provider_id,
+            status_code, input_tokens, output_tokens, cost_micro_usd
+        ) VALUES (
+            ledger_req_4, tenant_a, tenant_a, 'gpt 5', 'openai', 200, 10, 10, 100
+        );
+        RAISE EXCEPTION 'whitespace model_id succeeded';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        INSERT INTO kairem.usage_ledger (
+            request_id, tenant_id, principal_id, model_id, provider_id,
+            status_code, input_tokens, output_tokens, cost_micro_usd
+        ) VALUES (
+            ledger_req_4, tenant_a, tenant_b, 'gpt-5', 'openai', 200, 10, 10, 100
+        );
+        RAISE EXCEPTION 'cross-tenant principal FK succeeded on usage_ledger';
+    EXCEPTION WHEN foreign_key_violation THEN NULL;
+    END;
+
     -- Cross-tenant SELECT and request_id overwrite blocked under tenant_b context.
     PERFORM set_config('kairem.tenant_id', tenant_b::text, true);
     IF EXISTS (SELECT FROM kairem.usage_ledger) THEN
