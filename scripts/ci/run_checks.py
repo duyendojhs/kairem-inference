@@ -1,13 +1,24 @@
 #!/usr/bin/env python3
 """Single authoritative runner for Kairem CI self-tests, governance, and compose checks."""
 from __future__ import annotations
-import argparse, subprocess, sys, tempfile
+import argparse
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 SELF_TEST_SCRIPTS = (
-    "check_governance.py", "check_invariants.py", "check_action_shas.py",
-    "check_single_owner.py", "check_no_skips.py", "check_path_ownership.py",
-    "check_docs_consistency.py", "check_ci_gate_logic.py", "verify_compose_env.py",
+    "check_governance.py",
+    "check_invariants.py",
+    "check_action_shas.py",
+    "check_single_owner.py",
+    "check_no_skips.py",
+    "check_path_ownership.py",
+    "check_docs_consistency.py",
+    "check_ci_gate_logic.py",
+    "verify_compose_env.py",
+    "check_mutations.py",
+    "check_pr_hygiene.py",
 )
 GOVERNANCE_LIVE_SCRIPTS = (
     "check_governance.py", "check_invariants.py", "check_action_shas.py",
@@ -44,6 +55,7 @@ def run_mode(root: Path, mode: str, st_scripts: tuple[str, ...] = SELF_TEST_SCRI
     if mode in {"self-test-only", "all"}: steps.extend((s, ("--self-test",)) for s in st_scripts)
     if mode in {"governance", "all"}: steps.extend((s, ()) for s in GOVERNANCE_LIVE_SCRIPTS)
     if mode in {"compose", "all"}: steps.extend((s, ()) for s in COMPOSE_LIVE_SCRIPTS)
+    if mode == "mutation": steps.append(("check_mutations.py", ("--min-score", "80")))
     for name, extra in steps:
         p = root / "scripts/ci" / name
         if not p.is_file(): print(f"ERROR: missing script: scripts/ci/{name}", file=sys.stderr); return 1
@@ -77,7 +89,7 @@ def run_self_tests(root: Path) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Run Kairem CI checks from a single source of truth.")
-    p.add_argument("--mode", choices=("self-test-only", "governance", "compose", "all"), default="all")
+    p.add_argument("--mode", choices=("self-test-only", "governance", "compose", "mutation", "all"), default="all")
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
     a = p.parse_args()
