@@ -32,7 +32,9 @@ impl fmt::Display for LedgerError {
             Self::InvalidModelId => "model ID must be 1..=128 non-whitespace characters",
             Self::InvalidProviderId => "provider ID must be 1..=128 non-whitespace characters",
             Self::InvalidStatusCode => "HTTP status code must be within 100..=599",
-            Self::MetricOutOfRange => "token and micro-USD metrics must fit within PostgreSQL bigint (0..=i64::MAX)",
+            Self::MetricOutOfRange => {
+                "token and micro-USD metrics must fit within PostgreSQL bigint (0..=i64::MAX)"
+            }
             Self::TenantMismatch => "usage entry tenant does not match verified tenant context",
             Self::TransactionAborted => "usage ledger transaction aborted and rolled back",
         };
@@ -567,15 +569,45 @@ mod tests {
             .is_ok()
         );
         assert_eq!(
-            UsageEntry::new(t, r, p, "gpt-5", "openai", 200, MAX_PG_BIGINT_METRIC + 1, 0, 0),
+            UsageEntry::new(
+                t,
+                r,
+                p,
+                "gpt-5",
+                "openai",
+                200,
+                MAX_PG_BIGINT_METRIC + 1,
+                0,
+                0
+            ),
             Err(LedgerError::MetricOutOfRange)
         );
         assert_eq!(
-            UsageEntry::new(t, r, p, "gpt-5", "openai", 200, 0, MAX_PG_BIGINT_METRIC + 1, 0),
+            UsageEntry::new(
+                t,
+                r,
+                p,
+                "gpt-5",
+                "openai",
+                200,
+                0,
+                MAX_PG_BIGINT_METRIC + 1,
+                0
+            ),
             Err(LedgerError::MetricOutOfRange)
         );
         assert_eq!(
-            UsageEntry::new(t, r, p, "gpt-5", "openai", 200, 0, 0, MAX_PG_BIGINT_METRIC + 1),
+            UsageEntry::new(
+                t,
+                r,
+                p,
+                "gpt-5",
+                "openai",
+                200,
+                0,
+                0,
+                MAX_PG_BIGINT_METRIC + 1
+            ),
             Err(LedgerError::MetricOutOfRange)
         );
 
