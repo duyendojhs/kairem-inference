@@ -12,8 +12,8 @@
 
 ### Cross-Protocol Translation Guarantees
 
-- **Wave 1 (S1):** OpenAI Chat ingress ↔ OpenAI Chat egress (Cloud, Free Key Pools, vLLM/SGLang, `kairem-1`) with lossless fast-path and deterministic usage extraction.
-- **Wave 2 (S2):** Full cross-translation between OpenAI Chat, OpenAI Responses, Anthropic Messages, and Ollama Native (including `kairem-node` local models) with tool-call ID normalization and reasoning-block preservation.
+- **Wave 1 (S2):** OpenAI Chat ingress ↔ OpenAI Chat egress (Cloud, Free Key Pools, vLLM/SGLang, `kairem-1`) with lossless fast-path, `I-18` capability checks, and deterministic usage extraction.
+- **Wave 2 (S2–S3):** Full cross-translation between OpenAI Chat, OpenAI Responses, Anthropic Messages, and Ollama Native (including `kairem-node` local Ollama & OpenAI/vLLM models) with tool-call ID normalization and reasoning-block preservation.
 - **Wave 3 (S3+):** Gemini Native ingress/egress parity, multimodal image/PDF pass-through, and provider-specific prompt-cache hint mapping.
 
 ## 2. Client Profiles (`kairem-profiles`)
