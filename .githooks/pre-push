@@ -1,0 +1,29 @@
+#!/usr/bin/env sh
+set -eu
+
+GIT_NAME="$(git config user.name || true)"
+GIT_EMAIL="$(git config user.email || true)"
+if [ "$GIT_NAME" != "duyendojhs" ] || [ "$GIT_EMAIL" != "duyendo.1603@gmail.com" ]; then
+  echo "ERROR: pre-push blocked — expected git identity 'duyendojhs <duyendo.1603@gmail.com>', got '$GIT_NAME <$GIT_EMAIL>'." >&2
+  exit 1
+fi
+
+if command -v gh >/dev/null 2>&1; then
+  GH_LOGIN="$(gh api user --jq .login 2>/dev/null || true)"
+  if [ "$GH_LOGIN" != "duyendojhs" ]; then
+    echo "ERROR: pre-push blocked — expected gh login 'duyendojhs', got '${GH_LOGIN:-<unauthenticated>}'." >&2
+    exit 1
+  fi
+fi
+
+if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+  PY=python3
+elif command -v python >/dev/null 2>&1; then
+  PY=python
+else
+  echo "ERROR: Python 3 not found in PATH." >&2
+  exit 1
+fi
+
+ROOT="$(git rev-parse --show-toplevel)"
+exec "$PY" "$ROOT/scripts/ci/run_checks.py" --mode governance
