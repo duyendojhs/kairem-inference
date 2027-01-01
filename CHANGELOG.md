@@ -48,7 +48,12 @@ Security fixes and vulnerability advisories are tracked in dedicated `### Securi
   - Added versioned `TunnelFrame` wire protocol (`kairem-ir::tunnel`) and constant-time mTLS `ClientCertFingerprint` + short-lived `node_token` authentication with revocation (`kairem-security::node_auth`, `#186`).
   - Implemented multi-tenant mTLS WebSocket reverse-tunnel hub (`kairem-gateway::tunnel::NodeTunnelHub`) with strict tenant isolation (`I-03`), prefix affinity, fast-path & cross-dialect streaming (`I-05`, `I-06`), `< 50ms` `StreamCancel` (`I-08`), and instant `revoke_node` (`#187`).
   - Implemented outbound-only `#![forbid(unsafe_code)]` `kairem-node` agent (`config`, `local_bridge`, `tunnel_client`, CLI) with zero inbound listening sockets, strict `wss://` gateway & `http://` loopback-only Ollama/vLLM bridge, redacted `Zeroizing` credentials, and bounded reconnect backoff (`#188`).
-  - Activated offline end-to-end invariant suite `rust/tests/invariants/i11_node_outbound.rs`, promoted `I-11` to `active` / `full` (`18/19` active invariants), expanded Nightly `rust-kani` to `19/19` proofs across 8 crates (`kairem-node` added), and updated `docs/HANDOFF.md` (`#185`).
+  - Activated offline end-to-end invariant suite `rust/tests/invariants/i11_node_outbound.rs`, promoted `I-11` to `active` / `full` (`18/19` active invariants), expanded Nightly `rust-kani` to `19/19` proofs across 8 crates (`kairem-node` added), and updated `docs/HANDOFF.md` (`#189`).
+  - **Sprint S4.1 Hardening (`#194`, `#195`, `#196`):**
+    - Added bidirectional Hub `Heartbeat` / Node `HeartbeatAck` liveness, Hub inbound idle eviction, and active-session credential expiry revocation (`#194`).
+    - Upgraded Redis/in-memory lease reaping to bounded O(log N) ZSET indexing, enforced fail-closed post-dispatch paid settlement (`RouteError::SettlementFailed`, `OperatorAlert::SettlementPending`) and conservative post-first-byte paid billing, added Kani proof `prove_lease_ttl_strictly_exceeds_max_request_timeout` (`20/20` proofs across 8 crates), and suppressed `BudgetCapExceeded` alert spam on `Tier1Free` calls (`#195`).
+    - Enforced zero-DOM payload model authorization (`verify_payload_model`) rejecting mismatched or duplicate-key smuggled models before touching local GPUs, added explicit `kairem-node` bridge and `NodeTunnelHub` stream deadlines, and hardened UTF-8 URL validation safety (`#196`).
+    - Expanded `i11_node_outbound.rs` and `i17_zero_unintended_spend.rs` with S4.1 end-to-end regression coverage and aligned `docs/HANDOFF.md` and `CHANGELOG.md` (`#193`).
 
 ### Security
 

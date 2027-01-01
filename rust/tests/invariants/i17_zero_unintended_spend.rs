@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use http::Request;
 use http::header::AUTHORIZATION;
@@ -16,7 +17,11 @@ use kairem_registry::{
     Capabilities, CostTier, EndpointQuota, ModelEndpoint, ModelPricing, ModelRegistry,
     RequiredCapabilities,
 };
-use kairem_router::{PrefixAffinityKey, Router, RouterHandle, RoutingSnapshot, UpstreamOutcome};
+use kairem_router::{
+    DEFAULT_LEASE_TTL_MARGIN_MS, DEFAULT_MAX_REQUEST_TIMEOUT_MS, OperatorAlert, PrefixAffinityKey,
+    RouteError, RouteRequest, Router, RouterHandle, RoutingSnapshot, UpstreamOutcome,
+    lease_ttl_for_timeout_ms,
+};
 use kairem_security::auth::{ActiveKey, Authenticator};
 use kairem_security::{Uuid, Zeroizing};
 use kairem_storage::lua::{InMemoryQuotaStore, QuotaStore};
@@ -536,4 +541,247 @@ async fn concurrent_32_task_race_never_exceeds_hard_budget_cap() {
         final_snap.spent_micro_usd <= CAP_MICRO_USD,
         "total spend must never exceed HardBudgetCap"
     );
+}
+
+fn make_route_req(now_ms: u64) -> RouteRequest {
+    RouteRequest {
+        tenant: tenant_a_ns(),
+        tenant_id: tenant_a().into_bytes(),
+        canonical_model: "gpt-4o".to_owned(),
+        required: RequiredCapabilities::default(),
+        estimated_prompt_tokens: 1_000,
+        max_output_tokens: 500,
+        prefix_fingerprint: None,
+        now_ms,
+        jitter_seed: 17,
+    }
+}
+
+#[tokio::test]
+async fn lease_ttl_strictly_exceeds_request_timeout_and_post_first_byte_timeout_bills_conservatively()
+ {
+    // 1. Default lease TTL strictly exceeds default maximum request timeout.
+    let default_lease_ttl =
+        lease_ttl_for_timeout_ms(DEFAULT_MAX_REQUEST_TIMEOUT_MS, DEFAULT_LEASE_TTL_MARGIN_MS)
+            .expect("default lease TTL must not overflow");
+    assert!(
+        default_lease_ttl > DEFAULT_MAX_REQUEST_TIMEOUT_MS,
+        "lease_ttl_ms ({default_lease_ttl}) must strictly exceed max_request_timeout_ms ({DEFAULT_MAX_REQUEST_TIMEOUT_MS})"
+    );
+
+    // 2. PaidOnly router with short 30ms request timeout, cap=2_000, reservation=2_000.
+    let mut reg = ModelRegistry::new();
+    reg.register(make_endpoint("openai", "paid-1", CostTier::Tier2Paid, 100))
+        .expect("paid");
+    let policy = CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(2_000))])
+        .expect("policy");
+    let store = InMemoryQuotaStore::new();
+    let router = Router::with_virtual_clock(
+        RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+        store.clone(),
+    )
+    .with_max_request_timeout_ms(30);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let err = router
+        .dispatch::<&str, _, _>(&make_route_req(BASE_NOW_MS), |target| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(target.reserved_micro_usd, 2_000);
+            target.mark_first_byte_emitted();
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                UpstreamOutcome::Success {
+                    value: "never-reaches-client",
+                    actual_prompt_tokens: 0,
+                    actual_output_tokens: 0,
+                }
+            }
+        })
+        .await
+        .expect_err("hung post-first-byte upstream must abort with 504 without retry");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(
+            err,
+            RouteError::UpstreamFailedAfterFirstByte {
+                status: 504,
+                ref alerts
+            } if alerts.is_empty()
+        ),
+        "expected UpstreamFailedAfterFirstByte(504), got {err:?}"
+    );
+
+    // Conservative worst-case reservation (2_000) must be billed as spent, never refunded to 0!
+    let snap = store
+        .budget_snapshot(tenant_a_ns())
+        .await
+        .expect("budget snapshot");
+    assert_eq!(snap.spent_micro_usd, 2_000);
+    assert_eq!(snap.reserved_micro_usd, 0);
+}
+
+#[tokio::test]
+async fn post_dispatch_settlement_failure_locks_reservation_and_free_tier_never_spams_over_cap_alert()
+ {
+    // Part A: Persistent record_outcome failure on Tier2Paid (actual_micro_usd > 0) must return
+    // RouteError::SettlementFailed containing OperatorAlert::SettlementPending and keep
+    // reserved_micro_usd locked fail-closed (never released to 0).
+    let mut paid_reg = ModelRegistry::new();
+    paid_reg
+        .register(make_endpoint("openai", "paid-1", CostTier::Tier2Paid, 100))
+        .expect("paid");
+    let paid_policy =
+        CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(2_000))])
+            .expect("policy");
+    let settle_store = InMemoryQuotaStore::new();
+    let paid_router = Router::with_virtual_clock(
+        RouterHandle::new(RoutingSnapshot::new(paid_policy, paid_reg)),
+        settle_store.clone(),
+    );
+
+    let store_for_cb = settle_store.clone();
+    let err = paid_router
+        .dispatch(&make_route_req(BASE_NOW_MS), |target| {
+            assert_eq!(target.endpoint.cost_tier, CostTier::Tier2Paid);
+            assert_eq!(target.reserved_micro_usd, 2_000);
+            // Simulate persistent quota store outage immediately after dispatch succeeds.
+            store_for_cb.set_unavailable(true);
+            async {
+                UpstreamOutcome::Success {
+                    value: "paid-response",
+                    actual_prompt_tokens: 1_000,
+                    actual_output_tokens: 500,
+                }
+            }
+        })
+        .await
+        .expect_err("persistent paid settlement failure must fail closed");
+
+    match err {
+        RouteError::SettlementFailed { alerts } => {
+            assert!(
+                alerts.iter().any(|alert| matches!(
+                    alert,
+                    OperatorAlert::SettlementPending {
+                        tenant,
+                        provider_id,
+                        key_id,
+                        actual_micro_usd: 2_000,
+                        ..
+                    } if *tenant == tenant_a_ns()
+                        && provider_id == "openai"
+                        && key_id == "paid-1"
+                )),
+                "expected OperatorAlert::SettlementPending in alerts, got {alerts:?}"
+            );
+        }
+        other => panic!("expected RouteError::SettlementFailed, got {other:?}"),
+    }
+
+    // Re-enable store visibility and verify reservation remained locked fail-closed.
+    settle_store.set_unavailable(false);
+    let locked_snap = settle_store
+        .budget_snapshot(tenant_a_ns())
+        .await
+        .expect("locked snapshot");
+    assert_eq!(
+        locked_snap.reserved_micro_usd, 2_000,
+        "failed paid settlement must keep reservation locked fail-closed"
+    );
+    assert_eq!(locked_snap.spent_micro_usd, 0);
+
+    // A concurrent/subsequent paid call cannot double-spend the locked budget.
+    let err_blocked = paid_router
+        .dispatch::<(), _, _>(&make_route_req(BASE_NOW_MS + 10), |_| async {
+            panic!("locked reservation must block subsequent paid dispatch over cap");
+        })
+        .await
+        .expect_err("locked reservation must enforce BudgetExceeded");
+    assert_eq!(err_blocked, RouteError::BudgetExceeded);
+
+    // Part B: Once spent_micro_usd exceeds hard_budget_cap, subsequent Tier1Free calls
+    // (actual_micro_usd == 0) must succeed with zero BudgetCapExceeded alert spam.
+    let mut reg_paid_only = ModelRegistry::new();
+    reg_paid_only
+        .register(make_endpoint("openai", "paid-1", CostTier::Tier2Paid, 100))
+        .expect("paid");
+    let cap_micro_usd = 2_000;
+    let policy_paid_only =
+        CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(cap_micro_usd))])
+            .expect("policy");
+    let handle = RouterHandle::new(RoutingSnapshot::new(policy_paid_only, reg_paid_only));
+    let cap_store = InMemoryQuotaStore::new();
+    let router = Router::with_virtual_clock(handle.clone(), cap_store.clone());
+
+    // Push spent_micro_usd (4_000) above hard_budget_cap (2_000) via an over-estimate paid call.
+    let over_cap_paid = router
+        .dispatch(&make_route_req(BASE_NOW_MS), |target| {
+            assert_eq!(target.reserved_micro_usd, 2_000);
+            async {
+                UpstreamOutcome::Success {
+                    value: "paid-over-cap",
+                    actual_prompt_tokens: 2_000,
+                    actual_output_tokens: 1_000,
+                }
+            }
+        })
+        .await
+        .expect("initial paid call settles and emits BudgetCapExceeded once");
+    assert_eq!(over_cap_paid.actual_micro_usd, 4_000);
+    assert_eq!(
+        over_cap_paid.alerts,
+        vec![OperatorAlert::BudgetCapExceeded {
+            tenant: tenant_a_ns(),
+            spent_micro_usd: 4_000,
+            cap_micro_usd,
+        }]
+    );
+
+    let over_snap = cap_store
+        .budget_snapshot(tenant_a_ns())
+        .await
+        .expect("over-cap snapshot");
+    assert!(over_snap.spent_micro_usd > cap_micro_usd);
+
+    // Hot-swap to FreeThenPaid with a Tier1Free endpoint available; verify Tier1Free calls
+    // succeed with alerts.is_empty() (zero BudgetCapExceeded spam).
+    let mut reg_mixed = ModelRegistry::new();
+    reg_mixed
+        .register(make_endpoint("groq", "free-1", CostTier::Tier1Free, 100))
+        .expect("free");
+    reg_mixed
+        .register(make_endpoint("openai", "paid-1", CostTier::Tier2Paid, 100))
+        .expect("paid");
+    let policy_mixed = CompiledPolicy::compile_rules(vec![make_rule(
+        SpendMode::FreeThenPaid,
+        Some(cap_micro_usd),
+    )])
+    .expect("mixed policy");
+    handle.swap(RoutingSnapshot::new(policy_mixed, reg_mixed));
+
+    for i in 1..=3 {
+        let free_res = router
+            .dispatch(&make_route_req(BASE_NOW_MS + i * 100), |target| {
+                assert_eq!(target.endpoint.cost_tier, CostTier::Tier1Free);
+                assert_eq!(target.reserved_micro_usd, 0);
+                async {
+                    UpstreamOutcome::Success {
+                        value: "free-ok",
+                        actual_prompt_tokens: 500,
+                        actual_output_tokens: 250,
+                    }
+                }
+            })
+            .await
+            .expect("Tier1Free call must succeed even when paid spend exceeded cap");
+        assert_eq!(free_res.cost_tier, CostTier::Tier1Free);
+        assert_eq!(free_res.actual_micro_usd, 0);
+        assert!(
+            free_res.alerts.is_empty(),
+            "Tier1Free call must never emit BudgetCapExceeded alert spam: {:?}",
+            free_res.alerts
+        );
+    }
 }

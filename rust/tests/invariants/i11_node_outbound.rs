@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,8 @@ use kairem_gateway::tunnel::{NodeTunnelHub, TunnelHubError, build_mtls_server_co
 use kairem_ir::tunnel::{LocalBackendKind, LocalModelSpec};
 use kairem_ir::{Dialect, FinishReason, ProtocolCodec, StreamEvent};
 use kairem_node::config::{
-    ConfigError, GatewayEndpointConfig, LocalBackendConfig, NodeConfig, PrivateKeyKind,
+    ConfigError, GatewayEndpointConfig, LocalBackendConfig, LocalBridgeTimeouts, NodeConfig,
+    PrivateKeyKind,
 };
 use kairem_node::tunnel_client::{NodeExitReason, NodeTunnelClient};
 use kairem_router::PrefixAffinityKey;
@@ -1587,4 +1588,447 @@ fn least_privilege_outbound_only_loopback_guard_and_secret_redaction_i01_i02_i11
             path.display()
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_node_survives_via_hub_heartbeat_and_active_credential_expiry_evicts_node() {
+    let pki = EphemeralPki::generate();
+    let cert_a = pki.issue_client("node-heartbeat-expiry.local");
+    let tenant_a = uuid(0xA1);
+    let node_a = uuid(0x7001);
+    let cred = "ntok_hb_exp";
+    let expires_at_ms = BASE_NOW_MS + 60_000;
+
+    let mut node_auth = make_node_auth();
+    register_node_cred(
+        &mut node_auth,
+        cred,
+        node_a,
+        tenant_a,
+        &cert_a,
+        BASE_NOW_MS - 1_000,
+        expires_at_ms,
+        vec![String::from("local/vllm-deepseek")],
+    );
+
+    let virtual_clock = Arc::new(AtomicU64::new(BASE_NOW_MS));
+    let clock_ref = Arc::clone(&virtual_clock);
+    let hub = NodeTunnelHub::new(
+        Arc::new(RwLock::new(node_auth)),
+        PrefixAffinityKey::new([0x77; 32]),
+    )
+    .with_heartbeat_interval_ms(40)
+    .with_idle_timeout_ms(160)
+    .with_clock(Arc::new(move || clock_ref.load(Ordering::SeqCst)));
+
+    let vllm_sse = b"data: {\"id\":\"chatcmpl-hb\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"alive-after-idle\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n".to_vec();
+    let vllm_hits = Arc::new(AtomicUsize::new(0));
+    let (vllm_addr, vllm_srv) = spawn_mock_vllm_server(
+        vllm_sse.clone(),
+        Arc::clone(&vllm_hits),
+        Arc::new(Mutex::new(Vec::new())),
+    )
+    .await;
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gw");
+    let gw_addr = gw_listener.local_addr().expect("gw addr");
+    let gw_srv = spawn_gateway_accept_loop(gw_listener, pki.mtls_acceptor(), hub.clone(), None);
+
+    let cfg = pki
+        .node_config(
+            gw_addr,
+            &cert_a,
+            cred,
+            vec![
+                LocalBackendConfig::parse(
+                    LocalBackendKind::OpenAiCompatible,
+                    &format!("http://127.0.0.1:{}", vllm_addr.port()),
+                )
+                .expect("vllm backend"),
+            ],
+            vec![openai_spec("local/vllm-deepseek")],
+        )
+        .with_heartbeat_timeout_ms(120)
+        .expect("heartbeat timeout")
+        .with_reconnect_bounds(20, 100)
+        .expect("reconnect bounds");
+
+    let client = NodeTunnelClient::new(cfg).expect("node client");
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let node_task = tokio::spawn(async move { client.run_with_reconnect(shutdown_rx).await });
+
+    wait_for_node_models(&hub, tenant_a, node_a, 1).await;
+
+    // Stay completely idle for 250ms (> 2x node heartbeat_timeout_ms=120ms, > hub idle_timeout_ms=160ms).
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        hub.active_nodes_for_tenant(tenant_a).len(),
+        1,
+        "bidirectional hub Heartbeat -> node HeartbeatAck must keep idle session alive"
+    );
+
+    // Verify the idle node still serves inference cleanly.
+    let http_auth = make_http_auth();
+    let req = Request::builder()
+        .header("authorization", "Bearer krm_tenant_a_key")
+        .body(())
+        .expect("req");
+    let (_abort_h, abort_s) = abort_channel();
+    let mut handle = hub
+        .dispatch_http_stream(
+            &http_auth,
+            &req,
+            "local/vllm-deepseek",
+            Dialect::OpenAi,
+            b"{\"model\":\"local/vllm-deepseek\",\"stream\":true,\"messages\":[]}".to_vec(),
+            None,
+            abort_s,
+        )
+        .await
+        .expect("dispatch after idle period");
+    assert_eq!(handle.node_id(), node_a);
+
+    let mut wire = Vec::new();
+    while let Some(res) = tokio::time::timeout(Duration::from_secs(3), handle.next_chunk())
+        .await
+        .expect("chunk timeout")
+    {
+        wire.extend_from_slice(&res.expect("chunk ok"));
+    }
+    assert_eq!(wire, vllm_sse);
+    assert_eq!(vllm_hits.load(Ordering::SeqCst), 1);
+
+    // Advance virtual clock past credential expires_at_ms -> active session must be evicted and revoked.
+    virtual_clock.store(expires_at_ms + 1, Ordering::SeqCst);
+
+    let mut evicted = false;
+    for _ in 0..200 {
+        if hub.active_nodes_for_tenant(tenant_a).is_empty() {
+            evicted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        evicted,
+        "hub must evict active node session once credential expires"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(3), node_task)
+        .await
+        .expect("node expiry exit timeout")
+        .expect("node join")
+        .expect("node ok");
+    assert_eq!(
+        exit,
+        NodeExitReason::Revoked {
+            reason: String::from("credential expired"),
+        }
+    );
+
+    gw_srv.abort();
+    vllm_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn payload_model_mismatch_and_duplicate_key_smuggling_rejected_without_touching_local_gpu() {
+    let pki = EphemeralPki::generate();
+    let cert_a = pki.issue_client("node-model-authz.local");
+    let tenant_a = uuid(0xA1);
+    let node_a = uuid(0x7002);
+
+    let mut node_auth = make_node_auth();
+    register_node_cred(
+        &mut node_auth,
+        "ntok_model_authz_e2e",
+        node_a,
+        tenant_a,
+        &cert_a,
+        BASE_NOW_MS - 1_000,
+        BASE_NOW_MS + TOKEN_TTL_MS,
+        vec![String::from("local/vllm-deepseek")],
+    );
+
+    let hub = NodeTunnelHub::new(
+        Arc::new(RwLock::new(node_auth)),
+        PrefixAffinityKey::new([0x78; 32]),
+    )
+    .with_clock(Arc::new(|| BASE_NOW_MS));
+
+    let vllm_sse = b"data: {\"id\":\"chatcmpl-authz\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"authorized\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n".to_vec();
+    let vllm_hits = Arc::new(AtomicUsize::new(0));
+    let (vllm_addr, vllm_srv) = spawn_mock_vllm_server(
+        vllm_sse.clone(),
+        Arc::clone(&vllm_hits),
+        Arc::new(Mutex::new(Vec::new())),
+    )
+    .await;
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gw");
+    let gw_addr = gw_listener.local_addr().expect("gw addr");
+    let gw_srv = spawn_gateway_accept_loop(gw_listener, pki.mtls_acceptor(), hub.clone(), None);
+
+    let cfg = pki
+        .node_config(
+            gw_addr,
+            &cert_a,
+            "ntok_model_authz_e2e",
+            vec![
+                LocalBackendConfig::parse(
+                    LocalBackendKind::OpenAiCompatible,
+                    &format!("http://127.0.0.1:{}", vllm_addr.port()),
+                )
+                .expect("vllm backend"),
+            ],
+            vec![openai_spec("local/vllm-deepseek")],
+        )
+        .with_reconnect_bounds(20, 100)
+        .expect("reconnect bounds");
+
+    let client = NodeTunnelClient::new(cfg).expect("node client");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let node_task = tokio::spawn(async move { client.run_with_reconnect(shutdown_rx).await });
+
+    wait_for_node_models(&hub, tenant_a, node_a, 1).await;
+
+    let http_auth = make_http_auth();
+    let req = Request::builder()
+        .header("authorization", "Bearer krm_tenant_a_key")
+        .body(())
+        .expect("req");
+
+    // (a) Mismatched payload model under authorized route -> fail closed with ModelMismatch, 0 GPU hits.
+    let (_ah1, asig1) = abort_channel();
+    let err_mismatch = hub
+        .dispatch_http_stream(
+            &http_auth,
+            &req,
+            "local/vllm-deepseek",
+            Dialect::OpenAi,
+            b"{\"model\":\"local/unauthorized-secret\",\"stream\":true,\"messages\":[]}".to_vec(),
+            None,
+            asig1,
+        )
+        .await
+        .expect_err("mismatched payload model must fail closed");
+    assert_eq!(err_mismatch, TunnelHubError::ModelMismatch);
+    assert_eq!(vllm_hits.load(Ordering::SeqCst), 0);
+
+    // (b) Duplicate-key JSON smuggling -> fail closed with ModelMismatch, 0 GPU hits.
+    let (_ah2, asig2) = abort_channel();
+    let err_smuggle = hub
+        .dispatch_http_stream(
+            &http_auth,
+            &req,
+            "local/vllm-deepseek",
+            Dialect::OpenAi,
+            b"{\"model\":\"local/vllm-deepseek\",\"model\":\"local/unauthorized-secret\",\"stream\":true,\"messages\":[]}".to_vec(),
+            None,
+            asig2,
+        )
+        .await
+        .expect_err("duplicate-key model smuggling must fail closed");
+    assert_eq!(err_smuggle, TunnelHubError::ModelMismatch);
+    assert_eq!(vllm_hits.load(Ordering::SeqCst), 0);
+
+    // (c) Subsequent valid request with matching payload model succeeds and hits local GPU once.
+    let (_ah3, asig3) = abort_channel();
+    let mut handle = hub
+        .dispatch_http_stream(
+            &http_auth,
+            &req,
+            "local/vllm-deepseek",
+            Dialect::OpenAi,
+            b"{\"model\":\"local/vllm-deepseek\",\"stream\":true,\"messages\":[]}".to_vec(),
+            None,
+            asig3,
+        )
+        .await
+        .expect("valid matching model must succeed");
+    let mut wire = Vec::new();
+    while let Some(res) = tokio::time::timeout(Duration::from_secs(3), handle.next_chunk())
+        .await
+        .expect("chunk timeout")
+    {
+        wire.extend_from_slice(&res.expect("chunk ok"));
+    }
+    assert_eq!(wire, vllm_sse);
+    assert_eq!(vllm_hits.load(Ordering::SeqCst), 1);
+
+    let _ = shutdown_tx.send(true);
+    let exit = tokio::time::timeout(Duration::from_secs(3), node_task)
+        .await
+        .expect("node exit timeout")
+        .expect("node join")
+        .expect("node ok");
+    assert_eq!(exit, NodeExitReason::Shutdown);
+
+    gw_srv.abort();
+    vllm_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hung_local_gpu_hits_bridge_timeout_and_frees_capacity() {
+    let pki = EphemeralPki::generate();
+    let cert_a = pki.issue_client("node-bridge-timeout.local");
+    let tenant_a = uuid(0xA1);
+    let node_a = uuid(0x7003);
+
+    let mut node_auth = make_node_auth();
+    register_node_cred(
+        &mut node_auth,
+        "ntok_bridge_timeout_e2e",
+        node_a,
+        tenant_a,
+        &cert_a,
+        BASE_NOW_MS - 1_000,
+        BASE_NOW_MS + TOKEN_TTL_MS,
+        vec![String::from("local/vllm-deepseek")],
+    );
+
+    let hub = NodeTunnelHub::new(
+        Arc::new(RwLock::new(node_auth)),
+        PrefixAffinityKey::new([0x79; 32]),
+    )
+    .with_clock(Arc::new(|| BASE_NOW_MS));
+
+    let ok_sse = b"data: {\"id\":\"chatcmpl-recovered\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"capacity-freed\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n".to_vec();
+    let gpu_calls = Arc::new(AtomicUsize::new(0));
+    let gpu_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind hang-then-ok gpu");
+    let gpu_addr = gpu_listener.local_addr().expect("gpu addr");
+    let gpu_calls_srv = Arc::clone(&gpu_calls);
+    let ok_sse_srv = ok_sse.clone();
+    let gpu_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = gpu_listener.accept().await {
+            let calls = Arc::clone(&gpu_calls_srv);
+            let sse = ok_sse_srv.clone();
+            tokio::spawn(async move {
+                let Some((_req_line, _body)) = read_http_request(&mut sock).await else {
+                    return;
+                };
+                let idx = calls.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    // Hang without sending HTTP response headers until the client drops the socket.
+                    let mut drain = [0u8; 64];
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(5), sock.read(&mut drain)).await;
+                    return;
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                    sse.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&sse).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gw");
+    let gw_addr = gw_listener.local_addr().expect("gw addr");
+    let gw_srv = spawn_gateway_accept_loop(gw_listener, pki.mtls_acceptor(), hub.clone(), None);
+
+    let cfg = pki
+        .node_config(
+            gw_addr,
+            &cert_a,
+            "ntok_bridge_timeout_e2e",
+            vec![
+                LocalBackendConfig::parse(
+                    LocalBackendKind::OpenAiCompatible,
+                    &format!("http://127.0.0.1:{}", gpu_addr.port()),
+                )
+                .expect("vllm backend"),
+            ],
+            vec![openai_spec("local/vllm-deepseek")],
+        )
+        .with_max_concurrent_streams(1)
+        .expect("max concurrent streams")
+        .with_bridge_timeouts(LocalBridgeTimeouts {
+            connect_ms: 500,
+            response_headers_ms: 80,
+            chunk_idle_ms: 80,
+            total_stream_ms: 150,
+        })
+        .expect("bridge timeouts")
+        .with_reconnect_bounds(20, 100)
+        .expect("reconnect bounds");
+
+    let client = NodeTunnelClient::new(cfg).expect("node client");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let node_task = tokio::spawn(async move { client.run_with_reconnect(shutdown_rx).await });
+
+    wait_for_node_models(&hub, tenant_a, node_a, 1).await;
+
+    let http_auth = make_http_auth();
+    let req = Request::builder()
+        .header("authorization", "Bearer krm_tenant_a_key")
+        .body(())
+        .expect("req");
+
+    // Request 1: hits hung local GPU -> bridge header timeout aborts cleanly with 504 StreamFailed.
+    let (_ah1, asig1) = abort_channel();
+    let mut handle1 = hub
+        .dispatch_http_stream(
+            &http_auth,
+            &req,
+            "local/vllm-deepseek",
+            Dialect::OpenAi,
+            b"{\"model\":\"local/vllm-deepseek\",\"stream\":true,\"messages\":[]}".to_vec(),
+            None,
+            asig1,
+        )
+        .await
+        .expect("dispatch request 1");
+
+    let first_outcome = tokio::time::timeout(Duration::from_secs(2), handle1.next_chunk())
+        .await
+        .expect("request 1 must time out cleanly instead of hanging");
+    assert!(
+        matches!(
+            first_outcome,
+            Some(Err(TunnelHubError::StreamFailed { status: 504, .. }))
+        ),
+        "expected StreamFailed(504) from local bridge timeout, got {first_outcome:?}"
+    );
+    drop(handle1);
+
+    // Request 2: immediately dispatched -> succeeds, proving the single capacity slot was freed.
+    let (_ah2, asig2) = abort_channel();
+    let mut handle2 = hub
+        .dispatch_http_stream(
+            &http_auth,
+            &req,
+            "local/vllm-deepseek",
+            Dialect::OpenAi,
+            b"{\"model\":\"local/vllm-deepseek\",\"stream\":true,\"messages\":[]}".to_vec(),
+            None,
+            asig2,
+        )
+        .await
+        .expect("dispatch request 2 immediately after timeout");
+
+    let mut wire = Vec::new();
+    while let Some(res) = tokio::time::timeout(Duration::from_secs(3), handle2.next_chunk())
+        .await
+        .expect("request 2 chunk timeout")
+    {
+        wire.extend_from_slice(&res.expect("request 2 chunk ok"));
+    }
+    assert_eq!(wire, ok_sse);
+    assert_eq!(gpu_calls.load(Ordering::SeqCst), 2);
+
+    let _ = shutdown_tx.send(true);
+    let exit = tokio::time::timeout(Duration::from_secs(3), node_task)
+        .await
+        .expect("node exit timeout")
+        .expect("node join")
+        .expect("node ok");
+    assert_eq!(exit, NodeExitReason::Shutdown);
+
+    gw_srv.abort();
+    gpu_srv.abort();
 }
