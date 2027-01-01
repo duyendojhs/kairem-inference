@@ -44,6 +44,11 @@ Security fixes and vulnerability advisories are tracked in dedicated `### Securi
     - Enforced strict OpenAI (`[DONE]`) and Anthropic (`message_stop`) stream EOF terminators in `kairem-gateway::pipeline` and scoped `ModelRegistry` BYOK uniqueness & sorting by `tenant_owner` (`#176`).
     - Upgraded Redis 7 Lua settlement (`lease_and_reserve.lua`, `record_outcome.lua`, `release_lease.lua`) to per-lease idempotent `lease_id` tracking (`KEYS[8] = settled:<lease_id>`), lazy TTL orphan reaping for budget and half-open probes, and over-cap detection (`#177`).
     - Added RAII cancel-safe `LeaseGuard`, `OperatorAlert::BudgetCapExceeded`, real wall-clock + real backoff sleep defaults in `Router::new`, fixed `FreeThenPaid` error precedence and `503`/`400`/`401` error taxonomy, updated Kani proofs, and added real loopback TCP/HTTP E2E routing tests (`http_routing_e2e.rs`, `#178`).
+- **Sprint S4 — Local Node Agent & Outbound-Only mTLS Mesh (`I-11` Full):**
+  - Added versioned `TunnelFrame` wire protocol (`kairem-ir::tunnel`) and constant-time mTLS `ClientCertFingerprint` + short-lived `node_token` authentication with revocation (`kairem-security::node_auth`, `#186`).
+  - Implemented multi-tenant mTLS WebSocket reverse-tunnel hub (`kairem-gateway::tunnel::NodeTunnelHub`) with strict tenant isolation (`I-03`), prefix affinity, fast-path & cross-dialect streaming (`I-05`, `I-06`), `< 50ms` `StreamCancel` (`I-08`), and instant `revoke_node` (`#187`).
+  - Implemented outbound-only `#![forbid(unsafe_code)]` `kairem-node` agent (`config`, `local_bridge`, `tunnel_client`, CLI) with zero inbound listening sockets, strict `wss://` gateway & `http://` loopback-only Ollama/vLLM bridge, redacted `Zeroizing` credentials, and bounded reconnect backoff (`#188`).
+  - Activated offline end-to-end invariant suite `rust/tests/invariants/i11_node_outbound.rs`, promoted `I-11` to `active` / `full` (`18/19` active invariants), expanded Nightly `rust-kani` to `19/19` proofs across 8 crates (`kairem-node` added), and updated `docs/HANDOFF.md` (`#185`).
 
 ### Security
 

@@ -464,7 +464,12 @@ dependencies = [
  "kairem-security",
  "kairem-sse",
  "kairem-storage",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
