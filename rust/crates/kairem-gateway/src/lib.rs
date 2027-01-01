@@ -8,6 +8,7 @@ mod framing;
 pub mod pipeline;
 pub mod routing;
 pub mod transport;
+pub mod tunnel;
 
 use http::Request;
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
@@ -60,7 +61,7 @@ pub fn authenticate<T>(auth: &Authenticator, request: &Request<T>) -> Option<Ten
     auth.verify(token)
 }
 
-fn parse_bearer_token(value: &HeaderValue) -> Option<&[u8]> {
+pub(crate) fn parse_bearer_token(value: &HeaderValue) -> Option<&[u8]> {
     let raw = value.to_str().ok()?;
     let (scheme, token) = raw.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
