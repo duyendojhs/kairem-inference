@@ -1415,7 +1415,18 @@ mod tests {
                 .await
         });
 
-        started.notified().await;
+        let abort_handle = task.abort_handle();
+        tokio::pin!(task);
+        tokio::select! {
+            () = started.notified() => {}
+            early = &mut task => {
+                panic!("half-open dispatch exited before entering upstream: {early:?}");
+            }
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                abort_handle.abort();
+                panic!("timed out waiting for half-open dispatch to enter upstream");
+            }
+        }
         let mid_snap = store
             .budget_snapshot(tenant_ns(TENANT_A))
             .await
@@ -1423,7 +1434,7 @@ mod tests {
         assert_eq!(mid_snap.reserved_micro_usd, 2_000);
 
         // Cancel in-flight request -> LeaseGuard::drop spawns release_lease.
-        task.abort();
+        abort_handle.abort();
         let _ = task.await;
 
         // Wait briefly for the spawned Drop release_lease task to settle.
