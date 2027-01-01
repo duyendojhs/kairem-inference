@@ -123,7 +123,7 @@ async fn strict_free_never_dispatches_or_reserves_tier2_under_any_failure_mode()
             .expect("policy");
     let store = InMemoryQuotaStore::new();
     let gw = GatewayRouter::new(
-        Router::new(
+        Router::with_virtual_clock(
             RouterHandle::new(RoutingSnapshot::new(policy, reg)),
             store.clone(),
         ),
@@ -245,7 +245,7 @@ async fn free_then_paid_tiers_fail_closed_and_reconcile_refunds() {
     let handle = RouterHandle::new(RoutingSnapshot::new(policy_no_cap, reg.clone()));
     let store = InMemoryQuotaStore::new();
     let gw = GatewayRouter::new(
-        Router::new(handle.clone(), store.clone()),
+        Router::with_virtual_clock(handle.clone(), store.clone()),
         PrefixAffinityKey::new([0x72; 32]),
     );
     let auth = build_auth();
@@ -335,7 +335,7 @@ async fn paid_only_fails_closed_on_unset_cap_outage_budget_exceeded_and_pricing_
     let handle = RouterHandle::new(RoutingSnapshot::new(policy_no_cap, reg.clone()));
     let store = InMemoryQuotaStore::new();
     let gw = GatewayRouter::new(
-        Router::new(handle.clone(), store.clone()),
+        Router::with_virtual_clock(handle.clone(), store.clone()),
         PrefixAffinityKey::new([0x73; 32]),
     );
     let auth = build_auth();
@@ -437,7 +437,7 @@ async fn concurrent_32_task_race_never_exceeds_hard_budget_cap() {
             .expect("policy");
     let store = InMemoryQuotaStore::new();
     let gw = Arc::new(GatewayRouter::new(
-        Router::new(
+        Router::with_virtual_clock(
             RouterHandle::new(RoutingSnapshot::new(policy, reg)),
             store.clone(),
         ),

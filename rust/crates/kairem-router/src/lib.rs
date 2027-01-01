@@ -193,7 +193,7 @@ mod tests {
         let policy = CompiledPolicy::compile_rules(vec![rule]).expect("compile policy");
         let handle = RouterHandle::new(RoutingSnapshot::new(policy, reg));
         let store = InMemoryQuotaStore::new();
-        let router = Router::new(handle, store.clone());
+        let router = Router::with_virtual_clock(handle, store.clone());
 
         // 1. Upstream returns 429 then 503 -> exhausts retries on Tier 1 only, NEVER calls Tier 2.
         let req = make_req(TENANT_A);
@@ -316,7 +316,7 @@ mod tests {
                 .expect("policy");
         let handle = RouterHandle::new(RoutingSnapshot::new(policy_no_cap, reg.clone()));
         let store = InMemoryQuotaStore::new();
-        let router = Router::new(handle.clone(), store.clone());
+        let router = Router::with_virtual_clock(handle.clone(), store.clone());
 
         // First call uses Tier 1 Free successfully.
         let req = make_req(TENANT_A);
@@ -420,7 +420,7 @@ mod tests {
                 .expect("policy");
         let handle = RouterHandle::new(RoutingSnapshot::new(policy_no_cap, reg.clone()));
         let store = InMemoryQuotaStore::new();
-        let router = Router::new(handle.clone(), store.clone());
+        let router = Router::with_virtual_clock(handle.clone(), store.clone());
 
         let req = make_req(TENANT_A);
         let err = router
@@ -511,7 +511,7 @@ mod tests {
             let policy =
                 CompiledPolicy::compile_rules(vec![make_rule(SpendMode::StrictFree, None)])
                     .expect("policy");
-            let router = Router::new(
+            let router = Router::with_virtual_clock(
                 RouterHandle::new(RoutingSnapshot::new(policy, reg)),
                 InMemoryQuotaStore::new(),
             );
@@ -572,7 +572,7 @@ mod tests {
         rule.breaker = CircuitBreakerPolicy::try_new(2, 5_000, 1).expect("breaker");
         let policy = CompiledPolicy::compile_rules(vec![rule]).expect("policy");
         let store = InMemoryQuotaStore::new();
-        let router = Router::new(
+        let router = Router::with_virtual_clock(
             RouterHandle::new(RoutingSnapshot::new(policy, reg)),
             store.clone(),
         );
@@ -836,7 +836,7 @@ mod tests {
             Some(1_000_000),
         )])
         .expect("policy");
-        let router = Router::new(
+        let router = Router::with_virtual_clock(
             RouterHandle::new(RoutingSnapshot::new(policy, reg)),
             InMemoryQuotaStore::new(),
         );
@@ -1026,15 +1026,51 @@ mod tests {
                 attempts: 3,
                 alerts: Vec::new(),
             },
+            RouteError::InvalidRequest,
             RouteError::InvalidQuotaKey,
         ];
         for err in errs {
             assert!(!err.to_string().is_empty());
         }
 
+        let key_alert = OperatorAlert::KeyDisabled {
+            tenant: tenant_ns(TENANT_A),
+            provider_id: "openai".to_owned(),
+            key_id: "k1".to_owned(),
+            status: 401,
+        };
+        let key_rendered = key_alert.to_string();
+        assert!(key_rendered.contains(&tenant_ns(TENANT_A).prefix()));
+        assert!(key_rendered.contains("openai"));
+        assert!(key_rendered.contains("k1"));
+        assert!(key_rendered.contains("401"));
+
+        let cap_alert = OperatorAlert::BudgetCapExceeded {
+            tenant: tenant_ns(TENANT_A),
+            spent_micro_usd: 1_500,
+            cap_micro_usd: 1_000,
+        };
+        let cap_rendered = cap_alert.to_string();
+        assert!(cap_rendered.contains(&tenant_ns(TENANT_A).prefix()));
+        assert!(cap_rendered.contains("1500"));
+        assert!(cap_rendered.contains("1000"));
+
         // Pure helper sanity checks.
-        assert_eq!(reconcile_budget(500, 100, 300, 200), (200, 300, 100));
-        assert_eq!(reconcile_budget(100, 100, 300, 400), (0, 500, 0));
+        assert_eq!(
+            reconcile_budget(500, 100, 300, 200, Some(1_000)),
+            (200, 300, 100, false)
+        );
+        assert_eq!(
+            reconcile_budget(100, 100, 300, 400, Some(499)),
+            (0, 500, 0, true)
+        );
+        // Refunded must be computed from actual release (min(current_reserved, lease_reserved)),
+        // not caller-supplied lease_reserved.
+        assert_eq!(
+            reconcile_budget(100, 0, 300, 50, Some(50)),
+            (0, 50, 50, false)
+        );
+        assert_eq!(reconcile_budget(100, 0, 300, 50, None), (0, 50, 50, false));
         assert!(can_retry(false, 1, 3, 503));
         assert!(!can_retry(true, 1, 3, 503));
         assert!(!can_retry(false, 3, 3, 503));
@@ -1054,7 +1090,7 @@ mod tests {
         let policy =
             CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(1_000_000))])
                 .expect("policy");
-        let router = Router::new(
+        let router = Router::with_virtual_clock(
             RouterHandle::new(RoutingSnapshot::new(policy, reg)),
             InMemoryQuotaStore::new(),
         );
@@ -1112,7 +1148,7 @@ mod tests {
         // 1. FreeThenPaid with unset cap and NO candidates at all -> NoEligibleCandidate.
         let policy_unset =
             CompiledPolicy::compile_rules(vec![make_rule(SpendMode::FreeThenPaid, None)]).unwrap();
-        let empty_router = Router::new(
+        let empty_router = Router::with_virtual_clock(
             RouterHandle::new(RoutingSnapshot::new(
                 policy_unset.clone(),
                 ModelRegistry::new(),
@@ -1138,7 +1174,7 @@ mod tests {
                 100,
             ))
             .unwrap();
-        let paid_unset_router = Router::new(
+        let paid_unset_router = Router::with_virtual_clock(
             RouterHandle::new(RoutingSnapshot::new(policy_unset, paid_only_reg)),
             InMemoryQuotaStore::new(),
         );
@@ -1164,7 +1200,7 @@ mod tests {
             CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(100_000))])
                 .unwrap();
         let store = InMemoryQuotaStore::new();
-        let router = Router::new(
+        let router = Router::with_virtual_clock(
             RouterHandle::new(RoutingSnapshot::new(policy_paid, reg)),
             store.clone(),
         );
@@ -1210,7 +1246,7 @@ mod tests {
         rule.breaker = CircuitBreakerPolicy::try_new(5, 10_000, 1).unwrap();
         let policy = CompiledPolicy::compile_rules(vec![rule]).unwrap();
 
-        let router = Router::new(
+        let router = Router::with_virtual_clock(
             RouterHandle::new(RoutingSnapshot::new(policy, reg)),
             InMemoryQuotaStore::new(),
         )
@@ -1246,6 +1282,638 @@ mod tests {
 
         assert_eq!(res.attempts, 3);
         assert_eq!(*visited.lock().unwrap(), vec!["k1", "k2", "k1"]);
+    }
+
+    #[derive(Clone)]
+    struct InterceptingQuotaStore {
+        inner: InMemoryQuotaStore,
+        outcome_error: Option<kairem_storage::lua::QuotaStoreError>,
+        recorded_lease_now_ms: Arc<std::sync::Mutex<Vec<u64>>>,
+        recorded_outcome_now_ms: Arc<std::sync::Mutex<Vec<u64>>>,
+        release_calls: Arc<AtomicUsize>,
+    }
+
+    impl InterceptingQuotaStore {
+        fn new(
+            inner: InMemoryQuotaStore,
+            outcome_error: Option<kairem_storage::lua::QuotaStoreError>,
+        ) -> Self {
+            Self {
+                inner,
+                outcome_error,
+                recorded_lease_now_ms: Arc::new(std::sync::Mutex::new(Vec::new())),
+                recorded_outcome_now_ms: Arc::new(std::sync::Mutex::new(Vec::new())),
+                release_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl QuotaStore for InterceptingQuotaStore {
+        async fn lease_and_reserve(
+            &self,
+            req: &kairem_storage::lua::LeaseRequest,
+        ) -> Result<kairem_storage::lua::LeaseOutcome, kairem_storage::lua::QuotaStoreError>
+        {
+            self.recorded_lease_now_ms.lock().unwrap().push(req.now_ms);
+            self.inner.lease_and_reserve(req).await
+        }
+
+        async fn record_outcome(
+            &self,
+            req: &kairem_storage::lua::OutcomeRequest,
+        ) -> Result<kairem_storage::lua::OutcomeResult, kairem_storage::lua::QuotaStoreError>
+        {
+            self.recorded_outcome_now_ms
+                .lock()
+                .unwrap()
+                .push(req.now_ms);
+            if let Some(err) = self.outcome_error {
+                return Err(err);
+            }
+            self.inner.record_outcome(req).await
+        }
+
+        async fn release_lease(
+            &self,
+            req: &kairem_storage::lua::ReleaseRequest,
+        ) -> Result<kairem_storage::lua::ReleaseResult, kairem_storage::lua::QuotaStoreError>
+        {
+            self.release_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.release_lease(req).await
+        }
+
+        async fn budget_snapshot(
+            &self,
+            tenant: TenantNamespace,
+        ) -> Result<kairem_storage::lua::BudgetSnapshot, kairem_storage::lua::QuotaStoreError>
+        {
+            self.inner.budget_snapshot(tenant).await
+        }
+    }
+
+    #[tokio::test]
+    async fn future_cancellation_mid_upstream_releases_paid_reservation_and_half_open_probe() {
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint(
+            "openai",
+            "paid-1",
+            CostTier::Tier2Paid,
+            None,
+            100,
+        ))
+        .unwrap();
+
+        // Cap = 2_000 (exact fit for one 1000in/500out reservation), failure_threshold = 1,
+        // cooldown = 5_000ms, half_open_probes = 1 (exact fit for one half-open probe).
+        let mut rule = make_rule(SpendMode::PaidOnly, Some(2_000));
+        rule.retry = RetryPolicy::try_new(1, 10, 100).unwrap();
+        rule.breaker = CircuitBreakerPolicy::try_new(1, 5_000, 1).unwrap();
+        let policy = CompiledPolicy::compile_rules(vec![rule]).unwrap();
+        let store = InMemoryQuotaStore::new();
+        let router = Router::with_virtual_clock(
+            RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+            store.clone(),
+        );
+
+        // Step 1: Trip breaker with a 503 failure.
+        let req1 = make_req(TENANT_A);
+        let err = router
+            .dispatch(&req1, |_| async {
+                UpstreamOutcome::<&str>::Failed {
+                    status: 503,
+                    first_byte_emitted: false,
+                    actual_prompt_tokens: 0,
+                    actual_output_tokens: 0,
+                }
+            })
+            .await
+            .expect_err("503 trips breaker");
+        assert!(matches!(err, RouteError::RetriesExhausted { .. }));
+
+        // Step 2: Advance past cooldown into half-open state, acquire lease, then cancel mid-call.
+        let mut req_half_open = make_req(TENANT_A);
+        req_half_open.now_ms = BASE_NOW_MS + 6_000;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_inner = Arc::clone(&started);
+        let router_clone = router.clone();
+        let req_clone = req_half_open.clone();
+
+        let task = tokio::spawn(async move {
+            router_clone
+                .dispatch(&req_clone, |_| {
+                    let started_inner = Arc::clone(&started_inner);
+                    async move {
+                        started_inner.notify_one();
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        UpstreamOutcome::Success {
+                            value: "never",
+                            actual_prompt_tokens: 0,
+                            actual_output_tokens: 0,
+                        }
+                    }
+                })
+                .await
+        });
+
+        started.notified().await;
+        let mid_snap = store
+            .budget_snapshot(tenant_ns(TENANT_A))
+            .await
+            .expect("mid snapshot");
+        assert_eq!(mid_snap.reserved_micro_usd, 2_000);
+
+        // Cancel in-flight request -> LeaseGuard::drop spawns release_lease.
+        task.abort();
+        let _ = task.await;
+
+        // Wait briefly for the spawned Drop release_lease task to settle.
+        for _ in 0..50 {
+            let snap = store.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+            if snap.reserved_micro_usd == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let after_snap = store.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+        assert_eq!(after_snap.reserved_micro_usd, 0);
+        assert_eq!(after_snap.spent_micro_usd, 0);
+
+        // Step 3: Next request immediately leases the half-open key and succeeds (proving BOTH
+        // reserved_micro_usd AND half_open_inflight were released cleanly without tripping breaker!).
+        let res = router
+            .dispatch(&req_half_open, |target| {
+                assert_eq!(target.reserved_micro_usd, 2_000);
+                async {
+                    UpstreamOutcome::Success {
+                        value: "recovered-after-cancel",
+                        actual_prompt_tokens: 500,
+                        actual_output_tokens: 250,
+                    }
+                }
+            })
+            .await
+            .expect("half-open key must be immediately leasable after cancel");
+        assert_eq!(res.value, "recovered-after-cancel");
+        assert_eq!(res.actual_micro_usd, 1_000);
+    }
+
+    #[tokio::test]
+    async fn post_call_pricing_overflow_synchronously_releases_reservation_and_half_open_probe() {
+        for is_success in [true, false] {
+            let mut reg = ModelRegistry::new();
+            reg.register(make_endpoint(
+                "openai",
+                "paid-1",
+                CostTier::Tier2Paid,
+                None,
+                100,
+            ))
+            .unwrap();
+
+            let mut rule = make_rule(SpendMode::PaidOnly, Some(2_000));
+            rule.retry = RetryPolicy::try_new(1, 10, 100).unwrap();
+            rule.breaker = CircuitBreakerPolicy::try_new(1, 5_000, 1).unwrap();
+            let policy = CompiledPolicy::compile_rules(vec![rule]).unwrap();
+            let store = InMemoryQuotaStore::new();
+            let router = Router::with_virtual_clock(
+                RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+                store.clone(),
+            );
+
+            // Open breaker first so the overflowing call runs as a half-open probe.
+            let _ = router
+                .dispatch(&make_req(TENANT_A), |_| async {
+                    UpstreamOutcome::<&str>::Failed {
+                        status: 503,
+                        first_byte_emitted: false,
+                        actual_prompt_tokens: 0,
+                        actual_output_tokens: 0,
+                    }
+                })
+                .await
+                .expect_err("trip breaker");
+
+            let mut probe_req = make_req(TENANT_A);
+            probe_req.now_ms = BASE_NOW_MS + 6_000;
+            let err = router
+                .dispatch(&probe_req, |_| async move {
+                    if is_success {
+                        UpstreamOutcome::Success {
+                            value: "overflow",
+                            actual_prompt_tokens: u64::MAX,
+                            actual_output_tokens: u64::MAX,
+                        }
+                    } else {
+                        UpstreamOutcome::Failed {
+                            status: 500,
+                            first_byte_emitted: false,
+                            actual_prompt_tokens: u64::MAX,
+                            actual_output_tokens: u64::MAX,
+                        }
+                    }
+                })
+                .await
+                .expect_err("post-call pricing overflow");
+            assert_eq!(err, RouteError::PricingOverflow);
+
+            // Synchronously released BEFORE returning Err(PricingOverflow) — no sleep needed!
+            let snap = store.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+            assert_eq!(snap.reserved_micro_usd, 0);
+            assert_eq!(snap.spent_micro_usd, 0);
+
+            // Key is immediately leasable again (half-open probe slot was also released!).
+            let ok = router
+                .dispatch(&probe_req, |_| async {
+                    UpstreamOutcome::Success {
+                        value: "ok",
+                        actual_prompt_tokens: 100,
+                        actual_output_tokens: 50,
+                    }
+                })
+                .await
+                .expect("must lease immediately after synchronous release");
+            assert_eq!(ok.value, "ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn record_outcome_error_triggers_release_lease_fallback() {
+        for is_success in [true, false] {
+            let mut reg = ModelRegistry::new();
+            reg.register(make_endpoint(
+                "openai",
+                "paid-1",
+                CostTier::Tier2Paid,
+                None,
+                100,
+            ))
+            .unwrap();
+            let policy =
+                CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(2_000))])
+                    .unwrap();
+            let inner = InMemoryQuotaStore::new();
+            let store = InterceptingQuotaStore::new(
+                inner.clone(),
+                Some(kairem_storage::lua::QuotaStoreError::StoreUnavailable),
+            );
+            let router = Router::with_virtual_clock(
+                RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+                store.clone(),
+            );
+
+            let err = router
+                .dispatch(&make_req(TENANT_A), |_| async move {
+                    if is_success {
+                        UpstreamOutcome::Success {
+                            value: "ok",
+                            actual_prompt_tokens: 500,
+                            actual_output_tokens: 250,
+                        }
+                    } else {
+                        UpstreamOutcome::Failed {
+                            status: 503,
+                            first_byte_emitted: false,
+                            actual_prompt_tokens: 0,
+                            actual_output_tokens: 0,
+                        }
+                    }
+                })
+                .await
+                .expect_err("record_outcome error must propagate");
+            assert_eq!(err, RouteError::BudgetStoreUnavailable);
+            assert_eq!(store.release_calls.load(Ordering::SeqCst), 1);
+
+            let snap = inner.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+            assert_eq!(snap.reserved_micro_usd, 0);
+            assert_eq!(snap.spent_micro_usd, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_spend_over_cap_emits_budget_cap_exceeded_alert_and_blocks_next_request() {
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint(
+            "openai",
+            "paid-1",
+            CostTier::Tier2Paid,
+            None,
+            100,
+        ))
+        .unwrap();
+
+        // Cap = 2_000 micro-USD. Request estimates 1000 in + 500 out = 2_000 (fits cap),
+        // but upstream actually bills 2_000 in + 1_000 out = 4_000 > 2_000!
+        let policy =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(2_000))])
+                .unwrap();
+        let store = InMemoryQuotaStore::new();
+        let router = Router::with_virtual_clock(
+            RouterHandle::new(RoutingSnapshot::new(policy, reg.clone())),
+            store.clone(),
+        );
+
+        let res = router
+            .dispatch(&make_req(TENANT_A), |_| async {
+                UpstreamOutcome::Success {
+                    value: "over-cap-ok",
+                    actual_prompt_tokens: 2_000,
+                    actual_output_tokens: 1_000,
+                }
+            })
+            .await
+            .expect("first call returns response with over-cap alert");
+        assert_eq!(res.actual_micro_usd, 4_000);
+        assert_eq!(res.refunded_micro_usd, 0);
+        assert_eq!(
+            res.alerts,
+            vec![OperatorAlert::BudgetCapExceeded {
+                tenant: tenant_ns(TENANT_A),
+                spent_micro_usd: 4_000,
+                cap_micro_usd: 2_000,
+            }]
+        );
+
+        // Next paid request is immediately refused with BudgetExceeded!
+        let err = router
+            .dispatch::<(), _, _>(&make_req(TENANT_A), |_| async {
+                panic!("must not dispatch after actual spend exceeded cap")
+            })
+            .await
+            .expect_err("subsequent paid call blocked");
+        assert_eq!(err, RouteError::BudgetExceeded);
+
+        // Also verify Failed path emits BudgetCapExceeded AND preserves alert when retry hits BudgetExceeded!
+        let mut rule_fail = make_rule(SpendMode::PaidOnly, Some(2_000));
+        rule_fail.retry = RetryPolicy::try_new(3, 10, 50).unwrap();
+        let policy_fail = CompiledPolicy::compile_rules(vec![rule_fail]).unwrap();
+        let router_fail = Router::with_virtual_clock(
+            RouterHandle::new(RoutingSnapshot::new(policy_fail, reg)),
+            InMemoryQuotaStore::new(),
+        );
+        let err_fail = router_fail
+            .dispatch::<(), _, _>(&make_req(TENANT_A), |_| async {
+                UpstreamOutcome::Failed {
+                    status: 503,
+                    first_byte_emitted: false,
+                    actual_prompt_tokens: 2_000,
+                    actual_output_tokens: 1_000,
+                }
+            })
+            .await
+            .expect_err("retry after over-cap failure preserves BudgetCapExceeded alert");
+        assert_eq!(
+            err_fail,
+            RouteError::RetriesExhausted {
+                last_status: 503,
+                attempts: 1,
+                alerts: vec![OperatorAlert::BudgetCapExceeded {
+                    tenant: tenant_ns(TENANT_A),
+                    spent_micro_usd: 4_000,
+                    cap_micro_usd: 2_000,
+                }],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn free_then_paid_error_precedence_preserves_retries_exhausted_and_distinguishes_no_paid_pool()
+     {
+        // Case 1: FreeThenPaid without cap, both free and paid endpoints exist.
+        // Free endpoint fails with 429 then 503 (tripping breaker -> cooldown), leaving no leasable
+        // candidates. Must return RetriesExhausted (preserving last_status=503), NOT BudgetCapUnset!
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint(
+            "groq",
+            "free-1",
+            CostTier::Tier1Free,
+            None,
+            100,
+        ))
+        .unwrap();
+        reg.register(make_endpoint(
+            "openai",
+            "paid-1",
+            CostTier::Tier2Paid,
+            None,
+            100,
+        ))
+        .unwrap();
+
+        let mut rule = make_rule(SpendMode::FreeThenPaid, None);
+        rule.retry = RetryPolicy::try_new(4, 10, 50).unwrap();
+        rule.breaker = CircuitBreakerPolicy::try_new(2, 10_000, 1).unwrap();
+        let policy = CompiledPolicy::compile_rules(vec![rule.clone()]).unwrap();
+        let router = Router::with_virtual_clock(
+            RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+            InMemoryQuotaStore::new(),
+        );
+
+        let err = router
+            .dispatch(&make_req(TENANT_A), |target| {
+                let status = if target.attempt == 1 { 429 } else { 503 };
+                async move {
+                    UpstreamOutcome::<&str>::Failed {
+                        status,
+                        first_byte_emitted: false,
+                        actual_prompt_tokens: 0,
+                        actual_output_tokens: 0,
+                    }
+                }
+            })
+            .await
+            .expect_err("must report RetriesExhausted, not BudgetCapUnset");
+        assert_eq!(
+            err,
+            RouteError::RetriesExhausted {
+                last_status: 503,
+                attempts: 2,
+                alerts: Vec::new(),
+            }
+        );
+
+        // Next call while free-1 is in cooldown (attempt=0, no last_status) WITH paid fallback present
+        // and no cap -> BudgetCapUnset.
+        let mut req_cool = make_req(TENANT_A);
+        req_cool.now_ms = BASE_NOW_MS + 1_000;
+        let err_cap = router
+            .dispatch::<(), _, _>(&req_cool, |_| async { panic!("must not dispatch") })
+            .await
+            .expect_err("unconfigured paid fallback");
+        assert_eq!(err_cap, RouteError::BudgetCapUnset);
+
+        // Case 2: FreeThenPaid without cap, ONLY free endpoint exists (NO paid endpoints in registry).
+        // When free-1 is rate-limited (attempt=0), must return NoEligibleCandidate, NOT BudgetCapUnset!
+        let mut free_only_reg = ModelRegistry::new();
+        let mut free_ep = make_endpoint("groq", "free-only", CostTier::Tier1Free, None, 100);
+        free_ep.quota.rpm = 1;
+        free_only_reg.register(free_ep).unwrap();
+        let policy_free_only = CompiledPolicy::compile_rules(vec![rule]).unwrap();
+        let router_free_only = Router::with_virtual_clock(
+            RouterHandle::new(RoutingSnapshot::new(policy_free_only, free_only_reg)),
+            InMemoryQuotaStore::new(),
+        );
+
+        router_free_only
+            .dispatch(&make_req(TENANT_A), |_| async {
+                UpstreamOutcome::Success {
+                    value: "ok",
+                    actual_prompt_tokens: 10,
+                    actual_output_tokens: 10,
+                }
+            })
+            .await
+            .expect("first call uses 1 RPM");
+        let err_no_paid = router_free_only
+            .dispatch::<(), _, _>(&make_req(TENANT_A), |_| async { panic!("rate limited") })
+            .await
+            .expect_err("no paid fallback exists -> NoEligibleCandidate");
+        assert_eq!(err_no_paid, RouteError::NoEligibleCandidate);
+    }
+
+    #[tokio::test]
+    async fn map_store_error_buckets_and_checked_token_addition_overflow() {
+        use kairem_storage::lua::QuotaStoreError;
+        use kairem_storage::redis::KeyError;
+
+        // Verify all 7 QuotaStoreError variants map to the exact expected RouteError bucket.
+        assert_eq!(
+            executor::map_store_error(QuotaStoreError::PermissionDenied),
+            RouteError::BudgetStoreUnavailable
+        );
+        assert_eq!(
+            executor::map_store_error(QuotaStoreError::StoreUnavailable),
+            RouteError::BudgetStoreUnavailable
+        );
+        assert_eq!(
+            executor::map_store_error(QuotaStoreError::ProtocolError),
+            RouteError::BudgetStoreUnavailable
+        );
+        assert_eq!(
+            executor::map_store_error(QuotaStoreError::CrossTenantKey),
+            RouteError::BudgetStoreUnavailable
+        );
+        assert_eq!(
+            executor::map_store_error(QuotaStoreError::DuplicateLease),
+            RouteError::BudgetStoreUnavailable
+        );
+        assert_eq!(
+            executor::map_store_error(QuotaStoreError::InvalidInput("bad input")),
+            RouteError::InvalidRequest
+        );
+        assert_eq!(
+            executor::map_store_error(QuotaStoreError::InvalidKey(KeyError::NilTenantId)),
+            RouteError::InvalidQuotaKey
+        );
+
+        // Checked token addition overflow must fail closed with RouteError::InvalidRequest (HTTP 400).
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint(
+            "groq",
+            "free-1",
+            CostTier::Tier1Free,
+            None,
+            100,
+        ))
+        .unwrap();
+        let policy =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::StrictFree, None)]).unwrap();
+        let router = Router::with_virtual_clock(
+            RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+            InMemoryQuotaStore::new(),
+        );
+
+        let mut overflow_req = make_req(TENANT_A);
+        overflow_req.estimated_prompt_tokens = u64::MAX;
+        overflow_req.max_output_tokens = 1;
+        let err = router
+            .dispatch::<(), _, _>(&overflow_req, |_| async {
+                panic!("token overflow must fail before dispatch")
+            })
+            .await
+            .expect_err("checked_add overflow returns InvalidRequest");
+        assert_eq!(err, RouteError::InvalidRequest);
+    }
+
+    #[tokio::test]
+    async fn router_new_default_uses_real_wall_clock_and_real_backoff_sleep() {
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint("alpha", "k1", CostTier::Tier1Free, None, 200))
+            .unwrap();
+        reg.register(make_endpoint("beta", "k2", CostTier::Tier1Free, None, 100))
+            .unwrap();
+
+        let mut rule = make_rule(SpendMode::StrictFree, None);
+        rule.retry = RetryPolicy::try_new(2, 40, 40).unwrap();
+        let expected_delay_ms = rule.retry.backoff_ms(1, 42);
+        assert!(expected_delay_ms >= 20, "delay must be measurable");
+
+        let policy = CompiledPolicy::compile_rules(vec![rule]).unwrap();
+        let store = InterceptingQuotaStore::new(InMemoryQuotaStore::new(), None);
+        // Default production constructor: real wall-clock + real backoff sleep!
+        let router = Router::new(
+            RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+            store.clone(),
+        );
+
+        // Pass an intentionally bogus historical timestamp in req.now_ms to prove Router::new ignores it.
+        let mut req = make_req(TENANT_A);
+        req.now_ms = 123_456;
+
+        let before_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let started = std::time::Instant::now();
+
+        let res = router
+            .dispatch(&req, |target| {
+                let attempt = target.attempt;
+                async move {
+                    if attempt == 1 {
+                        UpstreamOutcome::Failed {
+                            status: 503,
+                            first_byte_emitted: false,
+                            actual_prompt_tokens: 0,
+                            actual_output_tokens: 0,
+                        }
+                    } else {
+                        UpstreamOutcome::Success {
+                            value: "real-clock-ok",
+                            actual_prompt_tokens: 10,
+                            actual_output_tokens: 10,
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("retry succeeds on attempt 2");
+
+        let elapsed = started.elapsed();
+        let after_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        assert_eq!(res.attempts, 2);
+        assert_eq!(res.value, "real-clock-ok");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(expected_delay_ms),
+            "Router::new must sleep at least {expected_delay_ms}ms, got {elapsed:?}"
+        );
+
+        let lease_ts = store.recorded_lease_now_ms.lock().unwrap().clone();
+        let outcome_ts = store.recorded_outcome_now_ms.lock().unwrap().clone();
+        assert_eq!(lease_ts.len(), 2);
+        assert_eq!(outcome_ts.len(), 2);
+        for ts in lease_ts.iter().chain(outcome_ts.iter()) {
+            assert!(
+                *ts >= before_ms && *ts <= after_ms,
+                "timestamp {ts} must be real wall-clock within [{before_ms}, {after_ms}], never fabricated"
+            );
+        }
+        assert!(lease_ts[1] >= lease_ts[0]);
+        // Normal settlement disarms LeaseGuard: release_lease must NOT be called.
+        assert_eq!(store.release_calls.load(Ordering::SeqCst), 0);
     }
 }
 
@@ -1363,26 +2031,48 @@ mod kani_proofs {
     fn prove_budget_reconciliation_never_underflows() {
         let current_reserved: u64 = kani::any();
         let spent: u64 = kani::any();
-        let reserved_for_req: u64 = kani::any();
+        let lease_reserved: u64 = kani::any();
         let actual_cost: u64 = kani::any();
+        let budget_cap: Option<u64> = if kani::any::<bool>() {
+            Some(kani::any::<u64>())
+        } else {
+            None
+        };
 
-        let (new_reserved, new_spent, refunded) =
-            reconcile_budget(current_reserved, spent, reserved_for_req, actual_cost);
+        let (new_reserved, new_spent, refunded, over_cap) = reconcile_budget(
+            current_reserved,
+            spent,
+            lease_reserved,
+            actual_cost,
+            budget_cap,
+        );
+
+        let release = if current_reserved < lease_reserved {
+            current_reserved
+        } else {
+            lease_reserved
+        };
 
         assert!(new_reserved <= current_reserved);
         assert!(new_spent >= spent);
-        assert!(refunded <= reserved_for_req);
+        assert!(refunded <= release);
+        assert!(refunded <= lease_reserved);
 
-        if current_reserved >= reserved_for_req {
-            assert_eq!(new_reserved, current_reserved - reserved_for_req);
+        if current_reserved >= lease_reserved {
+            assert_eq!(new_reserved, current_reserved - lease_reserved);
         } else {
             assert_eq!(new_reserved, 0);
         }
 
-        if actual_cost <= reserved_for_req {
-            assert_eq!(actual_cost + refunded, reserved_for_req);
+        if actual_cost <= release {
+            assert_eq!(actual_cost + refunded, release);
         } else {
             assert_eq!(refunded, 0);
+        }
+
+        match budget_cap {
+            Some(cap) => assert_eq!(over_cap, new_spent > cap),
+            None => assert!(!over_cap),
         }
     }
 }

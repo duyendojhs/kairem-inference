@@ -121,7 +121,7 @@ async fn cross_tenant_byok_isolation_ignores_spoofed_headers() {
         CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(1_000_000))])
             .expect("policy");
     let gw = GatewayRouter::new(
-        Router::new(
+        Router::with_virtual_clock(
             RouterHandle::new(RoutingSnapshot::new(policy, reg)),
             InMemoryQuotaStore::new(),
         ),
@@ -227,7 +227,7 @@ async fn full_capability_parity_matrix_filters_and_rejects_incompatible_endpoint
     let policy = CompiledPolicy::compile_rules(vec![make_rule(SpendMode::StrictFree, None)])
         .expect("policy");
     let gw = GatewayRouter::new(
-        Router::new(
+        Router::with_virtual_clock(
             RouterHandle::new(RoutingSnapshot::new(policy, reg)),
             InMemoryQuotaStore::new(),
         ),
@@ -447,7 +447,7 @@ async fn preemptive_85_percent_rotation_across_rpm_tpm_and_rpd_windows() {
         let policy = CompiledPolicy::compile_rules(vec![make_rule(SpendMode::StrictFree, None)])
             .expect("policy");
         let gw = GatewayRouter::new(
-            Router::new(
+            Router::with_virtual_clock(
                 RouterHandle::new(RoutingSnapshot::new(policy, reg)),
                 InMemoryQuotaStore::new(),
             ),
@@ -541,7 +541,7 @@ async fn tenant_keyed_prefix_affinity_isolates_tenants_and_routes_consistently()
     let policy = CompiledPolicy::compile_rules(vec![make_rule(SpendMode::StrictFree, None)])
         .expect("policy");
     let gw = GatewayRouter::new(
-        Router::new(
+        Router::with_virtual_clock(
             RouterHandle::new(RoutingSnapshot::new(policy, reg)),
             InMemoryQuotaStore::new(),
         ),
@@ -706,7 +706,7 @@ async fn multi_tenant_byok_same_key_id_labels_coexist_isolated_and_deterministic
         CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(1_000_000))])
             .expect("policy");
     let gw = GatewayRouter::new(
-        Router::new(
+        Router::with_virtual_clock(
             RouterHandle::new(RoutingSnapshot::new(policy, reg_ab)),
             InMemoryQuotaStore::new(),
         ),
