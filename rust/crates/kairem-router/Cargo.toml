@@ -1,0 +1,23 @@
+[package]
+name = "kairem-router"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+arc-swap = "1"
+kairem-ir = { path = "../kairem-ir" }
+kairem-profiles = { path = "../kairem-profiles" }
+kairem-registry = { path = "../kairem-registry" }
+kairem-storage = { path = "../kairem-storage" }
+ring = "0.17"
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

@@ -9,6 +9,7 @@ members = [
     "crates/kairem-proto-ollama",
     "crates/kairem-proto-openai",
     "crates/kairem-registry",
+    "crates/kairem-router",
     "crates/kairem-security",
     "crates/kairem-sse",
     "crates/kairem-storage",
