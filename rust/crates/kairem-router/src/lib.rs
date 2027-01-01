@@ -13,7 +13,10 @@ pub use executor::{
     DispatchResult, OperatorAlert, RouteError, RouteRequest, Router, SelectedTarget,
     UpstreamOutcome,
 };
-pub use selector::{can_retry, is_tier_allowed, ordered_candidates, reconcile_budget};
+pub use selector::{
+    DEFAULT_LEASE_TTL_MARGIN_MS, DEFAULT_MAX_REQUEST_TIMEOUT_MS, can_retry, is_tier_allowed,
+    lease_ttl_for_timeout_ms, ordered_candidates, reconcile_budget,
+};
 pub use snapshot::{RouterHandle, RoutingSnapshot};
 
 #[cfg(test)]
@@ -1026,6 +1029,7 @@ mod tests {
                 attempts: 3,
                 alerts: Vec::new(),
             },
+            RouteError::SettlementFailed { alerts: Vec::new() },
             RouteError::InvalidRequest,
             RouteError::InvalidQuotaKey,
         ];
@@ -1054,6 +1058,36 @@ mod tests {
         assert!(cap_rendered.contains(&tenant_ns(TENANT_A).prefix()));
         assert!(cap_rendered.contains("1500"));
         assert!(cap_rendered.contains("1000"));
+
+        let settle_alert = OperatorAlert::SettlementPending {
+            tenant: tenant_ns(TENANT_A),
+            provider_id: "openai".to_owned(),
+            key_id: "paid-1".to_owned(),
+            lease_id: "lease-99".to_owned(),
+            actual_micro_usd: 750,
+        };
+        let settle_rendered = settle_alert.to_string();
+        assert!(settle_rendered.contains(&tenant_ns(TENANT_A).prefix()));
+        assert!(settle_rendered.contains("openai"));
+        assert!(settle_rendered.contains("paid-1"));
+        assert!(settle_rendered.contains("lease-99"));
+        assert!(settle_rendered.contains("750"));
+
+        // Lease TTL invariant helper boundaries.
+        assert_eq!(
+            lease_ttl_for_timeout_ms(0, DEFAULT_LEASE_TTL_MARGIN_MS),
+            None
+        );
+        assert_eq!(
+            lease_ttl_for_timeout_ms(DEFAULT_MAX_REQUEST_TIMEOUT_MS, 0),
+            None
+        );
+        assert_eq!(lease_ttl_for_timeout_ms(u64::MAX, 1), None);
+        assert_eq!(
+            lease_ttl_for_timeout_ms(DEFAULT_MAX_REQUEST_TIMEOUT_MS, DEFAULT_LEASE_TTL_MARGIN_MS),
+            Some(kairem_storage::lua::DEFAULT_LEASE_TTL_MS)
+        );
+        assert_eq!(lease_ttl_for_timeout_ms(1, 1), Some(2));
 
         // Pure helper sanity checks.
         assert_eq!(
@@ -1288,7 +1322,10 @@ mod tests {
     struct InterceptingQuotaStore {
         inner: InMemoryQuotaStore,
         outcome_error: Option<kairem_storage::lua::QuotaStoreError>,
+        fail_outcome_times: Arc<AtomicUsize>,
+        outcome_calls: Arc<AtomicUsize>,
         recorded_lease_now_ms: Arc<std::sync::Mutex<Vec<u64>>>,
+        recorded_lease_ttl_ms: Arc<std::sync::Mutex<Vec<u64>>>,
         recorded_outcome_now_ms: Arc<std::sync::Mutex<Vec<u64>>>,
         release_calls: Arc<AtomicUsize>,
     }
@@ -1301,10 +1338,23 @@ mod tests {
             Self {
                 inner,
                 outcome_error,
+                fail_outcome_times: Arc::new(AtomicUsize::new(usize::MAX)),
+                outcome_calls: Arc::new(AtomicUsize::new(0)),
                 recorded_lease_now_ms: Arc::new(std::sync::Mutex::new(Vec::new())),
+                recorded_lease_ttl_ms: Arc::new(std::sync::Mutex::new(Vec::new())),
                 recorded_outcome_now_ms: Arc::new(std::sync::Mutex::new(Vec::new())),
                 release_calls: Arc::new(AtomicUsize::new(0)),
             }
+        }
+
+        fn with_outcome_failures(
+            inner: InMemoryQuotaStore,
+            outcome_error: kairem_storage::lua::QuotaStoreError,
+            fail_times: usize,
+        ) -> Self {
+            let store = Self::new(inner, Some(outcome_error));
+            store.fail_outcome_times.store(fail_times, Ordering::SeqCst);
+            store
         }
     }
 
@@ -1315,6 +1365,10 @@ mod tests {
         ) -> Result<kairem_storage::lua::LeaseOutcome, kairem_storage::lua::QuotaStoreError>
         {
             self.recorded_lease_now_ms.lock().unwrap().push(req.now_ms);
+            self.recorded_lease_ttl_ms
+                .lock()
+                .unwrap()
+                .push(req.lease_ttl_ms);
             self.inner.lease_and_reserve(req).await
         }
 
@@ -1323,11 +1377,14 @@ mod tests {
             req: &kairem_storage::lua::OutcomeRequest,
         ) -> Result<kairem_storage::lua::OutcomeResult, kairem_storage::lua::QuotaStoreError>
         {
+            let call_idx = self.outcome_calls.fetch_add(1, Ordering::SeqCst);
             self.recorded_outcome_now_ms
                 .lock()
                 .unwrap()
                 .push(req.now_ms);
-            if let Some(err) = self.outcome_error {
+            if let Some(err) = self.outcome_error
+                && call_idx < self.fail_outcome_times.load(Ordering::SeqCst)
+            {
                 return Err(err);
             }
             self.inner.record_outcome(req).await
@@ -1548,7 +1605,104 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn record_outcome_error_triggers_release_lease_fallback() {
+    async fn record_outcome_error_releases_zero_spend_and_fails_closed_for_paid_spend() {
+        // 1. Zero-spend outcomes (both Tier 1 Free Success and 0-token Failed) release cleanly.
+        for is_free_success in [true, false] {
+            let mut reg = ModelRegistry::new();
+            let (tier, mode, cap) = if is_free_success {
+                (CostTier::Tier1Free, SpendMode::StrictFree, None)
+            } else {
+                (CostTier::Tier2Paid, SpendMode::PaidOnly, Some(2_000))
+            };
+            reg.register(make_endpoint("openai", "k1", tier, None, 100))
+                .unwrap();
+            let policy = CompiledPolicy::compile_rules(vec![make_rule(mode, cap)]).unwrap();
+            let inner = InMemoryQuotaStore::new();
+            let store = InterceptingQuotaStore::new(
+                inner.clone(),
+                Some(kairem_storage::lua::QuotaStoreError::StoreUnavailable),
+            );
+            let router = Router::with_virtual_clock(
+                RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+                store.clone(),
+            );
+
+            let err = router
+                .dispatch(&make_req(TENANT_A), |_| async move {
+                    if is_free_success {
+                        UpstreamOutcome::Success {
+                            value: "ok",
+                            actual_prompt_tokens: 500,
+                            actual_output_tokens: 250,
+                        }
+                    } else {
+                        UpstreamOutcome::Failed {
+                            status: 503,
+                            first_byte_emitted: false,
+                            actual_prompt_tokens: 0,
+                            actual_output_tokens: 0,
+                        }
+                    }
+                })
+                .await
+                .expect_err("record_outcome error must propagate");
+            assert_eq!(err, RouteError::BudgetStoreUnavailable);
+            assert_eq!(store.outcome_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(store.release_calls.load(Ordering::SeqCst), 1);
+
+            let snap = inner.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+            assert_eq!(snap.reserved_micro_usd, 0);
+            assert_eq!(snap.spent_micro_usd, 0);
+        }
+
+        // 2. Paid spend (>0) with transient record_outcome failure recovers on 1st idempotent retry!
+        {
+            let mut reg = ModelRegistry::new();
+            reg.register(make_endpoint(
+                "openai",
+                "paid-retry",
+                CostTier::Tier2Paid,
+                None,
+                100,
+            ))
+            .unwrap();
+            let policy =
+                CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(2_000))])
+                    .unwrap();
+            let inner = InMemoryQuotaStore::new();
+            let store = InterceptingQuotaStore::with_outcome_failures(
+                inner.clone(),
+                kairem_storage::lua::QuotaStoreError::StoreUnavailable,
+                1,
+            );
+            let router = Router::with_virtual_clock(
+                RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+                store.clone(),
+            );
+
+            let res = router
+                .dispatch(&make_req(TENANT_A), |_| async {
+                    UpstreamOutcome::Success {
+                        value: "recovered-settlement",
+                        actual_prompt_tokens: 500,
+                        actual_output_tokens: 250,
+                    }
+                })
+                .await
+                .expect("idempotent retry settles paid outcome cleanly");
+            assert_eq!(res.value, "recovered-settlement");
+            assert_eq!(res.actual_micro_usd, 1_000);
+            assert_eq!(res.refunded_micro_usd, 1_000);
+            assert_eq!(store.outcome_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(store.release_calls.load(Ordering::SeqCst), 0);
+
+            let snap = inner.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+            assert_eq!(snap.reserved_micro_usd, 0);
+            assert_eq!(snap.spent_micro_usd, 1_000);
+        }
+
+        // 3. Paid spend (>0) where retry ALSO fails keeps reservation locked fail-closed (no spend
+        //    leakage!) and emits OperatorAlert::SettlementPending in RouteError::SettlementFailed.
         for is_success in [true, false] {
             let mut reg = ModelRegistry::new();
             reg.register(make_endpoint(
@@ -1583,19 +1737,43 @@ mod tests {
                     } else {
                         UpstreamOutcome::Failed {
                             status: 503,
-                            first_byte_emitted: false,
-                            actual_prompt_tokens: 0,
-                            actual_output_tokens: 0,
+                            first_byte_emitted: true,
+                            actual_prompt_tokens: 500,
+                            actual_output_tokens: 250,
                         }
                     }
                 })
                 .await
-                .expect_err("record_outcome error must propagate");
-            assert_eq!(err, RouteError::BudgetStoreUnavailable);
-            assert_eq!(store.release_calls.load(Ordering::SeqCst), 1);
+                .expect_err("persistent paid settlement error must fail closed");
 
+            assert_eq!(store.outcome_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(store.release_calls.load(Ordering::SeqCst), 0);
+            match err {
+                RouteError::SettlementFailed { alerts } => {
+                    assert_eq!(alerts.len(), 1);
+                    match &alerts[0] {
+                        OperatorAlert::SettlementPending {
+                            tenant,
+                            provider_id,
+                            key_id,
+                            lease_id,
+                            actual_micro_usd,
+                        } => {
+                            assert_eq!(*tenant, tenant_ns(TENANT_A));
+                            assert_eq!(provider_id, "openai");
+                            assert_eq!(key_id, "paid-1");
+                            assert!(!lease_id.is_empty());
+                            assert_eq!(*actual_micro_usd, 1_000);
+                        }
+                        other => panic!("expected SettlementPending alert, got {other:?}"),
+                    }
+                }
+                other => panic!("expected SettlementFailed, got {other:?}"),
+            }
+
+            // Reservation MUST stay locked at 2_000 so subsequent paid calls cannot double-spend!
             let snap = inner.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
-            assert_eq!(snap.reserved_micro_usd, 0);
+            assert_eq!(snap.reserved_micro_usd, 2_000);
             assert_eq!(snap.spent_micro_usd, 0);
         }
     }
@@ -1926,6 +2104,371 @@ mod tests {
         // Normal settlement disarms LeaseGuard: release_lease must NOT be called.
         assert_eq!(store.release_calls.load(Ordering::SeqCst), 0);
     }
+
+    #[tokio::test]
+    async fn max_request_timeout_enforces_lease_ttl_invariant_and_aborts_hung_upstreams() {
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint("alpha", "k1", CostTier::Tier1Free, None, 200))
+            .unwrap();
+        reg.register(make_endpoint("beta", "k2", CostTier::Tier1Free, None, 100))
+            .unwrap();
+
+        let mut rule = make_rule(SpendMode::StrictFree, None);
+        rule.retry = RetryPolicy::try_new(2, 1, 5).unwrap();
+        let policy = CompiledPolicy::compile_rules(vec![rule]).unwrap();
+        let store = InterceptingQuotaStore::new(InMemoryQuotaStore::new(), None);
+        let handle = RouterHandle::new(RoutingSnapshot::new(policy, reg));
+
+        // Default timeout, clamping 0 -> 1, and fail-closed rejection when timeout + margin overflows u64.
+        let default_router = Router::with_virtual_clock(handle.clone(), store.clone());
+        assert_eq!(
+            default_router.max_request_timeout_ms(),
+            DEFAULT_MAX_REQUEST_TIMEOUT_MS
+        );
+        let clamped_router = default_router.clone().with_max_request_timeout_ms(0);
+        assert_eq!(clamped_router.max_request_timeout_ms(), 1);
+        let overflow_router = default_router.with_max_request_timeout_ms(u64::MAX);
+        assert_eq!(
+            overflow_router
+                .dispatch::<(), _, _>(&make_req(TENANT_A), |_| async {
+                    panic!("overflowing timeout must fail closed before leasing or dispatch")
+                })
+                .await
+                .expect_err("overflowing lease_ttl_ms must fail closed"),
+            RouteError::InvalidRequest
+        );
+
+        // 1. Pre-first-byte hang aborts at 25ms as retryable 504 and succeeds on attempt 2.
+        let router =
+            Router::with_virtual_clock(handle, store.clone()).with_max_request_timeout_ms(25);
+        assert_eq!(router.max_request_timeout_ms(), 25);
+
+        let res = router
+            .dispatch(&make_req(TENANT_A), |target| {
+                assert!(!target.was_first_byte_emitted());
+                let attempt = target.attempt;
+                async move {
+                    if attempt == 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                    UpstreamOutcome::Success {
+                        value: "recovered-from-timeout",
+                        actual_prompt_tokens: 10,
+                        actual_output_tokens: 5,
+                    }
+                }
+            })
+            .await
+            .expect("pre-first-byte timeout retries and succeeds");
+        assert_eq!(res.attempts, 2);
+        assert_eq!(res.value, "recovered-from-timeout");
+
+        // Verify lease_ttl_ms strictly exceeds max_request_timeout_ms by DEFAULT_LEASE_TTL_MARGIN_MS!
+        let ttls = store.recorded_lease_ttl_ms.lock().unwrap().clone();
+        assert_eq!(ttls.len(), 2);
+        assert!(
+            ttls.iter()
+                .all(|&ttl| ttl == 25 + DEFAULT_LEASE_TTL_MARGIN_MS)
+        );
+
+        // 2. Post-first-byte hang aborts at 25ms as UpstreamFailedAfterFirstByte { status: 504 } (zero retry!).
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let err = router
+            .dispatch::<&str, _, _>(&make_req(TENANT_A), |target| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                target.mark_first_byte_emitted();
+                assert!(target.was_first_byte_emitted());
+                assert_eq!(target, target.clone());
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    UpstreamOutcome::Success {
+                        value: "never",
+                        actual_prompt_tokens: 0,
+                        actual_output_tokens: 0,
+                    }
+                }
+            })
+            .await
+            .expect_err("post-first-byte timeout must not retry");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            err,
+            RouteError::UpstreamFailedAfterFirstByte {
+                status: 504,
+                alerts: Vec::new(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn post_first_byte_paid_timeout_and_zero_token_failure_charge_conservative_reservation() {
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint(
+            "openai",
+            "paid-1",
+            CostTier::Tier2Paid,
+            None,
+            100,
+        ))
+        .unwrap();
+
+        let mut rule = make_rule(SpendMode::PaidOnly, Some(10_000));
+        rule.retry = RetryPolicy::try_new(3, 1, 5).unwrap();
+        let policy = CompiledPolicy::compile_rules(vec![rule]).unwrap();
+        let store = InMemoryQuotaStore::new();
+        let router = Router::with_virtual_clock(
+            RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+            store.clone(),
+        )
+        .with_max_request_timeout_ms(25);
+
+        // 1. Tier 2 Paid 504 timeout AFTER mark_first_byte_emitted():
+        //    - MUST NOT retry (UpstreamFailedAfterFirstByte { status: 504 })
+        //    - MUST conservatively charge reserved_micro_usd (2_000), NOT refund to 0!
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let err_timeout = router
+            .dispatch::<&str, _, _>(&make_req(TENANT_A), |target| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(target.reserved_micro_usd, 2_000);
+                target.mark_first_byte_emitted();
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    UpstreamOutcome::Success {
+                        value: "never",
+                        actual_prompt_tokens: 0,
+                        actual_output_tokens: 0,
+                    }
+                }
+            })
+            .await
+            .expect_err("post-first-byte paid 504 timeout must not retry");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            err_timeout,
+            RouteError::UpstreamFailedAfterFirstByte {
+                status: 504,
+                alerts: Vec::new(),
+            }
+        );
+
+        let snap_after_timeout = store.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+        assert_eq!(snap_after_timeout.spent_micro_usd, 2_000);
+        assert_eq!(snap_after_timeout.reserved_micro_usd, 0);
+
+        // 2. Tier 2 Paid mid-stream failure reporting 0 tokens after first byte ALSO charges
+        //    conservative reserved_micro_usd (2_000) instead of refunding to 0!
+        let mut req2 = make_req(TENANT_A);
+        req2.now_ms = BASE_NOW_MS + 60_000;
+        let err_reset = router
+            .dispatch::<&str, _, _>(&req2, |_| async {
+                UpstreamOutcome::Failed {
+                    status: 502,
+                    first_byte_emitted: true,
+                    actual_prompt_tokens: 0,
+                    actual_output_tokens: 0,
+                }
+            })
+            .await
+            .expect_err("mid-stream reset after first byte must not retry");
+        assert_eq!(
+            err_reset,
+            RouteError::UpstreamFailedAfterFirstByte {
+                status: 502,
+                alerts: Vec::new(),
+            }
+        );
+
+        let snap_after_reset = store.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+        assert_eq!(snap_after_reset.spent_micro_usd, 4_000);
+        assert_eq!(snap_after_reset.reserved_micro_usd, 0);
+    }
+
+    #[tokio::test]
+    async fn post_first_byte_paid_cancel_retains_reservation_while_free_cancel_releases() {
+        // 1. Paid request cancelled AFTER mark_first_byte_emitted() MUST NOT release reservation!
+        let mut paid_reg = ModelRegistry::new();
+        paid_reg
+            .register(make_endpoint(
+                "openai",
+                "paid-1",
+                CostTier::Tier2Paid,
+                None,
+                100,
+            ))
+            .unwrap();
+        let paid_policy =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(2_000))])
+                .unwrap();
+        let paid_inner = InMemoryQuotaStore::new();
+        let paid_store = InterceptingQuotaStore::new(paid_inner.clone(), None);
+        let paid_router = Router::with_virtual_clock(
+            RouterHandle::new(RoutingSnapshot::new(paid_policy, paid_reg)),
+            paid_store.clone(),
+        );
+
+        let emitted = Arc::new(tokio::sync::Notify::new());
+        let emitted_inner = Arc::clone(&emitted);
+        let router_clone = paid_router.clone();
+        let req_clone = make_req(TENANT_A);
+
+        let task = tokio::spawn(async move {
+            router_clone
+                .dispatch(&req_clone, |target| {
+                    target.mark_first_byte_emitted();
+                    let emitted_inner = Arc::clone(&emitted_inner);
+                    async move {
+                        emitted_inner.notify_one();
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        UpstreamOutcome::Success {
+                            value: "never",
+                            actual_prompt_tokens: 0,
+                            actual_output_tokens: 0,
+                        }
+                    }
+                })
+                .await
+        });
+
+        let abort_handle = task.abort_handle();
+        tokio::pin!(task);
+        tokio::select! {
+            () = emitted.notified() => {}
+            early = &mut task => {
+                panic!("paid dispatch exited early: {early:?}");
+            }
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                abort_handle.abort();
+                panic!("timed out waiting for paid dispatch to emit first byte");
+            }
+        }
+
+        abort_handle.abort();
+        let _ = task.await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        assert_eq!(paid_store.release_calls.load(Ordering::SeqCst), 0);
+        let snap = paid_inner
+            .budget_snapshot(tenant_ns(TENANT_A))
+            .await
+            .unwrap();
+        assert_eq!(snap.reserved_micro_usd, 2_000);
+        assert_eq!(snap.spent_micro_usd, 0);
+
+        // 2. Free-tier request cancelled AFTER mark_first_byte_emitted() STILL releases cleanly!
+        let mut free_reg = ModelRegistry::new();
+        free_reg
+            .register(make_endpoint(
+                "groq",
+                "free-1",
+                CostTier::Tier1Free,
+                None,
+                100,
+            ))
+            .unwrap();
+        let free_policy =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::StrictFree, None)]).unwrap();
+        let free_store = InterceptingQuotaStore::new(InMemoryQuotaStore::new(), None);
+        let free_router = Router::with_virtual_clock(
+            RouterHandle::new(RoutingSnapshot::new(free_policy, free_reg)),
+            free_store.clone(),
+        );
+
+        let free_emitted = Arc::new(tokio::sync::Notify::new());
+        let free_emitted_inner = Arc::clone(&free_emitted);
+        let free_router_clone = free_router.clone();
+        let free_req_clone = make_req(TENANT_A);
+
+        let free_task = tokio::spawn(async move {
+            free_router_clone
+                .dispatch(&free_req_clone, |target| {
+                    target.mark_first_byte_emitted();
+                    let free_emitted_inner = Arc::clone(&free_emitted_inner);
+                    async move {
+                        free_emitted_inner.notify_one();
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        UpstreamOutcome::Success {
+                            value: "never",
+                            actual_prompt_tokens: 0,
+                            actual_output_tokens: 0,
+                        }
+                    }
+                })
+                .await
+        });
+
+        let free_abort = free_task.abort_handle();
+        tokio::pin!(free_task);
+        tokio::select! {
+            () = free_emitted.notified() => {}
+            early = &mut free_task => {
+                panic!("free dispatch exited early: {early:?}");
+            }
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                free_abort.abort();
+                panic!("timed out waiting for free dispatch to emit first byte");
+            }
+        }
+
+        free_abort.abort();
+        let _ = free_task.await;
+
+        for _ in 0..50 {
+            if free_store.release_calls.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert_eq!(free_store.release_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ordered_candidates_deterministic_tie_break_between_shared_and_byok() {
+        let rule = make_rule(SpendMode::FreeThenPaid, Some(1_000_000));
+        let shared = make_endpoint("openai", "same-key", CostTier::Tier2Paid, None, 100);
+        let byok = make_endpoint(
+            "openai",
+            "same-key",
+            CostTier::Tier2Paid,
+            Some(TENANT_A),
+            100,
+        );
+
+        let key = PrefixAffinityKey::new([0x22; 32]);
+        let fp = prefix_fingerprint(&key, TENANT_A, b"same-prefix");
+
+        for pair in [[shared.clone(), byok.clone()], [byok, shared]] {
+            let mut reg = ModelRegistry::new();
+            for ep in pair {
+                reg.register(ep).expect("register distinct owner");
+            }
+
+            let ordered_no_fp = ordered_candidates(
+                &rule,
+                &reg,
+                TENANT_A,
+                &RequiredCapabilities::default(),
+                None,
+            )
+            .expect("ordered without fp");
+            let owners_no_fp: Vec<Option<[u8; 16]>> =
+                ordered_no_fp.iter().map(|ep| ep.tenant_owner).collect();
+            assert_eq!(owners_no_fp, vec![None, Some(TENANT_A)]);
+
+            let ordered_with_fp = ordered_candidates(
+                &rule,
+                &reg,
+                TENANT_A,
+                &RequiredCapabilities::default(),
+                Some(&fp),
+            )
+            .expect("ordered with fp");
+            let owners_with_fp: Vec<Option<[u8; 16]>> =
+                ordered_with_fp.iter().map(|ep| ep.tenant_owner).collect();
+            assert_eq!(owners_with_fp, vec![None, Some(TENANT_A)]);
+        }
+    }
 }
 
 #[cfg(kani)]
@@ -1933,7 +2476,7 @@ mod kani_proofs {
     use kairem_profiles::{HardBudgetCap, SpendMode};
     use kairem_registry::CostTier;
 
-    use crate::{can_retry, is_tier_allowed, reconcile_budget};
+    use crate::{can_retry, is_tier_allowed, lease_ttl_for_timeout_ms, reconcile_budget};
 
     fn any_spend_mode() -> SpendMode {
         match kani::any::<u8>() % 3 {
@@ -2084,6 +2627,24 @@ mod kani_proofs {
         match budget_cap {
             Some(cap) => assert_eq!(over_cap, new_spent > cap),
             None => assert!(!over_cap),
+        }
+    }
+
+    #[kani::proof]
+    fn prove_lease_ttl_strictly_exceeds_max_request_timeout() {
+        let timeout: u64 = kani::any();
+        let margin: u64 = kani::any();
+
+        match lease_ttl_for_timeout_ms(timeout, margin) {
+            Some(ttl) => {
+                assert!(ttl > timeout);
+                assert!(ttl >= margin);
+                assert!(timeout > 0);
+                assert!(margin > 0);
+            }
+            None => {
+                assert!(timeout == 0 || margin == 0 || timeout.checked_add(margin).is_none());
+            }
         }
     }
 }

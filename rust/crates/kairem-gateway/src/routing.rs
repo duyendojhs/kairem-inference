@@ -37,6 +37,12 @@ impl FirstByteLatch {
         }
     }
 
+    /// Creates a latch sharing an existing atomic flag (e.g. from [`SelectedTarget::first_byte_flag`]).
+    #[must_use]
+    pub fn from_shared(emitted: Arc<AtomicBool>) -> Self {
+        Self { emitted }
+    }
+
     /// Marks that at least one response byte has been emitted to the downstream client.
     pub fn mark_emitted(&self) {
         self.emitted.store(true, Ordering::Release);
@@ -79,6 +85,9 @@ pub enum GatewayRouteError {
         status: u16,
         alerts: Vec<OperatorAlert>,
     },
+    SettlementFailed {
+        alerts: Vec<OperatorAlert>,
+    },
     PricingOverflow,
     InvalidRequest,
     InvalidTenant,
@@ -96,7 +105,8 @@ impl GatewayRouteError {
             Self::BudgetCapUnset
             | Self::BudgetStoreUnavailable
             | Self::NoEligibleCandidate
-            | Self::RetriesExhausted { .. } => 503,
+            | Self::RetriesExhausted { .. }
+            | Self::SettlementFailed { .. } => 503,
             Self::UpstreamFailedAfterFirstByte { .. } => 502,
             Self::UpstreamNonRetryable { status, .. } => *status,
             Self::PricingOverflow => 500,
@@ -109,7 +119,8 @@ impl GatewayRouteError {
         match self {
             Self::RetriesExhausted { alerts, .. }
             | Self::UpstreamFailedAfterFirstByte { alerts, .. }
-            | Self::UpstreamNonRetryable { alerts, .. } => alerts.as_slice(),
+            | Self::UpstreamNonRetryable { alerts, .. }
+            | Self::SettlementFailed { alerts } => alerts.as_slice(),
             Self::Unauthorized
             | Self::UnknownModel
             | Self::BudgetExceeded
@@ -147,6 +158,7 @@ impl From<RouteError> for GatewayRouteError {
                 attempts,
                 alerts,
             },
+            RouteError::SettlementFailed { alerts } => Self::SettlementFailed { alerts },
             RouteError::InvalidRequest => Self::InvalidRequest,
             RouteError::InvalidQuotaKey => Self::InvalidTenant,
         }
@@ -180,6 +192,9 @@ impl fmt::Display for GatewayRouteError {
             }
             Self::UpstreamNonRetryable { status, .. } => {
                 write!(f, "upstream returned non-retryable status {status}")
+            }
+            Self::SettlementFailed { .. } => {
+                f.write_str("post-dispatch paid settlement failed; reservation kept fail-closed")
             }
             Self::PricingOverflow => f.write_str("pricing calculation overflowed bounds"),
             Self::InvalidRequest => f.write_str("invalid routing request parameters"),
@@ -217,6 +232,10 @@ impl fmt::Debug for GatewayRouteError {
             Self::UpstreamNonRetryable { status, alerts } => f
                 .debug_struct("UpstreamNonRetryable")
                 .field("status", status)
+                .field("alert_count", &alerts.len())
+                .finish(),
+            Self::SettlementFailed { alerts } => f
+                .debug_struct("SettlementFailed")
                 .field("alert_count", &alerts.len())
                 .finish(),
             Self::PricingOverflow => f.write_str("GatewayRouteError::PricingOverflow"),
@@ -326,10 +345,11 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> GatewayRouter<S> {
             jitter_seed: input.jitter_seed,
         };
 
-        // Step 4: Dispatch via Router, enforcing FirstByteLatch so post-byte-1 failures never retry (I-09).
+        // Step 4: Dispatch via Router, sharing FirstByteLatch with SelectedTarget so post-byte-1
+        // failures never retry (I-09) and paid stream drops do not refund reservation to 0 (I-17).
         self.router
             .dispatch(&route_req, |target| {
-                let latch = FirstByteLatch::new();
+                let latch = FirstByteLatch::from_shared(target.first_byte_flag());
                 let upstream_fut = call_upstream(target, latch.clone());
                 async move {
                     match upstream_fut.await {
@@ -639,8 +659,15 @@ mod tests {
             key_id: "k1".to_owned(),
             status: 401,
         };
+        let settle_alert = OperatorAlert::SettlementPending {
+            tenant: TenantNamespace::try_new(tenant_a().into_bytes()).expect("ns"),
+            provider_id: "openai".to_owned(),
+            key_id: "paid-1".to_owned(),
+            lease_id: "lease-1".to_owned(),
+            actual_micro_usd: 500,
+        };
 
-        let cases: [(GatewayRouteError, u16); 12] = [
+        let cases: [(GatewayRouteError, u16); 13] = [
             (GatewayRouteError::Unauthorized, 401),
             (GatewayRouteError::UnknownModel, 404),
             (GatewayRouteError::BudgetExceeded, 402),
@@ -669,6 +696,12 @@ mod tests {
                 },
                 422,
             ),
+            (
+                GatewayRouteError::SettlementFailed {
+                    alerts: vec![settle_alert.clone()],
+                },
+                503,
+            ),
             (GatewayRouteError::PricingOverflow, 500),
             (GatewayRouteError::InvalidRequest, 400),
             (GatewayRouteError::InvalidTenant, 401),
@@ -678,6 +711,11 @@ mod tests {
             GatewayRouteError::from(RouteError::InvalidRequest),
             GatewayRouteError::InvalidRequest
         );
+        let mapped_settlement = GatewayRouteError::from(RouteError::SettlementFailed {
+            alerts: vec![settle_alert.clone()],
+        });
+        assert_eq!(mapped_settlement.status_code(), 503);
+        assert_eq!(mapped_settlement.alerts(), &[settle_alert]);
 
         for (err, expected_status) in cases {
             assert_eq!(err.status_code(), expected_status);
@@ -694,5 +732,97 @@ mod tests {
         let debug_input = format!("{input:?}");
         assert!(debug_input.contains("[redacted]"));
         assert!(!debug_input.contains("secret prompt prefix"));
+    }
+
+    #[tokio::test]
+    async fn first_byte_latch_retains_paid_reservation_on_stream_cancel() {
+        let auth = Arc::new(build_authenticator());
+        let mut reg = ModelRegistry::new();
+        reg.register(sample_endpoint(
+            "openai",
+            "paid-1",
+            CostTier::Tier2Paid,
+            None,
+        ))
+        .expect("paid");
+        let policy = CompiledPolicy::compile_rules(vec![RoutingRule {
+            name: "paid".to_owned(),
+            canonical_model: "gpt-4o".to_owned(),
+            priority: 1,
+            spend_mode: SpendMode::PaidOnly,
+            hard_budget_cap: Some(HardBudgetCap::try_new(2_000).expect("cap")),
+            retry: RetryPolicy::try_new(1, 10, 100).expect("retry"),
+            breaker: CircuitBreakerPolicy::try_new(2, 5_000, 1).expect("breaker"),
+            preferred_providers: Vec::new(),
+        }])
+        .expect("policy");
+
+        let store = InMemoryQuotaStore::new();
+        let gw = GatewayRouter::new(
+            Router::with_virtual_clock(
+                RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+                store.clone(),
+            ),
+            PrefixAffinityKey::new([0x77; 32]),
+        );
+
+        let emitted = Arc::new(tokio::sync::Notify::new());
+        let emitted_inner = Arc::clone(&emitted);
+        let auth_clone = Arc::clone(&auth);
+        let task = tokio::spawn(async move {
+            let req = Request::builder()
+                .uri("/v1/chat/completions")
+                .header(AUTHORIZATION, format!("Bearer {KEY_A}"))
+                .body(())
+                .expect("request");
+            let input = GatewayRoutingInput {
+                canonical_model: "gpt-4o".to_owned(),
+                required: RequiredCapabilities::default(),
+                estimated_prompt_tokens: 1_000,
+                max_output_tokens: 500,
+                normalized_prefix: None,
+                now_ms: BASE_NOW_MS,
+                jitter_seed: 7,
+            };
+            gw.dispatch_http(&auth_clone, &req, &input, |target, latch| {
+                latch.mark_emitted();
+                assert!(target.was_first_byte_emitted());
+                let emitted_inner = Arc::clone(&emitted_inner);
+                async move {
+                    emitted_inner.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    UpstreamOutcome::Success {
+                        value: "never",
+                        actual_prompt_tokens: 0,
+                        actual_output_tokens: 0,
+                    }
+                }
+            })
+            .await
+        });
+
+        let abort_handle = task.abort_handle();
+        tokio::pin!(task);
+        tokio::select! {
+            () = emitted.notified() => {}
+            early = &mut task => {
+                panic!("gateway dispatch exited early: {early:?}");
+            }
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                abort_handle.abort();
+                panic!("timed out waiting for gateway latch emission");
+            }
+        }
+
+        abort_handle.abort();
+        let _ = task.await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let snap = store
+            .budget_snapshot(TenantNamespace::try_new(tenant_a().into_bytes()).expect("ns"))
+            .await
+            .expect("snapshot");
+        assert_eq!(snap.reserved_micro_usd, 2_000);
+        assert_eq!(snap.spent_micro_usd, 0);
     }
 }

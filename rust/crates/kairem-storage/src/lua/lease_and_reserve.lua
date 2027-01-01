@@ -6,9 +6,11 @@
 --   KEYS[3] = kairem:v1:{<tid>}:key:<provider>:<key_id>:rpm:<min_bucket>
 --   KEYS[4] = kairem:v1:{<tid>}:key:<provider>:<key_id>:tpm:<min_bucket>
 --   KEYS[5] = kairem:v1:{<tid>}:key:<provider>:<key_id>:rpd:<day_bucket>
---   KEYS[6] = kairem:v1:{<tid>}:budget_leases
---   KEYS[7] = kairem:v1:{<tid>}:key:<provider>:<key_id>:probe_leases
---   KEYS[8] = kairem:v1:{<tid>}:settled:<lease_id>
+--   KEYS[6]  = kairem:v1:{<tid>}:budget_leases
+--   KEYS[7]  = kairem:v1:{<tid>}:key:<provider>:<key_id>:probe_leases
+--   KEYS[8]  = kairem:v1:{<tid>}:settled:<lease_id>
+--   KEYS[9]  = kairem:v1:{<tid>}:budget_lease_exp
+--   KEYS[10] = kairem:v1:{<tid>}:key:<provider>:<key_id>:probe_lease_exp
 --
 -- ARGV:
 --   ARGV[1]  = tenant_prefix ("kairem:v1:{<32-hex>}:")
@@ -26,7 +28,7 @@
 --   ARGV[13] = lease_ttl_ms (>= 1)
 
 local prefix = ARGV[1]
-if #KEYS ~= 8
+if #KEYS ~= 10
   or type(prefix) ~= "string"
   or #prefix ~= 45
   or not string.match(prefix, "^kairem:v1:{[0-9a-f]+}:$")
@@ -69,20 +71,21 @@ then
   return redis.error_reply("ERR_INVALID_ARG")
 end
 
--- 0. Lazy orphan reaping before duplicate/cooldown/budget checks.
+-- 0. Lazy O(log N) bounded orphan reaping before duplicate/cooldown/budget checks.
 -- Format large integers with "%.0f" so Lua 5.1 never emits "%.14g" scientific notation (>= 1e14).
-local budget_entries = redis.call("HGETALL", KEYS[6])
-if #budget_entries > 0 then
+local now_score = string.format("%.0f", now_ms)
+local expired_budget = redis.call("ZRANGEBYSCORE", KEYS[9], "-inf", now_score, "LIMIT", 0, 32)
+if #expired_budget > 0 then
   local current_reserved = nil
   local total_release = 0
-  for i = 1, #budget_entries, 2 do
-    local lid = budget_entries[i]
-    local val = budget_entries[i + 1]
-    local res_str, exp_str = string.match(val, "^(%d+):(%d+)$")
-    local entry_res = tonumber(res_str) or 0
-    local exp_ms = tonumber(exp_str) or 0
-    if exp_ms <= now_ms then
+  for i = 1, #expired_budget do
+    local lid = expired_budget[i]
+    redis.call("ZREM", KEYS[9], lid)
+    local val = redis.call("HGET", KEYS[6], lid)
+    if val then
       redis.call("HDEL", KEYS[6], lid)
+      local res_str = string.match(val, "^(%d+):")
+      local entry_res = tonumber(res_str) or 0
       if entry_res > 0 then
         if current_reserved == nil then
           current_reserved = tonumber(redis.call("HGET", KEYS[1], "reserved_micro_usd")) or 0
@@ -98,13 +101,12 @@ if #budget_entries > 0 then
   end
 end
 
-local probe_entries = redis.call("HGETALL", KEYS[7])
+local expired_probes = redis.call("ZRANGEBYSCORE", KEYS[10], "-inf", now_score, "LIMIT", 0, 32)
 local reaped_probes = 0
-for i = 1, #probe_entries, 2 do
-  local lid = probe_entries[i]
-  local exp_ms = tonumber(probe_entries[i + 1]) or 0
-  if exp_ms <= now_ms then
-    redis.call("HDEL", KEYS[7], lid)
+for i = 1, #expired_probes do
+  local lid = expired_probes[i]
+  redis.call("ZREM", KEYS[10], lid)
+  if redis.call("HDEL", KEYS[7], lid) > 0 then
     reaped_probes = reaped_probes + 1
   end
 end
@@ -184,14 +186,16 @@ end
 
 -- 5. All checks passed: commit budget reservation, lease records, quota counters, and probe atomically.
 local expires_at_ms = now_ms + lease_ttl_ms
+local expires_at_str = string.format("%.0f", expires_at_ms)
 if is_paid == 1 and actual_reserved > 0 then
   redis.call("HINCRBY", KEYS[1], "reserved_micro_usd", string.format("%.0f", actual_reserved))
   redis.call(
     "HSET",
     KEYS[6],
     lease_id,
-    string.format("%.0f:%.0f", actual_reserved, expires_at_ms)
+    string.format("%.0f:%s", actual_reserved, expires_at_str)
   )
+  redis.call("ZADD", KEYS[9], expires_at_str, lease_id)
 end
 
 redis.call("INCRBY", KEYS[3], 1)
@@ -206,7 +210,8 @@ redis.call("INCRBY", KEYS[5], 1)
 redis.call("EXPIRE", KEYS[5], 172800)
 
 if is_half_open_probe then
-  redis.call("HSET", KEYS[7], lease_id, string.format("%.0f", expires_at_ms))
+  redis.call("HSET", KEYS[7], lease_id, expires_at_str)
+  redis.call("ZADD", KEYS[10], expires_at_str, lease_id)
   redis.call("HSET", KEYS[2], "half_open_inflight", active_probes + 1)
 end
 

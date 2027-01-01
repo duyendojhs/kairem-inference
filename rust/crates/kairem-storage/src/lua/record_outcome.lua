@@ -7,6 +7,8 @@
 --   KEYS[4] = kairem:v1:{<tid>}:budget_leases
 --   KEYS[5] = kairem:v1:{<tid>}:key:<provider>:<key_id>:probe_leases
 --   KEYS[6] = kairem:v1:{<tid>}:settled:<lease_id>
+--   KEYS[7] = kairem:v1:{<tid>}:budget_lease_exp
+--   KEYS[8] = kairem:v1:{<tid>}:key:<provider>:<key_id>:probe_lease_exp
 --
 -- ARGV:
 --   ARGV[1]  = tenant_prefix ("kairem:v1:{<32-hex>}:")
@@ -22,7 +24,7 @@
 --   ARGV[11] = budget_cap_micro_usd (<=0 means unset)
 
 local prefix = ARGV[1]
-if #KEYS ~= 6
+if #KEYS ~= 8
   or type(prefix) ~= "string"
   or #prefix ~= 45
   or not string.match(prefix, "^kairem:v1:{[0-9a-f]+}:$")
@@ -81,6 +83,7 @@ local lease_val = redis.call("HGET", KEYS[4], lease_id)
 local lease_reserved = 0
 if lease_val then
   redis.call("HDEL", KEYS[4], lease_id)
+  redis.call("ZREM", KEYS[7], lease_id)
   local res_str = string.match(lease_val, "^(%d+):")
   lease_reserved = tonumber(res_str) or 0
 end
@@ -107,7 +110,7 @@ if release > actual_micro_usd then
 end
 
 local budget_cap_exceeded = 0
-if budget_cap > 0 and new_spent > budget_cap then
+if budget_cap > 0 and actual_micro_usd > 0 and new_spent > budget_cap then
   budget_cap_exceeded = 1
 end
 
@@ -120,6 +123,9 @@ end
 
 -- 3. Remove probe lease (if any) and update key health / circuit-breaker state.
 local removed_probe = redis.call("HDEL", KEYS[5], lease_id)
+if removed_probe > 0 then
+  redis.call("ZREM", KEYS[8], lease_id)
+end
 local remaining_probes = tonumber(redis.call("HLEN", KEYS[5])) or 0
 
 local breaker_opened = 0
@@ -128,6 +134,7 @@ local key_disabled_alert = 0
 if outcome_code == 0 then
   if remaining_probes > 0 then
     redis.call("DEL", KEYS[5])
+    redis.call("DEL", KEYS[8])
   end
   redis.call("HSET", KEYS[2], "failures", 0, "cooldown_until_ms", 0, "half_open_inflight", 0)
 elseif outcome_code == 1 then
@@ -138,6 +145,7 @@ elseif outcome_code == 1 then
   if failures >= failure_threshold or was_half_open then
     if remaining_probes > 0 then
       redis.call("DEL", KEYS[5])
+      redis.call("DEL", KEYS[8])
     end
     redis.call(
       "HSET",
@@ -154,6 +162,7 @@ elseif outcome_code == 1 then
 elseif outcome_code == 2 then
   if remaining_probes > 0 then
     redis.call("DEL", KEYS[5])
+    redis.call("DEL", KEYS[8])
   end
   redis.call("HSET", KEYS[2], "disabled", 1, "half_open_inflight", 0)
   key_disabled_alert = 1

@@ -2,9 +2,9 @@
 
 use kairem_storage::lua::{
     BudgetSnapshot, DEFAULT_LEASE_TTL_MS, DEFAULT_PREEMPTIVE_PCT, LEASE_AND_RESERVE_LUA, LeaseKeys,
-    LeaseOutcome, LeaseRequest, LuaScript, OutcomeKeys, OutcomeRequest, OutcomeResult, QuotaStore,
-    QuotaStoreError, RECORD_OUTCOME_LUA, RELEASE_LEASE_LUA, RedisQuotaStore, ReleaseKeys,
-    ReleaseRequest, ReleaseResult, UpstreamOutcomeKind,
+    LeaseOutcome, LeaseRequest, LuaScript, MAX_REAP_PER_CALL, OutcomeKeys, OutcomeRequest,
+    OutcomeResult, QuotaStore, QuotaStoreError, RECORD_OUTCOME_LUA, RELEASE_LEASE_LUA,
+    RedisQuotaStore, ReleaseKeys, ReleaseRequest, ReleaseResult, UpstreamOutcomeKind,
 };
 use kairem_storage::redis::{
     RedisPassword, TenantNamespace, client_for_tcp, client_for_tcp_with_user, ready,
@@ -151,12 +151,14 @@ async fn assert_acl_tenant_isolation(
             .arg("+exists")
             .arg("+hmget")
             .arg("+hget")
-            .arg("+hgetall")
             .arg("+hset")
             .arg("+hdel")
             .arg("+hlen")
             .arg("+hexists")
             .arg("+hincrby")
+            .arg("+zadd")
+            .arg("+zrem")
+            .arg("+zrangebyscore")
             .arg("+incrby")
             .arg("+expire")
             .arg("+evalsha")
@@ -306,6 +308,8 @@ async fn assert_acl_tenant_isolation(
                         keys_a.budget_leases.as_str(),
                         keys_a.probe_leases.as_str(),
                         keys_a.settled.as_str(),
+                        keys_a.budget_lease_exp.as_str(),
+                        keys_a.probe_lease_exp.as_str(),
                     ],
                     &[
                         prefix_a.as_str(),
@@ -346,6 +350,8 @@ async fn assert_acl_tenant_isolation(
                         outcome_keys_a.budget_leases.as_str(),
                         outcome_keys_a.probe_leases.as_str(),
                         outcome_keys_a.settled.as_str(),
+                        outcome_keys_a.budget_lease_exp.as_str(),
+                        outcome_keys_a.probe_lease_exp.as_str(),
                     ],
                     &[
                         prefix_a.as_str(),
@@ -381,6 +387,8 @@ async fn assert_acl_tenant_isolation(
                         release_keys_a.budget_leases.as_str(),
                         release_keys_b.probe_leases.as_str(), // cross-tenant key injection!
                         release_keys_a.settled.as_str(),
+                        release_keys_a.budget_lease_exp.as_str(),
+                        release_keys_a.probe_lease_exp.as_str(),
                     ],
                     &[prefix_a.as_str(), "mixed-rel-1"],
                 )
@@ -824,6 +832,8 @@ async fn assert_live_lua_two_phase(
                         outcome_keys.budget_leases.as_str(),
                         outcome_keys.probe_leases.as_str(),
                         outcome_keys.settled.as_str(),
+                        outcome_keys.budget_lease_exp.as_str(),
+                        outcome_keys.probe_lease_exp.as_str(),
                     ],
                     &[
                         prefix.as_str(),
@@ -866,9 +876,10 @@ async fn assert_live_lease_lifecycle(
     let t_release = TenantNamespace::try_new([0xE6; 16])?;
     let t_reap = TenantNamespace::try_new([0xE7; 16])?;
     let t_overcap = TenantNamespace::try_new([0xE8; 16])?;
+    let t_stress = TenantNamespace::try_new([0xE9; 16])?;
     let now_ms = 1_770_000_000_000_u64;
 
-    for t in [t_idem, t_release, t_reap, t_overcap] {
+    for t in [t_idem, t_release, t_reap, t_overcap, t_stress] {
         delete_tenant_keys(client, t).await?;
     }
 
@@ -1248,6 +1259,144 @@ async fn assert_live_lease_lifecycle(
             }
         );
 
+        // Subsequent Tier 1 Free / zero-actual call MUST NOT spam budget_cap_exceeded!
+        let free_after_overcap = OutcomeRequest {
+            tenant: t_overcap,
+            provider_id: "groq".to_owned(),
+            key_id: "free-k1".to_owned(),
+            lease_id: "over-free-after".to_owned(),
+            now_ms,
+            reserved_micro_usd: 0,
+            actual_micro_usd: 0,
+            budget_cap_micro_usd: Some(1_000),
+            estimated_tokens: 50,
+            actual_tokens: 50,
+            outcome: UpstreamOutcomeKind::Success,
+            failure_threshold: 3,
+            cooldown_ms: 10_000,
+        };
+        assert_eq!(
+            store.record_outcome(&free_after_overcap).await?,
+            OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: false,
+                already_settled: false,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 1_300,
+            }
+        );
+
+        // 5. 1,000-active-lease ZSET O(log N) bounded reaping stress check on live Redis 7.
+        let mut stress_active = LeaseRequest {
+            tenant: t_stress,
+            provider_id: "openai".to_owned(),
+            key_id: "stress-k1".to_owned(),
+            lease_id: String::new(),
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+            now_ms,
+            rpm_limit: None,
+            tpm_limit: None,
+            rpd_limit: None,
+            estimated_tokens: 10,
+            preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
+            half_open_probes: 1,
+            is_paid: true,
+            budget_cap_micro_usd: Some(100_000),
+            reserve_micro_usd: 10,
+        };
+        for idx in 0..1_000 {
+            stress_active.lease_id = format!("stress-active-{idx}");
+            assert_eq!(
+                store.lease_and_reserve(&stress_active).await?,
+                LeaseOutcome::Leased {
+                    reserved_micro_usd: 10
+                }
+            );
+        }
+        let mut stress_short = stress_active.clone();
+        stress_short.lease_ttl_ms = 1_000;
+        stress_short.reserve_micro_usd = 100;
+        for idx in 0..40 {
+            stress_short.lease_id = format!("stress-short-{idx}");
+            assert_eq!(
+                store.lease_and_reserve(&stress_short).await?,
+                LeaseOutcome::Leased {
+                    reserved_micro_usd: 100
+                }
+            );
+        }
+        assert_eq!(
+            store.budget_snapshot(t_stress).await?,
+            BudgetSnapshot {
+                spent_micro_usd: 0,
+                reserved_micro_usd: 14_000,
+            }
+        );
+
+        // Trigger bounded ZSET reaping at now_ms + 1_000: 1st call reaps 32, 2nd reaps 8, leaving 1,000 active!
+        let mut trigger = LeaseRequest {
+            tenant: t_stress,
+            provider_id: "groq".to_owned(),
+            key_id: "stress-free".to_owned(),
+            lease_id: "stress-reap-1".to_owned(),
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+            now_ms: now_ms + 1_000,
+            rpm_limit: None,
+            tpm_limit: None,
+            rpd_limit: None,
+            estimated_tokens: 1,
+            preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
+            half_open_probes: 1,
+            is_paid: false,
+            budget_cap_micro_usd: None,
+            reserve_micro_usd: 0,
+        };
+        assert_eq!(
+            store.lease_and_reserve(&trigger).await?,
+            LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            }
+        );
+        assert_eq!(
+            store.budget_snapshot(t_stress).await?,
+            BudgetSnapshot {
+                spent_micro_usd: 0,
+                reserved_micro_usd: 14_000 - (MAX_REAP_PER_CALL as u64) * 100,
+            }
+        );
+        trigger.lease_id = "stress-reap-2".to_owned();
+        assert_eq!(
+            store.lease_and_reserve(&trigger).await?,
+            LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            }
+        );
+        assert_eq!(
+            store.budget_snapshot(t_stress).await?,
+            BudgetSnapshot {
+                spent_micro_usd: 0,
+                reserved_micro_usd: 10_000,
+            }
+        );
+
+        // Verify Redis ZSET cardinality matches HLEN (exactly 1,000 active leases remaining).
+        {
+            let mut conn = client.get_multiplexed_async_connection().await?;
+            let exp_key = t_stress.key("budget_lease_exp")?;
+            let hash_key = t_stress.key("budget_leases")?;
+            let zcard: usize = redis::cmd("ZCARD")
+                .arg(&exp_key)
+                .query_async(&mut conn)
+                .await?;
+            let hlen: usize = redis::cmd("HLEN")
+                .arg(&hash_key)
+                .query_async(&mut conn)
+                .await?;
+            assert_eq!(zcard, 1_000);
+            assert_eq!(hlen, 1_000);
+        }
+
         // Keep probe_lease mutable warning-free by testing one final non-reused assertion.
         probe_lease.lease_id = "rel-probe-3".to_owned();
         assert_eq!(
@@ -1259,7 +1408,7 @@ async fn assert_live_lease_lifecycle(
     }
     .await;
 
-    for t in [t_idem, t_release, t_reap, t_overcap] {
+    for t in [t_idem, t_release, t_reap, t_overcap, t_stress] {
         delete_tenant_keys(client, t).await?;
     }
     test_result
