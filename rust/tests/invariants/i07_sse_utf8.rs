@@ -374,17 +374,29 @@ fn anthropic_translation_preserves_initial_usage_and_finalizes_on_message_stop()
         out.extend_from_slice(&stream.feed(byte).unwrap());
     }
     let frames = decode_sse_bytewise_with_empty(&out).unwrap();
-    assert_eq!(frames.last().unwrap().event.as_deref(), Some("message_stop"));
+    assert_eq!(
+        frames.last().unwrap().event.as_deref(),
+        Some("message_stop")
+    );
     assert!(stream.feed(b"data: ignored\n\n").unwrap().is_empty());
     assert!(stream.finish().unwrap().is_empty());
-    let messages: Vec<_> = frames.iter().filter(|f| f.event.as_deref() == Some("message_delta")).collect();
+    let messages: Vec<_> = frames
+        .iter()
+        .filter(|f| f.event.as_deref() == Some("message_delta"))
+        .collect();
     assert_eq!(messages.len(), 1);
     assert!(frames[0].data.contains(r#""input_tokens":12"#));
     assert!(frames[0].data.contains(r#""cache_read_input_tokens":5"#));
     assert!(messages[0].data.contains(r#""input_tokens":12"#));
     assert!(messages[0].data.contains(r#""output_tokens":7"#));
     assert!(messages[0].data.contains(r#""stop_reason":"end_turn""#));
-    assert_eq!(frames.iter().filter(|f| f.event.as_deref() == Some("message_stop")).count(), 1);
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| f.event.as_deref() == Some("message_stop"))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -426,10 +438,24 @@ fn anthropic_translation_emits_message_stop_before_eof_and_seals() {
         out.extend_from_slice(&stream.feed(byte).unwrap());
     }
     let frames = decode_sse_bytewise_with_empty(&out).unwrap();
-    assert_eq!(frames.last().unwrap().event.as_deref(), Some("message_stop"));
-    assert_eq!(frames.iter().filter(|f| f.event.as_deref() == Some("message_stop")).count(), 1);
+    assert_eq!(
+        frames.last().unwrap().event.as_deref(),
+        Some("message_stop")
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| f.event.as_deref() == Some("message_stop"))
+            .count(),
+        1
+    );
     assert!(stream.finish().unwrap().is_empty());
-    assert!(stream.feed(b"data: garbage after terminal\n\n").unwrap().is_empty());
+    assert!(
+        stream
+            .feed(b"data: garbage after terminal\n\n")
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

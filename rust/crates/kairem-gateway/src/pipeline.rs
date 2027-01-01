@@ -238,14 +238,18 @@ pub fn translate_response<'a>(
     Ok(Cow::Owned(encoded))
 }
 
+struct TranslateStream {
+    decoder: SseDecoder,
+    ingress: Codec,
+    egress: Codec,
+    anthropic: Option<Box<MessageStream>>,
+    saw_done: bool,
+    sealed: bool,
+}
+
 enum StreamMode {
     FastPath(FrameTap),
-    Translate {
-        decoder: SseDecoder,
-        ingress: Codec,
-        egress: Codec,
-        anthropic: Option<Box<MessageStream>>,
-    },
+    Translate(TranslateStream),
 }
 
 /// Stateful SSE stream translator supporting zero-copy fast-path observation and cross-dialect translation (`I-05`, `I-06`, `I-07`).
@@ -270,12 +274,14 @@ impl StreamTranslator {
         let mode = if route.is_fast_path() {
             StreamMode::FastPath(FrameTap::new())
         } else {
-            StreamMode::Translate {
+            StreamMode::Translate(TranslateStream {
                 decoder: SseDecoder::new(),
                 ingress: codec_for(route.ingress),
                 egress: codec_for(route.egress),
                 anthropic: (route.egress == Dialect::Anthropic).then(Box::default),
-            }
+                saw_done: false,
+                sealed: false,
+            })
         };
         Self {
             mode,
@@ -302,22 +308,17 @@ impl StreamTranslator {
                 self.observed_frames += tap.observe(chunk);
                 Ok(Cow::Borrowed(chunk))
             }
-            StreamMode::Translate {
-                decoder,
-                ingress,
-                egress,
-                anthropic,
-            } => {
-                let sse_events = decoder.feed(chunk)?;
+            StreamMode::Translate(state) => {
+                if state.sealed {
+                    return Ok(Cow::Owned(Vec::new()));
+                }
+                let sse_events = state.decoder.feed(chunk)?;
                 let mut out = Vec::new();
                 for sse in &sse_events {
-                    self.observed_frames += translate_sse_event(
-                        *ingress,
-                        *egress,
-                        anthropic.as_deref_mut(),
-                        sse,
-                        &mut out,
-                    )?;
+                    if state.sealed {
+                        break;
+                    }
+                    process_sse_frame(state, sse, &mut out, &mut self.observed_frames)?;
                 }
                 Ok(Cow::Owned(out))
             }
@@ -328,52 +329,92 @@ impl StreamTranslator {
     pub fn finish(&mut self) -> Result<Vec<u8>, ProtocolError> {
         match &mut self.mode {
             StreamMode::FastPath(_) => Ok(Vec::new()),
-            StreamMode::Translate {
-                decoder,
-                ingress,
-                egress,
-                anthropic,
-            } => {
+            StreamMode::Translate(state) => {
+                if state.sealed {
+                    return Ok(Vec::new());
+                }
                 let mut out = Vec::new();
-                if let Some(sse) = decoder.finish()? {
-                    self.observed_frames += translate_sse_event(
-                        *ingress,
-                        *egress,
-                        anthropic.as_deref_mut(),
-                        &sse,
-                        &mut out,
-                    )?;
+                if let Some(sse) = state.decoder.finish()? {
+                    process_sse_frame(state, &sse, &mut out, &mut self.observed_frames)?;
                 }
-                if let Some(state) = anthropic {
-                    for (event_name, data) in state.finish()? {
-                        out.extend(encode_sse_event(event_name, &data)?);
-                    }
+                if state.sealed {
+                    return Ok(out);
                 }
+                if self.observed_frames == 0 {
+                    return Ok(out);
+                }
+                if !state.saw_done {
+                    return Err(CodecError::MissingField("finish_reason").into());
+                }
+                let egress = state.egress;
+                finalize_egress(egress, state.anthropic.as_deref_mut(), &mut out)?;
+                state.sealed = true;
                 Ok(out)
             }
         }
     }
 }
 
-fn translate_sse_event(
-    ingress: Codec,
+fn finalize_egress(
     egress: Codec,
-    mut anthropic: Option<&mut MessageStream>,
+    anthropic: Option<&mut MessageStream>,
+    out: &mut Vec<u8>,
+) -> Result<(), ProtocolError> {
+    if let Some(state) = anthropic {
+        for (event_name, data) in state.finish()? {
+            out.extend_from_slice(&encode_sse_event(event_name, &data)?);
+        }
+    } else if matches!(egress, Codec::OpenAi(_)) {
+        out.extend_from_slice(&encode_sse_event(None, "[DONE]")?);
+    }
+    Ok(())
+}
+
+fn is_terminal_sse(ingress: Codec, sse: &SseEvent) -> bool {
+    match ingress {
+        Codec::OpenAi(_) | Codec::Gemini(_) => sse.data.trim() == "[DONE]",
+        Codec::Anthropic(_) => {
+            AnthropicCodec::is_terminal_frame(sse.event.as_deref(), sse.data.as_bytes())
+        }
+        Codec::Ollama(_) => false,
+    }
+}
+
+fn process_sse_frame(
+    stream: &mut TranslateStream,
     sse: &SseEvent,
     out: &mut Vec<u8>,
-) -> Result<usize, ProtocolError> {
-    let events = ingress.decode_stream_event(sse.event.as_deref(), sse.data.as_bytes())?;
+    observed_frames: &mut usize,
+) -> Result<(), ProtocolError> {
+    let events = stream
+        .ingress
+        .decode_stream_event(sse.event.as_deref(), sse.data.as_bytes())?;
+    *observed_frames += events.len();
+    let mut frame_done = false;
     for ev in &events {
-        let frames = match &mut anthropic {
+        if matches!(ev, StreamEvent::Done { .. }) {
+            frame_done = true;
+            stream.saw_done = true;
+        }
+        let frames = match stream.anthropic.as_deref_mut() {
             Some(state) => state.push(ev)?,
-            None => egress.encode_stream_event(ev)?,
+            None => stream.egress.encode_stream_event(ev)?,
         };
         for (event_name, data) in frames {
-            let wire = encode_sse_event(event_name, &data)?;
-            out.extend_from_slice(&wire);
+            out.extend_from_slice(&encode_sse_event(event_name, &data)?);
         }
     }
-    Ok(events.len())
+    let terminal = is_terminal_sse(stream.ingress, sse)
+        || (matches!(stream.ingress, Codec::Gemini(_) | Codec::Ollama(_)) && frame_done);
+    if terminal {
+        if !stream.saw_done {
+            return Err(CodecError::MissingField("finish_reason").into());
+        }
+        let egress = stream.egress;
+        finalize_egress(egress, stream.anthropic.as_deref_mut(), out)?;
+        stream.sealed = true;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

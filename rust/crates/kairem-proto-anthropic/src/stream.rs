@@ -9,11 +9,33 @@ enum Block {
     Tool(usize),
 }
 
+fn merge_usage(prev: Usage, next: Usage) -> Usage {
+    let pick = |new: u64, old: u64| if new == 0 { old } else { new };
+    let prompt = pick(next.prompt_tokens, prev.prompt_tokens);
+    let completion = pick(next.completion_tokens, prev.completion_tokens);
+    let total = if prompt != 0 || completion != 0 {
+        prompt.saturating_add(completion)
+    } else {
+        pick(next.total_tokens, prev.total_tokens)
+    };
+    Usage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: total,
+        reasoning_tokens: next.reasoning_tokens.or(prev.reasoning_tokens),
+        cache_read_tokens: match next.cache_read_tokens {
+            Some(value) if value != 0 => Some(value),
+            _ => prev.cache_read_tokens.or(next.cache_read_tokens),
+        },
+    }
+}
+
 /// Per-response state for translating canonical deltas into Messages SSE.
 #[derive(Default)]
 pub struct MessageStream {
     started: bool,
     closed: bool,
+    pending_start: Option<(String, String)>,
     index: usize,
     block: Option<Block>,
     reason: Option<FinishReason>,
@@ -51,29 +73,48 @@ impl MessageStream {
         ));
     }
 
+    fn ensure_started(&mut self, out: &mut Frames) -> Result<(), CodecError> {
+        if self.started {
+            return Ok(());
+        }
+        let (id, model) = self.pending_start.take().unwrap_or_default();
+        let start = StreamEvent::MessageStart { id, model };
+        out.extend(AnthropicCodec::encode_at(
+            &start,
+            None,
+            Some(self.usage.unwrap_or_default()),
+        )?);
+        self.started = true;
+        Ok(())
+    }
+
     pub fn push(&mut self, event: &StreamEvent) -> Result<Frames, CodecError> {
         if self.closed || (self.reason.is_some() && !matches!(event, StreamEvent::Usage { .. })) {
             return Err(CodecError::UnsupportedFeature("event after finish".into()));
         }
         let mut out = Vec::new();
-        if !self.started {
-            self.started = true;
-            if !matches!(event, StreamEvent::MessageStart { .. }) {
-                out.extend(AnthropicCodec::encode_at(
-                    &StreamEvent::MessageStart {
-                        id: String::new(),
-                        model: String::new(),
-                    },
-                    Some(0),
-                )?);
-            }
-        } else if matches!(event, StreamEvent::MessageStart { .. }) {
-            return Err(CodecError::UnsupportedFeature(
-                "duplicate message_start".into(),
-            ));
-        }
         match event {
-            StreamEvent::MessageStart { .. } => {}
+            StreamEvent::MessageStart { id, model } => {
+                if self.started || self.pending_start.is_some() || self.usage.is_some() {
+                    return Err(CodecError::UnsupportedFeature(
+                        "duplicate message_start".into(),
+                    ));
+                }
+                self.pending_start = Some((id.clone(), model.clone()));
+                return Ok(out);
+            }
+            StreamEvent::Usage { usage } => {
+                self.usage = Some(match self.usage {
+                    Some(prev) => merge_usage(prev, *usage),
+                    None => *usage,
+                });
+                return Ok(out);
+            }
+            _ => {}
+        }
+        self.ensure_started(&mut out)?;
+        match event {
+            StreamEvent::MessageStart { .. } | StreamEvent::Usage { .. } => unreachable!(),
             StreamEvent::TextDelta { .. } => self.ensure_block(Block::Text, &mut out),
             StreamEvent::ThinkingDelta { .. } => self.ensure_block(Block::Thinking, &mut out),
             StreamEvent::ToolCallStart { index, .. } => {
@@ -85,44 +126,44 @@ impl MessageStream {
                     return Err(CodecError::UnsupportedFeature("inactive tool block".into()));
                 }
             }
-            StreamEvent::Usage { usage } => {
-                self.usage = Some(*usage);
-                return Ok(out);
-            }
             StreamEvent::Done { finish_reason } => {
                 self.close_block(&mut out);
                 self.reason = Some(finish_reason.clone());
                 return Ok(out);
             }
         }
-        out.extend(AnthropicCodec::encode_at(event, Some(self.index))?);
+        out.extend(AnthropicCodec::encode_at(event, Some(self.index), None)?);
         Ok(out)
     }
 
     /// OpenAI usage can arrive after the finish reason. Emit one combined
     /// message_delta at EOF, and never certify a truncated response as complete.
     pub fn finish(&mut self) -> Result<Frames, CodecError> {
-        if self.closed || !self.started {
+        if self.closed {
+            return Ok(Vec::new());
+        }
+        if !self.started && self.pending_start.is_none() && self.usage.is_none() {
             return Ok(Vec::new());
         }
         let reason = self
             .reason
-            .as_ref()
+            .clone()
             .ok_or(CodecError::MissingField("finish_reason"))?;
+        let mut out = Vec::new();
+        self.ensure_started(&mut out)?;
         let delta = AnthMessageDeltaSer {
             kind: "message_delta",
             delta: AnthMessageDeltaBodySer {
-                stop_reason: Some(encode_stop_reason(reason)),
+                stop_reason: Some(encode_stop_reason(&reason)),
             },
             usage: Some(AnthUsage::from_canonical(self.usage.unwrap_or_default())),
         };
         self.closed = true;
-        Ok(vec![
-            (
-                Some("message_delta"),
-                serde_json::to_string(&delta).map_err(json_err)?,
-            ),
-            (Some("message_stop"), r#"{"type":"message_stop"}"#.into()),
-        ])
+        out.push((
+            Some("message_delta"),
+            serde_json::to_string(&delta).map_err(json_err)?,
+        ));
+        out.push((Some("message_stop"), r#"{"type":"message_stop"}"#.into()));
+        Ok(out)
     }
 }

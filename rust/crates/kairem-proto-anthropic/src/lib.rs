@@ -290,14 +290,33 @@ impl ProtocolCodec for AnthropicCodec {
         &self,
         event: &StreamEvent,
     ) -> Result<Vec<(Option<&'static str>, String)>, CodecError> {
-        Self::encode_at(event, None)
+        Self::encode_at(event, None, None)
     }
 }
 
 impl AnthropicCodec {
+    /// Returns `true` when an SSE frame is the terminal Anthropic `message_stop` event.
+    #[must_use]
+    pub fn is_terminal_frame(event_name: Option<&str>, data: &[u8]) -> bool {
+        if event_name == Some("message_stop") {
+            return true;
+        }
+        if event_name.is_some() {
+            return false;
+        }
+        let Ok(text) = std::str::from_utf8(data) else {
+            return false;
+        };
+        serde_json::from_str::<AnthStreamTypeProbe>(text.trim())
+            .ok()
+            .and_then(|probe| probe.kind)
+            .is_some_and(|kind| kind == "message_stop")
+    }
+
     fn encode_at(
         event: &StreamEvent,
         block_index: Option<usize>,
+        start_usage: Option<Usage>,
     ) -> Result<Vec<(Option<&'static str>, String)>, CodecError> {
         match event {
             StreamEvent::MessageStart { id, model } => {
@@ -309,7 +328,7 @@ impl AnthropicCodec {
                         role: "assistant",
                         model,
                         content: [],
-                        usage: block_index.map(|_| AnthUsage::default()),
+                        usage: start_usage.map(AnthUsage::from_canonical),
                     },
                 };
                 Ok(vec![(
