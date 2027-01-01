@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use http::Request;
 use kairem_gateway::abort::abort_channel;
 use kairem_gateway::pipeline::codec_for;
 use kairem_gateway::tunnel::{NodeTunnelHub, TunnelHubError, build_mtls_server_config};
-use kairem_ir::tunnel::{LocalBackendKind, LocalModelSpec, TunnelFrame};
+use kairem_ir::tunnel::{LocalBackendKind, LocalModelSpec, MAX_TUNNEL_FRAME_BYTES, TunnelFrame};
 use kairem_ir::{Dialect, FinishReason, ProtocolCodec, StreamEvent};
 use kairem_router::PrefixAffinityKey;
 use kairem_security::auth::{ActiveKey, Authenticator};
@@ -1526,5 +1526,380 @@ async fn backpressure_burst_at_exact_capacity_delivers_all_chunks_and_clean_stre
     assert_eq!(
         recv_frame(&mut ws).await,
         TunnelFrame::HeartbeatAck { seq: 99 }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hub_bidirectional_heartbeat_keeps_idle_session_alive_past_idle_timeout() {
+    let pki = TestPki::generate();
+    let cert_a = pki.issue_client("node-hb-alive");
+    let tenant_a = uuid(0xA1);
+    let node_a = uuid(0x9001);
+
+    let mut auth = make_node_auth();
+    register_node_cred(
+        &mut auth,
+        "ntok_hb_alive",
+        node_a,
+        tenant_a,
+        &cert_a,
+        BASE_NOW_MS - 1_000,
+        BASE_NOW_MS + TOKEN_TTL_MS,
+        Vec::new(),
+    );
+    // Heartbeat every 40ms -> default idle_timeout_ms = 3 * 40ms = 120ms.
+    let hub = NodeTunnelHub::new(
+        Arc::new(RwLock::new(auth)),
+        PrefixAffinityKey::new([0xC1; 32]),
+    )
+    .with_clock(Arc::new(|| BASE_NOW_MS))
+    .with_heartbeat_interval_ms(40);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let accept_task = spawn_single_accept(listener, pki.acceptor(), hub.clone());
+
+    let mut ws = connect_ws_client(addr, &pki, &cert_a, Some("Bearer ntok_hb_alive"), &[])
+        .await
+        .expect("connect");
+    accept_task.await.expect("join").expect("accepted");
+
+    send_frame(
+        &mut ws,
+        &TunnelFrame::RegisterModels {
+            models: vec![openai_spec("local/hb-alive:8b")],
+        },
+    )
+    .await;
+    loop {
+        match recv_frame(&mut ws).await {
+            TunnelFrame::Ack {
+                heartbeat_interval_ms,
+                ..
+            } => {
+                assert_eq!(heartbeat_interval_ms, 40);
+                break;
+            }
+            TunnelFrame::Heartbeat { seq, .. } => {
+                send_frame(&mut ws, &TunnelFrame::HeartbeatAck { seq }).await;
+            }
+            other => panic!("expected Ack or Heartbeat, got {other:?}"),
+        }
+    }
+
+    // Respond to hub-initiated heartbeats across > 2x idle_timeout (260ms vs 120ms).
+    let started = Instant::now();
+    let mut heartbeats_acked = 0u64;
+    let mut last_seq = 0u64;
+    while started.elapsed() < Duration::from_millis(260) || heartbeats_acked < 4 {
+        match recv_frame(&mut ws).await {
+            TunnelFrame::Heartbeat { seq, timestamp_ms } => {
+                assert!(seq > last_seq, "heartbeat seq must strictly increase");
+                assert_eq!(timestamp_ms, BASE_NOW_MS);
+                last_seq = seq;
+                heartbeats_acked += 1;
+                send_frame(&mut ws, &TunnelFrame::HeartbeatAck { seq }).await;
+            }
+            other => panic!("expected hub Heartbeat, got {other:?}"),
+        }
+    }
+    assert!(heartbeats_acked >= 4);
+
+    // Session must remain active and able to dispatch new streams cleanly.
+    let active = hub.active_nodes_for_tenant(tenant_a);
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].0, node_a);
+
+    let (_ah, asig) = abort_channel();
+    let mut handle = hub
+        .dispatch_stream(
+            tenant_a,
+            "local/hb-alive:8b",
+            Dialect::OpenAi,
+            b"{}".to_vec(),
+            None,
+            asig,
+        )
+        .await
+        .expect("dispatch after idle heartbeat survival");
+    let req_id = handle.request_id().to_owned();
+
+    loop {
+        match recv_frame(&mut ws).await {
+            TunnelFrame::Heartbeat { seq, .. } => {
+                send_frame(&mut ws, &TunnelFrame::HeartbeatAck { seq }).await;
+            }
+            TunnelFrame::StreamOpen { request_id, .. } => {
+                assert_eq!(request_id, req_id);
+                break;
+            }
+            other => panic!("expected StreamOpen or Heartbeat, got {other:?}"),
+        }
+    }
+    send_frame(
+        &mut ws,
+        &TunnelFrame::StreamEnd {
+            request_id: req_id,
+            usage: None,
+        },
+    )
+    .await;
+    assert!(handle.next_chunk().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_open_silent_node_is_evicted_after_idle_timeout_and_fails_inflight_stream() {
+    let pki = TestPki::generate();
+    let cert_a = pki.issue_client("node-half-open");
+    let tenant_a = uuid(0xA1);
+    let node_a = uuid(0x9002);
+
+    let mut auth = make_node_auth();
+    register_node_cred(
+        &mut auth,
+        "ntok_half_open",
+        node_a,
+        tenant_a,
+        &cert_a,
+        BASE_NOW_MS - 1_000,
+        BASE_NOW_MS + TOKEN_TTL_MS,
+        Vec::new(),
+    );
+    let hub = NodeTunnelHub::new(
+        Arc::new(RwLock::new(auth)),
+        PrefixAffinityKey::new([0xC2; 32]),
+    )
+    .with_clock(Arc::new(|| BASE_NOW_MS))
+    .with_heartbeat_interval_ms(40)
+    .with_idle_timeout_ms(120);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let accept_task = spawn_single_accept(listener, pki.acceptor(), hub.clone());
+
+    let mut ws = connect_ws_client(addr, &pki, &cert_a, Some("Bearer ntok_half_open"), &[])
+        .await
+        .expect("connect");
+    accept_task.await.expect("join").expect("accepted");
+
+    send_frame(
+        &mut ws,
+        &TunnelFrame::RegisterModels {
+            models: vec![openai_spec("local/half-open:8b")],
+        },
+    )
+    .await;
+    assert!(matches!(recv_frame(&mut ws).await, TunnelFrame::Ack { .. }));
+
+    // Open an in-flight stream, then keep the TCP/WSS socket open without sending ANY response.
+    let (_ah, asig) = abort_channel();
+    let mut handle = hub
+        .dispatch_stream(
+            tenant_a,
+            "local/half-open:8b",
+            Dialect::OpenAi,
+            b"{}".to_vec(),
+            None,
+            asig,
+        )
+        .await
+        .expect("open stream");
+
+    // Keep `ws` alive (half-open peer) without replying to heartbeats or sending chunks.
+    let _held_ws = ws;
+
+    let stream_res = tokio::time::timeout(Duration::from_secs(2), handle.next_chunk())
+        .await
+        .expect("in-flight stream must fail after idle timeout instead of hanging");
+    assert_eq!(stream_res, Some(Err(TunnelHubError::NodeDisconnected)));
+
+    // Wait for hub pump cleanup to evict the dead node.
+    let mut evicted = false;
+    for _ in 0..100 {
+        if hub.active_nodes_for_tenant(tenant_a).is_empty() {
+            evicted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(evicted, "silent half-open node must be evicted from hub");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_session_credential_expiry_emits_revoke_closes_session_and_rejects_dispatch() {
+    let pki = TestPki::generate();
+    let cert_a = pki.issue_client("node-expiring");
+    let tenant_a = uuid(0xA1);
+    let node_a = uuid(0x9003);
+    let expires_at_ms = BASE_NOW_MS + 60_000;
+
+    let virtual_clock = Arc::new(AtomicU64::new(BASE_NOW_MS));
+    let clock_reader = Arc::clone(&virtual_clock);
+
+    let mut auth = make_node_auth();
+    register_node_cred(
+        &mut auth,
+        "ntok_expiring",
+        node_a,
+        tenant_a,
+        &cert_a,
+        BASE_NOW_MS - 1_000,
+        expires_at_ms,
+        Vec::new(),
+    );
+    let hub = NodeTunnelHub::new(
+        Arc::new(RwLock::new(auth)),
+        PrefixAffinityKey::new([0xC3; 32]),
+    )
+    .with_clock(Arc::new(move || clock_reader.load(Ordering::SeqCst)));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let accept_task = spawn_single_accept(listener, pki.acceptor(), hub.clone());
+
+    let mut ws = connect_ws_client(addr, &pki, &cert_a, Some("Bearer ntok_expiring"), &[])
+        .await
+        .expect("connect");
+    let identity = accept_task.await.expect("join").expect("accepted");
+    assert_eq!(identity.expires_at_ms(), expires_at_ms);
+
+    send_frame(
+        &mut ws,
+        &TunnelFrame::RegisterModels {
+            models: vec![openai_spec("local/expiring:8b")],
+        },
+    )
+    .await;
+    assert!(matches!(recv_frame(&mut ws).await, TunnelFrame::Ack { .. }));
+
+    // Open an in-flight stream while credential is still valid.
+    let (_ah1, asig1) = abort_channel();
+    let mut inflight = hub
+        .dispatch_stream(
+            tenant_a,
+            "local/expiring:8b",
+            Dialect::OpenAi,
+            b"{}".to_vec(),
+            None,
+            asig1,
+        )
+        .await
+        .expect("dispatch before expiry");
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        TunnelFrame::StreamOpen { .. }
+    ));
+
+    // Advance virtual clock to exact expiry boundary.
+    virtual_clock.store(expires_at_ms, Ordering::SeqCst);
+
+    // Active listing and new dispatches immediately reject the expired session.
+    assert!(hub.active_nodes_for_tenant(tenant_a).is_empty());
+    let (_ah2, asig2) = abort_channel();
+    let dispatch_err = hub
+        .dispatch_stream(
+            tenant_a,
+            "local/expiring:8b",
+            Dialect::OpenAi,
+            b"{}".to_vec(),
+            None,
+            asig2,
+        )
+        .await
+        .expect_err("expired session must reject new dispatches");
+    assert_eq!(dispatch_err, TunnelHubError::ModelNotFound);
+
+    // Hub pump detects expiry, emits Revoke("credential expired"), and closes the session.
+    let revoke_frame = loop {
+        match recv_frame(&mut ws).await {
+            TunnelFrame::Heartbeat { .. } => continue,
+            frame => break frame,
+        }
+    };
+    assert_eq!(
+        revoke_frame,
+        TunnelFrame::Revoke {
+            reason: String::from("credential expired"),
+        }
+    );
+
+    let closed_or_eof = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("close timeout after expiry revoke");
+    assert!(
+        matches!(
+            closed_or_eof,
+            None | Some(Ok(Message::Close(_))) | Some(Err(_))
+        ),
+        "expected closed WSS after expiry Revoke, got {closed_or_eof:?}"
+    );
+
+    // Existing in-flight stream fails with NodeDisconnected.
+    let stream_res = tokio::time::timeout(Duration::from_secs(2), inflight.next_chunk())
+        .await
+        .expect("inflight stream fail timeout");
+    assert_eq!(stream_res, Some(Err(TunnelHubError::NodeDisconnected)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_stream_open_payload_returns_payload_too_large() {
+    let pki = TestPki::generate();
+    let cert_a = pki.issue_client("node-oversized");
+    let tenant_a = uuid(0xA1);
+    let node_a = uuid(0x9004);
+
+    let mut auth = make_node_auth();
+    register_node_cred(
+        &mut auth,
+        "ntok_oversized",
+        node_a,
+        tenant_a,
+        &cert_a,
+        BASE_NOW_MS - 1_000,
+        BASE_NOW_MS + TOKEN_TTL_MS,
+        Vec::new(),
+    );
+    let hub = NodeTunnelHub::new(
+        Arc::new(RwLock::new(auth)),
+        PrefixAffinityKey::new([0xC4; 32]),
+    )
+    .with_clock(Arc::new(|| BASE_NOW_MS));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let accept_task = spawn_single_accept(listener, pki.acceptor(), hub.clone());
+
+    let mut ws = connect_ws_client(addr, &pki, &cert_a, Some("Bearer ntok_oversized"), &[])
+        .await
+        .expect("connect");
+    accept_task.await.expect("join").expect("accepted");
+
+    send_frame(
+        &mut ws,
+        &TunnelFrame::RegisterModels {
+            models: vec![openai_spec("local/oversized:8b")],
+        },
+    )
+    .await;
+    assert!(matches!(recv_frame(&mut ws).await, TunnelFrame::Ack { .. }));
+
+    let oversized_payload = vec![b'x'; MAX_TUNNEL_FRAME_BYTES + 1];
+    let (_ah, asig) = abort_channel();
+    let err = hub
+        .dispatch_stream(
+            tenant_a,
+            "local/oversized:8b",
+            Dialect::OpenAi,
+            oversized_payload,
+            None,
+            asig,
+        )
+        .await
+        .expect_err("oversized StreamOpen payload must fail with PayloadTooLarge");
+    assert_eq!(err, TunnelHubError::PayloadTooLarge);
+    assert_eq!(format!("{err:?}"), "PayloadTooLarge");
+    assert_eq!(
+        format!("{err}"),
+        "tunnel frame payload exceeds maximum wire size"
     );
 }

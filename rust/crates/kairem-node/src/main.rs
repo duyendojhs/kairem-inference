@@ -86,10 +86,6 @@ fn run_agent() -> ExitCode {
                 eprintln!("kairem-node authentication rejected by gateway");
                 ExitCode::FAILURE
             }
-            Ok(NodeExitReason::Fatal(msg)) => {
-                eprintln!("kairem-node fatal error: {msg}");
-                ExitCode::FAILURE
-            }
             Err(err) => {
                 eprintln!("kairem-node terminated with error: {err}");
                 ExitCode::FAILURE

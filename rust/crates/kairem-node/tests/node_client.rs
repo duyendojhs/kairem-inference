@@ -928,6 +928,254 @@ async fn transient_disconnect_reconnects_within_1s_and_resumes_serving() {
     ollama_srv.abort();
 }
 
+#[tokio::test]
+async fn short_heartbeat_timeout_stays_alive_with_periodic_gateway_heartbeats() {
+    let pki = TestPki::generate();
+    let acceptor = pki.mtls_acceptor();
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gw");
+    let gw_addr = gw_listener.local_addr().expect("gw addr");
+
+    let token = "node-token-short-hb-1";
+    let cfg = pki
+        .node_config(
+            gw_addr,
+            token,
+            vec![
+                LocalBackendConfig::parse(LocalBackendKind::Ollama, "http://127.0.0.1:11434")
+                    .expect("ollama"),
+            ],
+            vec![model_spec("llama3.1:8b", LocalBackendKind::Ollama)],
+        )
+        .with_heartbeat_timeout_ms(120)
+        .expect("heartbeat timeout");
+
+    let client = NodeTunnelClient::new(cfg).expect("client");
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let gw_task = tokio::spawn(async move {
+        let mut ws = accept_authenticated_ws(&acceptor, &gw_listener, token).await;
+        assert!(matches!(
+            read_tunnel_frame(&mut ws).await,
+            TunnelFrame::RegisterModels { .. }
+        ));
+        send_tunnel_frame(
+            &mut ws,
+            &TunnelFrame::Ack {
+                session_id: String::from("sess-hb-live"),
+                heartbeat_interval_ms: 40,
+                accepted_models: 1,
+            },
+        )
+        .await;
+
+        let started = Instant::now();
+        for seq in 1u64..=7 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            send_tunnel_frame(
+                &mut ws,
+                &TunnelFrame::Heartbeat {
+                    seq,
+                    timestamp_ms: 1_750_000_000_000 + seq * 40,
+                },
+            )
+            .await;
+            let reply = tokio::time::timeout(Duration::from_secs(1), read_tunnel_frame(&mut ws))
+                .await
+                .expect("expected HeartbeatAck within 1s");
+            assert_eq!(reply, TunnelFrame::HeartbeatAck { seq });
+        }
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "idle session must survive past 250ms with periodic heartbeats"
+        );
+        let _ = shutdown_tx.send(true);
+    });
+
+    let exit = client
+        .run_once(&mut shutdown_rx)
+        .await
+        .expect("idle session with periodic heartbeats must exit cleanly on shutdown");
+    assert_eq!(exit, NodeExitReason::Shutdown);
+    gw_task.await.expect("gw join");
+}
+
+#[tokio::test]
+async fn registration_loop_handles_early_heartbeat_before_ack() {
+    let pki = TestPki::generate();
+    let acceptor = pki.mtls_acceptor();
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gw");
+    let gw_addr = gw_listener.local_addr().expect("gw addr");
+
+    let token = "node-token-early-hb-1";
+    let cfg = pki.node_config(
+        gw_addr,
+        token,
+        vec![
+            LocalBackendConfig::parse(LocalBackendKind::Ollama, "http://127.0.0.1:11434")
+                .expect("ollama"),
+        ],
+        vec![model_spec("llama3.1:8b", LocalBackendKind::Ollama)],
+    );
+
+    let client = NodeTunnelClient::new(cfg).expect("client");
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let gw_task = tokio::spawn(async move {
+        let mut ws = accept_authenticated_ws(&acceptor, &gw_listener, token).await;
+        assert!(matches!(
+            read_tunnel_frame(&mut ws).await,
+            TunnelFrame::RegisterModels { .. }
+        ));
+
+        // Send Heartbeat BEFORE Ack to verify registration loop replies instead of failing.
+        send_tunnel_frame(
+            &mut ws,
+            &TunnelFrame::Heartbeat {
+                seq: 1,
+                timestamp_ms: 1_750_000_000_000,
+            },
+        )
+        .await;
+        assert_eq!(
+            read_tunnel_frame(&mut ws).await,
+            TunnelFrame::HeartbeatAck { seq: 1 }
+        );
+
+        send_tunnel_frame(
+            &mut ws,
+            &TunnelFrame::Ack {
+                session_id: String::from("sess-early-hb"),
+                heartbeat_interval_ms: 15_000,
+                accepted_models: 1,
+            },
+        )
+        .await;
+
+        // Verify post-Ack session is healthy by exchanging another heartbeat.
+        send_tunnel_frame(
+            &mut ws,
+            &TunnelFrame::Heartbeat {
+                seq: 2,
+                timestamp_ms: 1_750_000_000_050,
+            },
+        )
+        .await;
+        assert_eq!(
+            read_tunnel_frame(&mut ws).await,
+            TunnelFrame::HeartbeatAck { seq: 2 }
+        );
+
+        let _ = shutdown_tx.send(true);
+    });
+
+    let exit = client
+        .run_once(&mut shutdown_rx)
+        .await
+        .expect("early Heartbeat before Ack must succeed");
+    assert_eq!(exit, NodeExitReason::Shutdown);
+    gw_task.await.expect("gw join");
+}
+
+#[tokio::test]
+async fn rapid_accept_then_close_backs_off_without_resetting_and_resets_after_stable_session() {
+    let pki = TestPki::generate();
+    let acceptor = pki.mtls_acceptor();
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gw");
+    let gw_addr = gw_listener.local_addr().expect("gw addr");
+
+    let token = "node-token-flap-1";
+    let cfg = pki
+        .node_config(
+            gw_addr,
+            token,
+            vec![
+                LocalBackendConfig::parse(LocalBackendKind::Ollama, "http://127.0.0.1:11434")
+                    .expect("ollama"),
+            ],
+            vec![model_spec("llama3.1:8b", LocalBackendKind::Ollama)],
+        )
+        .with_reconnect_bounds(40, 320)
+        .expect("bounds");
+
+    let client = NodeTunnelClient::new(cfg)
+        .expect("client")
+        .with_min_stable_session_ms(120);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let gw_task = tokio::spawn(async move {
+        let mut disconnect_times = Vec::new();
+        let mut connect_times = Vec::new();
+
+        // 3 rapid accept-register-drop flaps (attempt 0 -> 40ms, attempt 1 -> 80ms, attempt 2 -> 160ms).
+        for idx in 0..3u32 {
+            let mut ws = accept_authenticated_ws(&acceptor, &gw_listener, token).await;
+            connect_times.push(Instant::now());
+            let _ = read_tunnel_frame(&mut ws).await;
+            send_tunnel_frame(
+                &mut ws,
+                &TunnelFrame::Ack {
+                    session_id: format!("sess-flap-{idx}"),
+                    heartbeat_interval_ms: 15_000,
+                    accepted_models: 1,
+                },
+            )
+            .await;
+            disconnect_times.push(Instant::now());
+            drop(ws);
+        }
+
+        // Connection 4 arrives after attempt 2 backoff (~160ms), NOT ~40ms!
+        let mut ws4 = accept_authenticated_ws(&acceptor, &gw_listener, token).await;
+        connect_times.push(Instant::now());
+        let _ = read_tunnel_frame(&mut ws4).await;
+        send_tunnel_frame(
+            &mut ws4,
+            &TunnelFrame::Ack {
+                session_id: String::from("sess-stable-4"),
+                heartbeat_interval_ms: 15_000,
+                accepted_models: 1,
+            },
+        )
+        .await;
+
+        let flap_gap_3 = connect_times[3].saturating_duration_since(disconnect_times[2]);
+        assert!(
+            flap_gap_3 >= Duration::from_millis(130),
+            "rapid accept-then-close must NOT reset backoff to attempt 0 (expected >= 130ms, got {flap_gap_3:?})"
+        );
+
+        // Hold session 4 open past min_stable_session (120ms), then drop so attempt resets to 0 (~40ms, not 320ms).
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let stable_drop = Instant::now();
+        drop(ws4);
+
+        let mut ws5 = accept_authenticated_ws(&acceptor, &gw_listener, token).await;
+        let post_stable_gap = stable_drop.elapsed();
+        assert!(
+            post_stable_gap < Duration::from_millis(240),
+            "stable session should reset reconnect backoff to base delay (expected < 240ms, got {post_stable_gap:?})"
+        );
+        let _ = read_tunnel_frame(&mut ws5).await;
+        send_tunnel_frame(
+            &mut ws5,
+            &TunnelFrame::Ack {
+                session_id: String::from("sess-final-5"),
+                heartbeat_interval_ms: 15_000,
+                accepted_models: 1,
+            },
+        )
+        .await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let exit = client
+        .run_with_reconnect(shutdown_rx)
+        .await
+        .expect("run_with_reconnect");
+    assert_eq!(exit, NodeExitReason::Shutdown);
+    gw_task.await.expect("gw join");
+}
+
 #[test]
 fn i11_src_contains_zero_inbound_socket_listeners() {
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
