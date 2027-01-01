@@ -14,7 +14,7 @@ PLACEHOLDER_DIRS: dict[str, tuple[str, ...]] = {
     "frontend": ("frontend",),
     "benchmarks": ("benchmarks",),
 }
-PATH_FILTERED = {"compose", "workflow_lint", "python_quality", "windows_verify", *PLACEHOLDER_DIRS}
+PATH_FILTERED = {"compose", "workflow_lint", "python_quality", "windows_verify", "sdk_compat", *PLACEHOLDER_DIRS}
 REQUIRED_JOBS = ("detect", "governance", "rust")
 STRICT_EVENTS = {"push", "merge_group"}
 VALID_EVENTS = ("pull_request", "push", "merge_group")
@@ -96,9 +96,9 @@ def run_self_tests() -> int:
         skipped = [*required, "rust=skipped"]
         cases: list[tuple[str, list[str], str | None]] = [
             ("pos_pr_compose_skipped", run_case("pull_request", [*required, "rust=success", "compose=skipped"]), None),
-            ("pos_pr_all_filtered_skipped", run_case("pull_request", [*skipped, "workflow_lint=skipped", "python_quality=skipped", "windows_verify=skipped", "compose=skipped"], "false"), None),
-            ("pos_push_active_success", run_case("push", [*required, "rust=success", "workflow_lint=success", "python_quality=success", "windows_verify=success", "compose=success"]), None),
-            ("pos_merge_group_active_success", run_case("merge_group", [*required, "rust=success", "workflow_lint=success", "python_quality=success", "windows_verify=success", "compose=success"]), None),
+            ("pos_pr_all_filtered_skipped", run_case("pull_request", [*skipped, "workflow_lint=skipped", "python_quality=skipped", "windows_verify=skipped", "compose=skipped", "sdk_compat=skipped"], "false"), None),
+            ("pos_push_active_success", run_case("push", [*required, "rust=success", "workflow_lint=success", "python_quality=success", "windows_verify=success", "compose=success", "sdk_compat=success"]), None),
+            ("pos_merge_group_active_success", run_case("merge_group", [*required, "rust=success", "workflow_lint=success", "python_quality=success", "windows_verify=success", "compose=success", "sdk_compat=success"]), None),
             ("pos_push_placeholder_skipped", run_case("push", [*required, "rust=success", "compose=success", "frontend=skipped"]), None),
             ("pos_json_pr", run_case("pull_request", ['{"detect":"success","governance":"success","rust":"success","compose":"skipped"}']), None),
             ("neg_governance_skipped", run_case("pull_request", ["detect=success", "governance=skipped", "compose=success"]), "required job 'governance' cannot be skipped"),
@@ -107,7 +107,10 @@ def run_self_tests() -> int:
             ("neg_compose_cancelled", run_case("pull_request", ["detect=success", "governance=success", "compose=cancelled"]), "job 'compose' ended with 'cancelled'"),
             ("neg_pr_lint_failure", run_case("pull_request", ["detect=success", "governance=success", "workflow_lint=failure"]), "job 'workflow_lint' ended with 'failure'"),
             ("neg_pr_python_quality_failure", run_case("pull_request", ["detect=success", "governance=success", "python_quality=failure"]), "job 'python_quality' ended with 'failure'"),
+            ("neg_pr_sdk_compat_failure", run_case("pull_request", [*required, "rust=success", "sdk_compat=failure"]), "job 'sdk_compat' ended with 'failure'"),
             ("neg_push_compose_skipped", run_case("push", ["detect=success", "governance=success", "compose=skipped"]), "active job 'compose' cannot be skipped on push"),
+            ("neg_push_sdk_compat_skipped", run_case("push", [*required, "rust=success", "sdk_compat=skipped"]), "active job 'sdk_compat' cannot be skipped on push"),
+            ("neg_merge_group_sdk_compat_skipped", run_case("merge_group", [*required, "rust=success", "sdk_compat=skipped"]), "active job 'sdk_compat' cannot be skipped on merge_group"),
             ("neg_push_python_quality_skipped", run_case("push", ["detect=success", "governance=success", "workflow_lint=success", "python_quality=skipped", "windows_verify=success", "compose=success"]), "active job 'python_quality' cannot be skipped on push"),
             ("neg_push_windows_skipped", run_case("push", ["detect=success", "governance=success", "workflow_lint=success", "windows_verify=skipped", "compose=success"]), "active job 'windows_verify' cannot be skipped on push"),
             ("neg_merge_group_lint_skipped", run_case("merge_group", ["detect=success", "governance=success", "workflow_lint=skipped", "windows_verify=success", "compose=success"]), "active job 'workflow_lint' cannot be skipped on merge_group"),

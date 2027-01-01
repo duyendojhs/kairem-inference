@@ -61,7 +61,7 @@
     },
     {
       "id": "wrk-py-oracle", "tier": "inherit", "lead": "lead-core-data",
-      "paths": ["ml/**", "benchmarks/**"]
+      "paths": ["ml/**", "benchmarks/**", "tests/sdk/**"]
     },
     {
       "id": "wrk-web-fe", "tier": "inherit", "lead": "lead-app-ops",

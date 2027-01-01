@@ -117,6 +117,7 @@ class OfficialSdkCompatibilityTest(unittest.TestCase):
         )
         text = []
         finish_reasons = []
+        usages = []
         for chunk in stream:
             if chunk.choices:
                 choice = chunk.choices[0]
@@ -124,8 +125,23 @@ class OfficialSdkCompatibilityTest(unittest.TestCase):
                     text.append(choice.delta.content)
                 if choice.finish_reason:
                     finish_reasons.append(choice.finish_reason)
+            if chunk.usage is not None:
+                cached = (
+                    chunk.usage.prompt_tokens_details.cached_tokens
+                    if chunk.usage.prompt_tokens_details is not None
+                    else None
+                )
+                usages.append(
+                    (
+                        chunk.usage.prompt_tokens,
+                        chunk.usage.completion_tokens,
+                        chunk.usage.total_tokens,
+                        cached,
+                    )
+                )
         self.assertEqual("".join(text), "Hello SDK 🌊")
         self.assertEqual(finish_reasons, ["stop"])
+        self.assertEqual(usages, [(9, 2, 11, 4)])
 
     def test_anthropic_sdk_consumes_translated_openai_stream(self) -> None:
         self.assertTrue(ADAPTER.is_file(), f"build sdk_wire example first: {ADAPTER}")

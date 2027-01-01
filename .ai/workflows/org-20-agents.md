@@ -22,7 +22,7 @@ All path globs mirror `.ai/ownership.json` and `docs/02-architecture/architectur
 | 3 | `wrk-adr` | `inherit` | `lead-spec-sec` | `docs/adr/**`, `docs/traceability.md`, `docs/HANDOFF.md` |
 | 4 | `wrk-rust-core` | `inherit` | `lead-core-data` | `rust/crates/kairem-ir/**`, `rust/crates/kairem-sse/**`, `rust/crates/kairem-security/**`, `rust/crates/kairem-profiles/**`, `rust/crates/kairem-registry/**`, `rust/crates/kairem-storage/**`, `rust/crates/kairem-router/**`, `rust/migrations/**`, `rust/tests/invariants/**`, `rust/examples/**`, `rust/fuzz/**` |
 | 5 | `wrk-rust-net` | `inherit` | `lead-core-data` | `rust/crates/kairem-proto-openai/**`, `rust/crates/kairem-proto-anthropic/**`, `rust/crates/kairem-proto-gemini/**`, `rust/crates/kairem-proto-ollama/**`, `rust/crates/kairem-gateway/**`, `rust/crates/kairem-node/**` |
-| 6 | `wrk-py-oracle` | `inherit` | `lead-core-data` | `ml/**`, `benchmarks/**` |
+| 6 | `wrk-py-oracle` | `inherit` | `lead-core-data` | `ml/**`, `benchmarks/**`, `tests/sdk/**` |
 | 7 | `wrk-web-fe` | `inherit` | `lead-app-ops` | `frontend/**` |
 | 8 | `wrk-infra` | `flash` | `lead-app-ops` | `compose.yml`, `compose.prod.yml`, `infra/**`, `scripts/ci/verify_compose_env.py` |
 | 9 | `wrk-metatest` | `inherit` | `lead-app-ops` | `docs/04-quality/**`, `.githooks/**`, `scripts/verify.sh`, `scripts/verify.ps1`, `scripts/ci/run_checks.py`, `scripts/ci/check_governance.py`, `scripts/ci/check_invariants.py`, `scripts/ci/check_action_shas.py`, `scripts/ci/check_single_owner.py`, `scripts/ci/check_no_skips.py`, `scripts/ci/check_path_ownership.py`, `scripts/ci/check_docs_consistency.py`, `scripts/ci/check_mutations.py`, `scripts/ci/check_pr_hygiene.py`, `scripts/ci/check_rust_boundaries.py` |

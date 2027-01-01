@@ -1,4 +1,7 @@
 //! Offline adapter used by the official SDK compatibility tests.
+
+#![forbid(unsafe_code)]
+
 use kairem_gateway::pipeline::{GatewayRoute, StreamTranslator};
 use kairem_ir::Dialect;
 use std::io::{self, Read, Write};
