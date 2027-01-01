@@ -6,14 +6,10 @@ mod decoder;
 
 pub use decoder::{SseDecoder, SseError, SseEvent, encode_sse_event, encode_sse_event_into};
 
-#[inline]
-pub(crate) fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
-    #[cfg(not(kani))]
-    {
-        memchr::memchr(needle, haystack)
-    }
-    #[cfg(kani)]
-    {
+#[cfg(kani)]
+mod kani_scan {
+    #[inline]
+    pub(crate) fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
         let mut i = 0;
         while i < haystack.len() {
             if haystack[i] == needle {
@@ -23,16 +19,9 @@ pub(crate) fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
         }
         None
     }
-}
 
-#[inline]
-pub(crate) fn find_byte2(needle1: u8, needle2: u8, haystack: &[u8]) -> Option<usize> {
-    #[cfg(not(kani))]
-    {
-        memchr::memchr2(needle1, needle2, haystack)
-    }
-    #[cfg(kani)]
-    {
+    #[inline]
+    pub(crate) fn find_byte2(needle1: u8, needle2: u8, haystack: &[u8]) -> Option<usize> {
         let mut i = 0;
         while i < haystack.len() {
             let b = haystack[i];
@@ -44,6 +33,24 @@ pub(crate) fn find_byte2(needle1: u8, needle2: u8, haystack: &[u8]) -> Option<us
         None
     }
 }
+
+#[cfg(not(kani))]
+#[inline]
+pub(crate) fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
+    memchr::memchr(needle, haystack)
+}
+
+#[cfg(kani)]
+pub(crate) use kani_scan::find_byte;
+
+#[cfg(not(kani))]
+#[inline]
+pub(crate) fn find_byte2(needle1: u8, needle2: u8, haystack: &[u8]) -> Option<usize> {
+    memchr::memchr2(needle1, needle2, haystack)
+}
+
+#[cfg(kani)]
+pub(crate) use kani_scan::find_byte2;
 
 /// Zero-retention, allocation-free SSE wire-frame boundary observer (ADR-002, I-01, I-07).
 ///

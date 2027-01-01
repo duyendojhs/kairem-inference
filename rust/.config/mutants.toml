@@ -1,0 +1,6 @@
+# Exclude verification-only modules compiled exclusively under `#[cfg(kani)]`
+# (not built during `cargo test`, so AST-level mutations there are unobservable).
+exclude_re = [
+    "kani_proofs::",
+    "kani_scan::",
+]

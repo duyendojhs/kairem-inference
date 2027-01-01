@@ -2,14 +2,10 @@
 use kairem_ir::Dialect;
 use kairem_sse::{FrameTap, SseDecoder, SseError, SseEvent};
 
-#[inline]
-fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
-    #[cfg(not(kani))]
-    {
-        memchr::memchr(needle, haystack)
-    }
-    #[cfg(kani)]
-    {
+#[cfg(kani)]
+mod kani_scan {
+    #[inline]
+    pub(crate) fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
         let mut i = 0;
         while i < haystack.len() {
             if haystack[i] == needle {
@@ -20,6 +16,15 @@ fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
         None
     }
 }
+
+#[cfg(not(kani))]
+#[inline]
+fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
+    memchr::memchr(needle, haystack)
+}
+
+#[cfg(kani)]
+use kani_scan::find_byte;
 
 pub(crate) enum WireTap {
     Sse(FrameTap),
