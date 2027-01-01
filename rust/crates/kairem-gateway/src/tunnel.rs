@@ -14,6 +14,7 @@ use http::{Response, StatusCode};
 use kairem_ir::Dialect;
 use kairem_ir::tunnel::{
     LocalModelSpec, MAX_ERROR_MESSAGE_LEN, MAX_TUNNEL_FRAME_BYTES, TunnelFrame, TunnelFrameError,
+    verify_payload_model,
 };
 use kairem_router::{PrefixAffinityKey, affinity_score, prefix_fingerprint};
 use kairem_security::Uuid;
@@ -37,6 +38,8 @@ use crate::abort::{AbortHandle, AbortSignal, abort_channel};
 use crate::pipeline::{GatewayRoute, ProtocolError, StreamTranslator, translate_request};
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_STREAM_TOTAL_TIMEOUT_MS: u64 = 240_000;
 const EXPIRY_CHECK_CAP_MS: u64 = 50;
 const OUTBOUND_DATA_QUEUE_CAPACITY: usize = 64;
 const PRIORITY_CONTROL_QUEUE_CAPACITY: usize = 256;
@@ -52,8 +55,10 @@ pub enum TunnelHubError {
     InvalidTlsConfig,
     Unauthorized,
     ModelNotFound,
+    ModelMismatch,
     UnsupportedDialect,
     NodeDisconnected,
+    StreamTimeout,
     StreamFailed { status: u16, message: String },
     Protocol(ProtocolError),
     PayloadTooLarge,
@@ -67,8 +72,10 @@ impl fmt::Debug for TunnelHubError {
             Self::InvalidTlsConfig => f.write_str("InvalidTlsConfig"),
             Self::Unauthorized => f.write_str("Unauthorized"),
             Self::ModelNotFound => f.write_str("ModelNotFound"),
+            Self::ModelMismatch => f.write_str("ModelMismatch"),
             Self::UnsupportedDialect => f.write_str("UnsupportedDialect"),
             Self::NodeDisconnected => f.write_str("NodeDisconnected"),
+            Self::StreamTimeout => f.write_str("StreamTimeout"),
             Self::StreamFailed { status, .. } => f
                 .debug_struct("StreamFailed")
                 .field("status", status)
@@ -88,8 +95,10 @@ impl fmt::Display for TunnelHubError {
             Self::InvalidTlsConfig => f.write_str("invalid mTLS server configuration"),
             Self::Unauthorized => f.write_str("unauthorized"),
             Self::ModelNotFound => f.write_str("requested model is not available for tenant"),
+            Self::ModelMismatch => f.write_str("payload model does not match target model"),
             Self::UnsupportedDialect => f.write_str("unsupported local node backend dialect"),
             Self::NodeDisconnected => f.write_str("local node tunnel session disconnected"),
+            Self::StreamTimeout => f.write_str("local node inference stream timed out"),
             Self::StreamFailed { status, .. } => {
                 write!(f, "local node stream failed with status {status}")
             }
@@ -422,6 +431,8 @@ pub struct NodeTunnelHub {
     affinity_key: PrefixAffinityKey,
     heartbeat_interval_ms: u64,
     idle_timeout_ms: Option<u64>,
+    stream_idle_timeout_ms: u64,
+    stream_total_timeout_ms: u64,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     next_generation: Arc<AtomicU64>,
     next_request_id: Arc<AtomicU64>,
@@ -434,6 +445,8 @@ impl fmt::Debug for NodeTunnelHub {
             .field("active_sessions", &active_sessions)
             .field("heartbeat_interval_ms", &self.heartbeat_interval_ms)
             .field("idle_timeout_ms", &self.effective_idle_timeout_ms())
+            .field("stream_idle_timeout_ms", &self.stream_idle_timeout_ms)
+            .field("stream_total_timeout_ms", &self.stream_total_timeout_ms)
             .field("affinity_key", &self.affinity_key)
             .finish()
     }
@@ -449,6 +462,8 @@ impl NodeTunnelHub {
             affinity_key,
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
             idle_timeout_ms: None,
+            stream_idle_timeout_ms: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+            stream_total_timeout_ms: DEFAULT_STREAM_TOTAL_TIMEOUT_MS,
             clock: Arc::new(default_clock_ms),
             next_generation: Arc::new(AtomicU64::new(0)),
             next_request_id: Arc::new(AtomicU64::new(0)),
@@ -476,6 +491,20 @@ impl NodeTunnelHub {
     #[must_use]
     pub fn with_idle_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.idle_timeout_ms = Some(timeout_ms.max(1));
+        self
+    }
+
+    /// Overrides the per-stream chunk idle timeout in milliseconds (clamped to `>= 1`).
+    #[must_use]
+    pub fn with_stream_idle_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.stream_idle_timeout_ms = timeout_ms.max(1);
+        self
+    }
+
+    /// Overrides the total wall-clock timeout per stream in milliseconds (clamped to `>= 1`).
+    #[must_use]
+    pub fn with_stream_total_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.stream_total_timeout_ms = timeout_ms.max(1);
         self
     }
 
@@ -712,7 +741,7 @@ impl NodeTunnelHub {
         }
 
         let outbound_payload = if ingress_dialect == target_dialect {
-            // Lossless fast-path: pass payload untouched without JSON parsing (I-05).
+            // Lossless fast-path: pass payload untouched without JSON DOM parsing (I-05).
             payload
         } else {
             let route = GatewayRoute::direct(ingress_dialect, target_dialect);
@@ -720,6 +749,12 @@ impl NodeTunnelHub {
                 .map_err(TunnelHubError::Protocol)?
                 .into_owned()
         };
+
+        if outbound_payload.len() > MAX_TUNNEL_FRAME_BYTES {
+            return Err(TunnelHubError::PayloadTooLarge);
+        }
+        verify_payload_model(&outbound_payload, model_id)
+            .map_err(|_| TunnelHubError::ModelMismatch)?;
 
         let seq = self.next_request_id.fetch_add(1, Ordering::Relaxed) + 1;
         let request_id = format!("req-{}-{seq}", session.generation);
@@ -781,11 +816,24 @@ impl NodeTunnelHub {
         let bridge_guard = Arc::clone(&cancel_guard);
         let mut caller_abort = abort_signal;
         let response_route = GatewayRoute::direct(target_dialect, ingress_dialect);
+        let stream_idle_timeout = Duration::from_millis(self.stream_idle_timeout_ms);
+        let stream_total_timeout = Duration::from_millis(self.stream_total_timeout_ms);
         tokio::spawn(async move {
             let mut translator = StreamTranslator::new(response_route);
+            let now = tokio::time::Instant::now();
+            let total_deadline = now
+                .checked_add(stream_total_timeout)
+                .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 3600));
+            let mut idle_deadline = now
+                .checked_add(stream_idle_timeout)
+                .unwrap_or(total_deadline)
+                .min(total_deadline);
 
             // Phase 1: Drain all buffered chunks before observing the out-of-band terminal event.
             loop {
+                let step_deadline = idle_deadline.min(total_deadline);
+                let step_sleep = tokio::time::sleep_until(step_deadline);
+                tokio::pin!(step_sleep);
                 let next_chunk = tokio::select! {
                     biased;
                     () = caller_abort.cancelled() => {
@@ -794,6 +842,16 @@ impl NodeTunnelHub {
                     }
                     () = local_abort_signal.cancelled() => {
                         bridge_guard.cancel_if_active();
+                        return;
+                    }
+                    () = &mut step_sleep => {
+                        bridge_guard.cancel_if_active();
+                        tokio::select! {
+                            biased;
+                            () = caller_abort.cancelled() => {}
+                            () = local_abort_signal.cancelled() => {}
+                            _ = out_tx.send(Err(TunnelHubError::StreamTimeout)) => {}
+                        }
                         return;
                     }
                     chunk = chunk_rx.recv() => chunk,
@@ -828,6 +886,13 @@ impl NodeTunnelHub {
                     }
                 };
 
+                idle_deadline = tokio::time::Instant::now()
+                    .checked_add(stream_idle_timeout)
+                    .unwrap_or(total_deadline)
+                    .min(total_deadline);
+
+                let send_sleep = tokio::time::sleep_until(idle_deadline.min(total_deadline));
+                tokio::pin!(send_sleep);
                 let sent = tokio::select! {
                     biased;
                     () = caller_abort.cancelled() => {
@@ -836,6 +901,11 @@ impl NodeTunnelHub {
                     }
                     () = local_abort_signal.cancelled() => {
                         bridge_guard.cancel_if_active();
+                        return;
+                    }
+                    () = &mut send_sleep => {
+                        bridge_guard.cancel_if_active();
+                        let _ = out_tx.try_send(Err(TunnelHubError::StreamTimeout));
                         return;
                     }
                     res = out_tx.send(translated) => res,
@@ -847,6 +917,8 @@ impl NodeTunnelHub {
             }
 
             // Phase 2: All chunks drained; handle the out-of-band terminal event reliably.
+            let step_sleep = tokio::time::sleep_until(idle_deadline.min(total_deadline));
+            tokio::pin!(step_sleep);
             let terminal = tokio::select! {
                 biased;
                 () = caller_abort.cancelled() => {
@@ -855,6 +927,16 @@ impl NodeTunnelHub {
                 }
                 () = local_abort_signal.cancelled() => {
                     bridge_guard.cancel_if_active();
+                    return;
+                }
+                () = &mut step_sleep => {
+                    bridge_guard.cancel_if_active();
+                    tokio::select! {
+                        biased;
+                        () = caller_abort.cancelled() => {}
+                        () = local_abort_signal.cancelled() => {}
+                        _ = out_tx.send(Err(TunnelHubError::StreamTimeout)) => {}
+                    }
                     return;
                 }
                 res = terminal_rx => res.unwrap_or(NodeTerminalEvent::Disconnected),

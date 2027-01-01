@@ -365,9 +365,10 @@ async fn mtls_handshake_register_heartbeat_fast_path_and_cross_dialect_streaming
     );
 
     // 3. Same-dialect fast-path streaming (OpenAI ingress -> OpenAI-compatible local node):
-    //    Send deliberately non-JSON vendor bytes to prove ZERO DOM parsing / byte-exact passthrough (I-05).
+    //    Send valid JSON with unknown vendor fields, non-canonical whitespace, and exact float
+    //    formatting (`1.0000`) to prove ZERO DOM re-serialization / byte-exact passthrough (I-05).
     let raw_vendor_req =
-        b"\xff{not-json;\"x_vendor_cache\":{\"ephemeral\":true},\"model\":\"local/openai-vllm:8b\"}"
+        br#"{"x_vendor_cache":{"ephemeral":true},"temperature":1.0000,   "model":"local/openai-vllm:8b","x_raw_order":[1,  2,   3]}"#
             .to_vec();
     let raw_vendor_chunk = b"data: {raw-vendor-bytes \xff}\n\n".to_vec();
 
@@ -908,7 +909,7 @@ async fn prefix_affinity_consistently_selects_same_node_among_two_tenant_nodes()
                 tenant_a,
                 "local/shared-model:14b",
                 Dialect::Ollama,
-                b"{}".to_vec(),
+                br#"{"model":"local/shared-model:14b"}"#.to_vec(),
                 Some(prefix),
                 asig,
             )
@@ -932,7 +933,7 @@ async fn prefix_affinity_consistently_selects_same_node_among_two_tenant_nodes()
                 tenant_a,
                 "local/shared-model:14b",
                 Dialect::Ollama,
-                b"{}".to_vec(),
+                br#"{"model":"local/shared-model:14b"}"#.to_vec(),
                 Some(p.as_bytes()),
                 asig,
             )
@@ -1004,7 +1005,7 @@ async fn instant_revoke_node_sends_revoke_closes_session_fails_inflight_and_bloc
             tenant_a,
             "local/revokable:8b",
             Dialect::Ollama,
-            b"{}".to_vec(),
+            br#"{"model":"local/revokable:8b"}"#.to_vec(),
             None,
             asig,
         )
@@ -1111,7 +1112,7 @@ async fn drop_and_abort_deliver_stream_cancel_under_50ms_i08() {
             tenant_a,
             "local/fast-abort:8b",
             Dialect::OpenAi,
-            b"{}".to_vec(),
+            br#"{"model":"local/fast-abort:8b"}"#.to_vec(),
             None,
             asig1,
         )
@@ -1160,7 +1161,7 @@ async fn drop_and_abort_deliver_stream_cancel_under_50ms_i08() {
             tenant_a,
             "local/fast-abort:8b",
             Dialect::OpenAi,
-            b"{}".to_vec(),
+            br#"{"model":"local/fast-abort:8b"}"#.to_vec(),
             None,
             asig2,
         )
@@ -1331,7 +1332,7 @@ async fn error_redaction_tls_validation_and_reconnect_aba_safety() {
             tenant_a,
             "local/new:7b",
             Dialect::Ollama,
-            b"{}".to_vec(),
+            br#"{"model":"local/new:7b"}"#.to_vec(),
             None,
             asig_err,
         )
@@ -1418,7 +1419,7 @@ async fn backpressure_burst_at_exact_capacity_delivers_all_chunks_and_clean_stre
             tenant_a,
             "local/burst:8b",
             Dialect::OpenAi,
-            b"{}".to_vec(),
+            br#"{"model":"local/burst:8b"}"#.to_vec(),
             None,
             asig1,
         )
@@ -1471,7 +1472,7 @@ async fn backpressure_burst_at_exact_capacity_delivers_all_chunks_and_clean_stre
             tenant_a,
             "local/burst:8b",
             Dialect::OpenAi,
-            b"{}".to_vec(),
+            br#"{"model":"local/burst:8b"}"#.to_vec(),
             None,
             asig2,
         )
@@ -1616,7 +1617,7 @@ async fn hub_bidirectional_heartbeat_keeps_idle_session_alive_past_idle_timeout(
             tenant_a,
             "local/hb-alive:8b",
             Dialect::OpenAi,
-            b"{}".to_vec(),
+            br#"{"model":"local/hb-alive:8b"}"#.to_vec(),
             None,
             asig,
         )
@@ -1698,7 +1699,7 @@ async fn half_open_silent_node_is_evicted_after_idle_timeout_and_fails_inflight_
             tenant_a,
             "local/half-open:8b",
             Dialect::OpenAi,
-            b"{}".to_vec(),
+            br#"{"model":"local/half-open:8b"}"#.to_vec(),
             None,
             asig,
         )
@@ -1779,7 +1780,7 @@ async fn active_session_credential_expiry_emits_revoke_closes_session_and_reject
             tenant_a,
             "local/expiring:8b",
             Dialect::OpenAi,
-            b"{}".to_vec(),
+            br#"{"model":"local/expiring:8b"}"#.to_vec(),
             None,
             asig1,
         )
@@ -1901,5 +1902,361 @@ async fn oversized_stream_open_payload_returns_payload_too_large() {
     assert_eq!(
         format!("{err}"),
         "tunnel frame payload exceeds maximum wire size"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_rejects_model_mismatch_and_duplicate_key_smuggling_before_opening_stream() {
+    let pki = TestPki::generate();
+    let cert_a = pki.issue_client("node-model-auth");
+    let tenant_a = uuid(0xA1);
+    let node_a = uuid(0x9005);
+
+    let mut auth = make_node_auth();
+    register_node_cred(
+        &mut auth,
+        "ntok_model_auth",
+        node_a,
+        tenant_a,
+        &cert_a,
+        BASE_NOW_MS - 1_000,
+        BASE_NOW_MS + TOKEN_TTL_MS,
+        vec![String::from("local/allowed:8b")],
+    );
+    let hub = NodeTunnelHub::new(
+        Arc::new(RwLock::new(auth)),
+        PrefixAffinityKey::new([0xC5; 32]),
+    )
+    .with_clock(Arc::new(|| BASE_NOW_MS));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let accept_task = spawn_single_accept(listener, pki.acceptor(), hub.clone());
+
+    let mut ws = connect_ws_client(addr, &pki, &cert_a, Some("Bearer ntok_model_auth"), &[])
+        .await
+        .expect("connect");
+    accept_task.await.expect("join").expect("accepted");
+
+    send_frame(
+        &mut ws,
+        &TunnelFrame::RegisterModels {
+            models: vec![ollama_spec("local/allowed:8b")],
+        },
+    )
+    .await;
+    assert!(matches!(recv_frame(&mut ws).await, TunnelFrame::Ack { .. }));
+
+    // Same-dialect fast-path rejections (mismatch, duplicate-key smuggling, missing, non-JSON).
+    let bad_fast_path: [&[u8]; 6] = [
+        br#"{"model":"local/secret:70b","stream":true}"#,
+        br#"{"model":"local/allowed:8b","model":"local/secret:70b"}"#,
+        br#"{"model":"local/allowed:8b","model":"local/allowed:8b"}"#,
+        br#"{"messages":[{"role":"user","content":"hi"}]}"#,
+        br#"{"model":""}"#,
+        b"{not-json",
+    ];
+    for payload in bad_fast_path {
+        let (_ah, asig) = abort_channel();
+        let err = hub
+            .dispatch_stream(
+                tenant_a,
+                "local/allowed:8b",
+                Dialect::Ollama,
+                payload.to_vec(),
+                None,
+                asig,
+            )
+            .await
+            .expect_err("must reject mismatched/smuggled payload model");
+        assert_eq!(err, TunnelHubError::ModelMismatch);
+        assert_eq!(format!("{err:?}"), "ModelMismatch");
+        assert!(!format!("{err}").contains("local/secret:70b"));
+    }
+
+    // Cross-dialect translation (Anthropic -> Ollama) with mismatched payload model.
+    let bad_anthropic = br#"{
+        "model": "local/secret:70b",
+        "max_tokens": 64,
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    }"#;
+    let (_ah, asig) = abort_channel();
+    let err_x = hub
+        .dispatch_stream(
+            tenant_a,
+            "local/allowed:8b",
+            Dialect::Anthropic,
+            bad_anthropic.to_vec(),
+            None,
+            asig,
+        )
+        .await
+        .expect_err("cross-dialect mismatched model must be rejected");
+    assert_eq!(err_x, TunnelHubError::ModelMismatch);
+
+    // Prove ZERO StreamOpen frames were sent to the node by checking the next frame is HeartbeatAck.
+    send_frame(
+        &mut ws,
+        &TunnelFrame::Heartbeat {
+            seq: 77,
+            timestamp_ms: BASE_NOW_MS,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_frame(&mut ws).await,
+        TunnelFrame::HeartbeatAck { seq: 77 }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hub_stream_idle_and_total_timeouts_cancel_node_and_yield_stream_timeout() {
+    let pki = TestPki::generate();
+    let cert_a = pki.issue_client("node-stream-timeout");
+    let tenant_a = uuid(0xA1);
+    let node_a = uuid(0x9006);
+
+    let mut auth = make_node_auth();
+    register_node_cred(
+        &mut auth,
+        "ntok_stream_timeout",
+        node_a,
+        tenant_a,
+        &cert_a,
+        BASE_NOW_MS - 1_000,
+        BASE_NOW_MS + TOKEN_TTL_MS,
+        Vec::new(),
+    );
+    let hub = NodeTunnelHub::new(
+        Arc::new(RwLock::new(auth)),
+        PrefixAffinityKey::new([0xC6; 32]),
+    )
+    .with_clock(Arc::new(|| BASE_NOW_MS))
+    .with_stream_idle_timeout_ms(80)
+    .with_stream_total_timeout_ms(180);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let accept_task = spawn_single_accept(listener, pki.acceptor(), hub.clone());
+
+    let mut ws = connect_ws_client(addr, &pki, &cert_a, Some("Bearer ntok_stream_timeout"), &[])
+        .await
+        .expect("connect");
+    accept_task.await.expect("join").expect("accepted");
+
+    send_frame(
+        &mut ws,
+        &TunnelFrame::RegisterModels {
+            models: vec![openai_spec("local/timeout:8b")],
+        },
+    )
+    .await;
+    assert!(matches!(recv_frame(&mut ws).await, TunnelFrame::Ack { .. }));
+
+    // Case 1: Idle timeout after first chunk -> yields StreamTimeout and sends StreamCancel to node.
+    let (_ah1, asig1) = abort_channel();
+    let mut handle1 = hub
+        .dispatch_stream(
+            tenant_a,
+            "local/timeout:8b",
+            Dialect::OpenAi,
+            br#"{"model":"local/timeout:8b"}"#.to_vec(),
+            None,
+            asig1,
+        )
+        .await
+        .expect("open idle timeout stream");
+    let req_id_1 = handle1.request_id().to_owned();
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        TunnelFrame::StreamOpen { .. }
+    ));
+
+    send_frame(
+        &mut ws,
+        &TunnelFrame::StreamChunk {
+            request_id: req_id_1.clone(),
+            chunk: b"data: {\"tok\":1}\n\n".to_vec(),
+        },
+    )
+    .await;
+    assert_eq!(
+        handle1.next_chunk().await,
+        Some(Ok(b"data: {\"tok\":1}\n\n".to_vec()))
+    );
+
+    // Stay silent past stream_idle_timeout_ms (80ms).
+    let err1 = tokio::time::timeout(Duration::from_secs(2), handle1.next_chunk())
+        .await
+        .expect("idle timeout result")
+        .expect("stream item")
+        .expect_err("expected StreamTimeout");
+    assert_eq!(err1, TunnelHubError::StreamTimeout);
+    assert_eq!(format!("{err1:?}"), "StreamTimeout");
+    assert_eq!(format!("{err1}"), "local node inference stream timed out");
+
+    assert_eq!(
+        recv_frame(&mut ws).await,
+        TunnelFrame::StreamCancel {
+            request_id: req_id_1
+        }
+    );
+
+    // Case 2: Total stream timeout fires even while node continuously trickles chunks < idle_timeout.
+    let (_ah2, asig2) = abort_channel();
+    let mut handle2 = hub
+        .dispatch_stream(
+            tenant_a,
+            "local/timeout:8b",
+            Dialect::OpenAi,
+            br#"{"model":"local/timeout:8b"}"#.to_vec(),
+            None,
+            asig2,
+        )
+        .await
+        .expect("open total timeout stream");
+    let req_id_2 = handle2.request_id().to_owned();
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        TunnelFrame::StreamOpen { .. }
+    ));
+
+    let trickler_req_id = req_id_2.clone();
+    let node_task = tokio::spawn(async move {
+        let mut saw_cancel = false;
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        for _ in 0..30 {
+            tokio::select! {
+                _ = tick.tick() => {
+                    send_frame(
+                        &mut ws,
+                        &TunnelFrame::StreamChunk {
+                            request_id: trickler_req_id.clone(),
+                            chunk: b"data: {\"tok\":0}\n\n".to_vec(),
+                        },
+                    ).await;
+                }
+                msg = ws.next() => {
+                    if let Some(Ok(Message::Binary(bytes))) = msg
+                        && let Ok(TunnelFrame::StreamCancel { request_id }) = TunnelFrame::decode_bytes(bytes.as_slice())
+                        && request_id == trickler_req_id
+                    {
+                        saw_cancel = true;
+                        break;
+                    }
+                }
+            }
+        }
+        (ws, saw_cancel)
+    });
+
+    let mut saw_timeout = false;
+    while let Some(res) = tokio::time::timeout(Duration::from_secs(2), handle2.next_chunk())
+        .await
+        .expect("total timeout stream item")
+    {
+        match res {
+            Ok(_) => {}
+            Err(TunnelHubError::StreamTimeout) => {
+                saw_timeout = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert!(saw_timeout, "expected StreamTimeout on total deadline");
+    let (mut ws, saw_cancel) = node_task.await.expect("node task join");
+    assert!(
+        saw_cancel,
+        "node must receive StreamCancel on total timeout"
+    );
+
+    // Verify session stays healthy and active_streams slot was cleaned up.
+    let (_ah3, asig3) = abort_channel();
+    let mut handle3 = hub
+        .dispatch_stream(
+            tenant_a,
+            "local/timeout:8b",
+            Dialect::OpenAi,
+            br#"{"model":"local/timeout:8b"}"#.to_vec(),
+            None,
+            asig3,
+        )
+        .await
+        .expect("follow-up stream after timeouts");
+    let req_id_3 = handle3.request_id().to_owned();
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        TunnelFrame::StreamOpen { .. }
+    ));
+    send_frame(
+        &mut ws,
+        &TunnelFrame::StreamChunk {
+            request_id: req_id_3.clone(),
+            chunk: b"data: [DONE]\n\n".to_vec(),
+        },
+    )
+    .await;
+    send_frame(
+        &mut ws,
+        &TunnelFrame::StreamEnd {
+            request_id: req_id_3,
+            usage: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        handle3.next_chunk().await,
+        Some(Ok(b"data: [DONE]\n\n".to_vec()))
+    );
+    assert!(handle3.next_chunk().await.is_none());
+
+    // Case 3: Stalled client (never polls next_chunk while out_tx fills to 64/64) still fires
+    // deadline and delivers prioritized StreamCancel to the node without hanging.
+    let (_ah4, asig4) = abort_channel();
+    let _stalled_handle = hub
+        .dispatch_stream(
+            tenant_a,
+            "local/timeout:8b",
+            Dialect::OpenAi,
+            br#"{"model":"local/timeout:8b"}"#.to_vec(),
+            None,
+            asig4,
+        )
+        .await
+        .expect("open stalled-client stream");
+    let req_id_4 = _stalled_handle.request_id().to_owned();
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        TunnelFrame::StreamOpen { .. }
+    ));
+    for _ in 0..70 {
+        send_frame(
+            &mut ws,
+            &TunnelFrame::StreamChunk {
+                request_id: req_id_4.clone(),
+                chunk: b"data: {\"tok\":9}\n\n".to_vec(),
+            },
+        )
+        .await;
+    }
+    let cancel_frame = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match recv_frame(&mut ws).await {
+                TunnelFrame::Heartbeat { seq, .. } => {
+                    send_frame(&mut ws, &TunnelFrame::HeartbeatAck { seq }).await;
+                }
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("stalled client must still trigger StreamCancel on timeout");
+    assert_eq!(
+        cancel_frame,
+        TunnelFrame::StreamCancel {
+            request_id: req_id_4
+        }
     );
 }

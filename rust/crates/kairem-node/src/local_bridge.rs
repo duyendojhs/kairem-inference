@@ -1,14 +1,17 @@
 //! Outbound loopback HTTP/1.1 streaming bridge to local Ollama and OpenAI-compatible runtimes (`I-01`, `I-08`, `I-11`).
 
 use std::fmt;
+use std::future::Future;
+use std::time::Duration;
 
 use kairem_ir::Dialect;
 use kairem_ir::tunnel::LocalBackendKind;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
-use crate::config::LocalBackendConfig;
+use crate::config::{LocalBackendConfig, LocalBridgeTimeouts};
 
 /// Maximum permitted HTTP response header size from a local inference engine (16 KiB).
 pub const MAX_RESPONSE_HEADER_BYTES: usize = 16_384;
@@ -31,6 +34,7 @@ pub enum LocalBridgeError {
     HeaderTooLarge,
     UpstreamStatus(u16),
     InvalidChunkedEncoding,
+    Timeout,
     Io,
 }
 
@@ -40,6 +44,7 @@ impl LocalBridgeError {
     pub const fn http_status(&self) -> u16 {
         match self {
             Self::DialectMismatch => 400,
+            Self::Timeout => 504,
             Self::UpstreamStatus(status) if *status >= 400 && *status <= 599 => *status,
             Self::ConnectFailed
             | Self::WriteFailed
@@ -64,6 +69,7 @@ impl LocalBridgeError {
             Self::InvalidChunkedEncoding => {
                 "invalid chunked transfer encoding from local inference backend"
             }
+            Self::Timeout => "local backend timed out",
             Self::Io => "local inference backend transport error",
         }
     }
@@ -92,7 +98,8 @@ enum BodyFraming {
     CloseDelimited,
 }
 
-/// Streams a single inference request strictly outbound to a loopback local backend (`I-11`).
+/// Streams a single inference request strictly outbound to a loopback local backend (`I-11`)
+/// using [`LocalBridgeTimeouts::default`].
 ///
 /// Dropping this future immediately drops the underlying `TcpStream`, halting local generation
 /// within milliseconds (`I-08`).
@@ -102,18 +109,86 @@ pub async fn stream_local_inference(
     payload: &[u8],
     chunk_tx: mpsc::Sender<Vec<u8>>,
 ) -> Result<(), LocalBridgeError> {
+    stream_local_inference_with_timeouts(
+        backend,
+        target_dialect,
+        payload,
+        chunk_tx,
+        LocalBridgeTimeouts::default(),
+    )
+    .await
+}
+
+/// Streams a single inference request strictly outbound to a loopback local backend (`I-11`),
+/// enforcing connect, response-header, per-chunk idle, and total-stream deadlines.
+///
+/// Dropping this future immediately drops the underlying `TcpStream`, halting local generation
+/// within milliseconds (`I-08`).
+pub async fn stream_local_inference_with_timeouts(
+    backend: &LocalBackendConfig,
+    target_dialect: Dialect,
+    payload: &[u8],
+    chunk_tx: mpsc::Sender<Vec<u8>>,
+    timeouts: LocalBridgeTimeouts,
+) -> Result<(), LocalBridgeError> {
     if backend.backend().dialect() != target_dialect {
         return Err(LocalBridgeError::DialectMismatch);
     }
 
-    let stream = TcpStream::connect(backend.socket_addr())
-        .await
-        .map_err(|_| LocalBridgeError::ConnectFailed)?;
+    let now = Instant::now();
+    let total_deadline = add_millis(now, timeouts.total_stream_ms);
+    let connect_deadline = add_millis(now, timeouts.connect_ms).min(total_deadline);
+    let stream = with_deadline(connect_deadline, async {
+        TcpStream::connect(backend.socket_addr())
+            .await
+            .map_err(|_| LocalBridgeError::ConnectFailed)
+    })
+    .await?;
     let _ = stream.set_nodelay(true);
 
     let path = target_path(backend);
     let host_header = backend.host_header_value();
-    stream_over_io(stream, &host_header, &path, payload, chunk_tx).await
+    stream_over_io_with_deadline(
+        stream,
+        &host_header,
+        &path,
+        payload,
+        chunk_tx,
+        timeouts,
+        total_deadline,
+    )
+    .await
+}
+
+fn add_millis(base: Instant, ms: u64) -> Instant {
+    base.checked_add(Duration::from_millis(ms))
+        .unwrap_or_else(|| base + Duration::from_secs(365 * 24 * 3600))
+}
+
+async fn with_deadline<F, T>(deadline: Instant, fut: F) -> Result<T, LocalBridgeError>
+where
+    F: Future<Output = Result<T, LocalBridgeError>>,
+{
+    if Instant::now() >= deadline {
+        return Err(LocalBridgeError::Timeout);
+    }
+    match tokio::time::timeout_at(deadline, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(LocalBridgeError::Timeout),
+    }
+}
+
+async fn read_with_timeout<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut [u8],
+    chunk_idle_ms: u64,
+    total_deadline: Instant,
+) -> Result<usize, LocalBridgeError> {
+    let deadline = add_millis(Instant::now(), chunk_idle_ms).min(total_deadline);
+    with_deadline(deadline, async {
+        stream.read(buf).await.map_err(|_| LocalBridgeError::Io)
+    })
+    .await
 }
 
 fn target_path(backend: &LocalBackendConfig) -> String {
@@ -125,12 +200,14 @@ fn target_path(backend: &LocalBackendConfig) -> String {
     }
 }
 
-async fn stream_over_io<S>(
+async fn stream_over_io_with_deadline<S>(
     mut stream: S,
     host_header: &str,
     path: &str,
     payload: &[u8],
     chunk_tx: mpsc::Sender<Vec<u8>>,
+    timeouts: LocalBridgeTimeouts,
+    total_deadline: Instant,
 ) -> Result<(), LocalBridgeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -140,28 +217,60 @@ where
         len = payload.len()
     );
 
-    stream
-        .write_all(request_head.as_bytes())
-        .await
-        .map_err(|_| LocalBridgeError::WriteFailed)?;
-    if !payload.is_empty() {
+    let headers_deadline =
+        add_millis(Instant::now(), timeouts.response_headers_ms).min(total_deadline);
+    let (framing, remainder) = with_deadline(headers_deadline, async {
         stream
-            .write_all(payload)
+            .write_all(request_head.as_bytes())
             .await
             .map_err(|_| LocalBridgeError::WriteFailed)?;
-    }
-    stream
-        .flush()
-        .await
-        .map_err(|_| LocalBridgeError::WriteFailed)?;
-
-    let (framing, remainder) = read_response_headers(&mut stream).await?;
-    match framing {
-        BodyFraming::Chunked => stream_chunked_body(&mut stream, remainder, &chunk_tx).await,
-        BodyFraming::ContentLength(total) => {
-            stream_fixed_body(&mut stream, remainder, total, &chunk_tx).await
+        if !payload.is_empty() {
+            stream
+                .write_all(payload)
+                .await
+                .map_err(|_| LocalBridgeError::WriteFailed)?;
         }
-        BodyFraming::CloseDelimited => stream_eof_body(&mut stream, remainder, &chunk_tx).await,
+        stream
+            .flush()
+            .await
+            .map_err(|_| LocalBridgeError::WriteFailed)?;
+
+        read_response_headers(&mut stream).await
+    })
+    .await?;
+
+    match framing {
+        BodyFraming::Chunked => {
+            stream_chunked_body(
+                &mut stream,
+                remainder,
+                &chunk_tx,
+                timeouts.chunk_idle_ms,
+                total_deadline,
+            )
+            .await
+        }
+        BodyFraming::ContentLength(total) => {
+            stream_fixed_body(
+                &mut stream,
+                remainder,
+                total,
+                &chunk_tx,
+                timeouts.chunk_idle_ms,
+                total_deadline,
+            )
+            .await
+        }
+        BodyFraming::CloseDelimited => {
+            stream_eof_body(
+                &mut stream,
+                remainder,
+                &chunk_tx,
+                timeouts.chunk_idle_ms,
+                total_deadline,
+            )
+            .await
+        }
     }
 }
 
@@ -268,36 +377,44 @@ fn parse_status_line(line: &str) -> Result<u16, LocalBridgeError> {
         .map_err(|_| LocalBridgeError::InvalidResponse)
 }
 
-async fn send_slices(chunk_tx: &mpsc::Sender<Vec<u8>>, data: &[u8]) -> bool {
+async fn send_slices(
+    chunk_tx: &mpsc::Sender<Vec<u8>>,
+    data: &[u8],
+    total_deadline: Instant,
+) -> Result<bool, LocalBridgeError> {
     for piece in data.chunks(MAX_BRIDGE_CHUNK_BYTES) {
         if piece.is_empty() {
             continue;
         }
-        if chunk_tx.send(piece.to_vec()).await.is_err() {
-            return false;
+        if Instant::now() >= total_deadline {
+            return Err(LocalBridgeError::Timeout);
+        }
+        match tokio::time::timeout_at(total_deadline, chunk_tx.send(piece.to_vec())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Ok(false),
+            Err(_) => return Err(LocalBridgeError::Timeout),
         }
     }
-    true
+    Ok(true)
 }
 
 async fn stream_eof_body<S: AsyncRead + Unpin>(
     stream: &mut S,
     initial: Vec<u8>,
     chunk_tx: &mpsc::Sender<Vec<u8>>,
+    chunk_idle_ms: u64,
+    total_deadline: Instant,
 ) -> Result<(), LocalBridgeError> {
-    if !initial.is_empty() && !send_slices(chunk_tx, &initial).await {
+    if !initial.is_empty() && !send_slices(chunk_tx, &initial, total_deadline).await? {
         return Ok(());
     }
     let mut buf = vec![0u8; MAX_BRIDGE_CHUNK_BYTES];
     loop {
-        let n = stream
-            .read(&mut buf)
-            .await
-            .map_err(|_| LocalBridgeError::Io)?;
+        let n = read_with_timeout(stream, &mut buf, chunk_idle_ms, total_deadline).await?;
         if n == 0 {
             return Ok(());
         }
-        if !send_slices(chunk_tx, &buf[..n]).await {
+        if !send_slices(chunk_tx, &buf[..n], total_deadline).await? {
             return Ok(());
         }
     }
@@ -308,12 +425,14 @@ async fn stream_fixed_body<S: AsyncRead + Unpin>(
     initial: Vec<u8>,
     mut remaining: u64,
     chunk_tx: &mpsc::Sender<Vec<u8>>,
+    chunk_idle_ms: u64,
+    total_deadline: Instant,
 ) -> Result<(), LocalBridgeError> {
     if !initial.is_empty() && remaining > 0 {
         let take = usize::try_from(remaining)
             .unwrap_or(usize::MAX)
             .min(initial.len());
-        if !send_slices(chunk_tx, &initial[..take]).await {
+        if !send_slices(chunk_tx, &initial[..take], total_deadline).await? {
             return Ok(());
         }
         remaining -= take as u64;
@@ -324,14 +443,12 @@ async fn stream_fixed_body<S: AsyncRead + Unpin>(
         let max_read = usize::try_from(remaining)
             .unwrap_or(MAX_BRIDGE_CHUNK_BYTES)
             .min(buf.len());
-        let n = stream
-            .read(&mut buf[..max_read])
-            .await
-            .map_err(|_| LocalBridgeError::Io)?;
+        let n =
+            read_with_timeout(stream, &mut buf[..max_read], chunk_idle_ms, total_deadline).await?;
         if n == 0 {
             return Err(LocalBridgeError::InvalidResponse);
         }
-        if !send_slices(chunk_tx, &buf[..n]).await {
+        if !send_slices(chunk_tx, &buf[..n], total_deadline).await? {
             return Ok(());
         }
         remaining -= n as u64;
@@ -343,6 +460,8 @@ async fn stream_chunked_body<S: AsyncRead + Unpin>(
     stream: &mut S,
     mut buf: Vec<u8>,
     chunk_tx: &mpsc::Sender<Vec<u8>>,
+    chunk_idle_ms: u64,
+    total_deadline: Instant,
 ) -> Result<(), LocalBridgeError> {
     let mut tmp = vec![0u8; 16_384];
 
@@ -358,10 +477,7 @@ async fn stream_chunked_body<S: AsyncRead + Unpin>(
             if buf.len() > MAX_CHUNK_LINE_BYTES {
                 return Err(LocalBridgeError::InvalidChunkedEncoding);
             }
-            let n = stream
-                .read(&mut tmp)
-                .await
-                .map_err(|_| LocalBridgeError::Io)?;
+            let n = read_with_timeout(stream, &mut tmp, chunk_idle_ms, total_deadline).await?;
             if n == 0 {
                 return Err(LocalBridgeError::InvalidChunkedEncoding);
             }
@@ -373,17 +489,14 @@ async fn stream_chunked_body<S: AsyncRead + Unpin>(
 
         if chunk_size == 0 {
             // Consume optional trailer section terminated by an empty CRLF line.
-            return consume_chunked_trailers(stream, &mut buf).await;
+            return consume_chunked_trailers(stream, &mut buf, chunk_idle_ms, total_deadline).await;
         }
 
         // 2. Stream `chunk_size` payload bytes immediately as they arrive.
         let mut remaining = chunk_size;
         while remaining > 0 {
             if buf.is_empty() {
-                let n = stream
-                    .read(&mut tmp)
-                    .await
-                    .map_err(|_| LocalBridgeError::Io)?;
+                let n = read_with_timeout(stream, &mut tmp, chunk_idle_ms, total_deadline).await?;
                 if n == 0 {
                     return Err(LocalBridgeError::InvalidChunkedEncoding);
                 }
@@ -393,7 +506,7 @@ async fn stream_chunked_body<S: AsyncRead + Unpin>(
             let take = usize::try_from(remaining)
                 .unwrap_or(usize::MAX)
                 .min(buf.len());
-            if !send_slices(chunk_tx, &buf[..take]).await {
+            if !send_slices(chunk_tx, &buf[..take], total_deadline).await? {
                 return Ok(());
             }
             buf.drain(..take);
@@ -402,10 +515,7 @@ async fn stream_chunked_body<S: AsyncRead + Unpin>(
 
         // 3. Require exact CRLF terminator after chunk payload.
         while buf.len() < 2 {
-            let n = stream
-                .read(&mut tmp)
-                .await
-                .map_err(|_| LocalBridgeError::Io)?;
+            let n = read_with_timeout(stream, &mut tmp, chunk_idle_ms, total_deadline).await?;
             if n == 0 {
                 return Err(LocalBridgeError::InvalidChunkedEncoding);
             }
@@ -421,6 +531,8 @@ async fn stream_chunked_body<S: AsyncRead + Unpin>(
 async fn consume_chunked_trailers<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut Vec<u8>,
+    chunk_idle_ms: u64,
+    total_deadline: Instant,
 ) -> Result<(), LocalBridgeError> {
     let mut consumed = 0usize;
     let mut tmp = [0u8; 1024];
@@ -440,10 +552,7 @@ async fn consume_chunked_trailers<S: AsyncRead + Unpin>(
         if consumed.saturating_add(buf.len()) > MAX_TRAILER_BYTES {
             return Err(LocalBridgeError::InvalidChunkedEncoding);
         }
-        let n = stream
-            .read(&mut tmp)
-            .await
-            .map_err(|_| LocalBridgeError::Io)?;
+        let n = read_with_timeout(stream, &mut tmp, chunk_idle_ms, total_deadline).await?;
         if n == 0 {
             return Err(LocalBridgeError::InvalidChunkedEncoding);
         }
@@ -475,12 +584,40 @@ fn find_crlf_crlf(haystack: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::sync::mpsc;
+    use tokio::time::Instant;
+
+    use crate::config::LocalBridgeTimeouts;
 
     use super::{
-        LocalBridgeError, MAX_BRIDGE_CHUNK_BYTES, MAX_RESPONSE_HEADER_BYTES, stream_over_io,
+        LocalBridgeError, MAX_BRIDGE_CHUNK_BYTES, MAX_RESPONSE_HEADER_BYTES, add_millis,
+        stream_over_io_with_deadline,
     };
+
+    async fn stream_over_io<S>(
+        stream: S,
+        host_header: &str,
+        path: &str,
+        payload: &[u8],
+        chunk_tx: mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), LocalBridgeError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let timeouts = LocalBridgeTimeouts::default();
+        let total_deadline = add_millis(Instant::now(), timeouts.total_stream_ms);
+        stream_over_io_with_deadline(
+            stream,
+            host_header,
+            path,
+            payload,
+            chunk_tx,
+            timeouts,
+            total_deadline,
+        )
+        .await
+    }
 
     #[tokio::test]
     async fn streams_chunked_ollama_ndjson_over_duplex() {

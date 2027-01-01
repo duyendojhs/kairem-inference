@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, HeaderValue};
-use kairem_ir::tunnel::{MAX_TUNNEL_FRAME_BYTES, TunnelFrame};
+use kairem_ir::tunnel::{
+    MAX_TUNNEL_FRAME_BYTES, TunnelFrame, TunnelFrameError, verify_payload_model,
+};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -20,7 +22,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use zeroize::Zeroizing;
 
 use crate::config::{NodeConfig, compute_reconnect_delay_ms};
-use crate::local_bridge::stream_local_inference;
+use crate::local_bridge::stream_local_inference_with_timeouts;
 
 const CONNECT_TIMEOUT_MS: u64 = 10_000;
 const REGISTRATION_TIMEOUT_SECS: u64 = 10;
@@ -580,6 +582,24 @@ impl NodeTunnelClient {
                                         continue;
                                     }
 
+                                    if let Err(err) = verify_payload_model(&payload, &model_id) {
+                                        let (status, message) = match err {
+                                            TunnelFrameError::InvalidJson => {
+                                                (400, "invalid stream request payload")
+                                            }
+                                            _ => (403, "payload model mismatch"),
+                                        };
+                                        if !send_stream_error(
+                                            &control_tx,
+                                            request_id,
+                                            status,
+                                            message,
+                                        ) {
+                                            break Err(NodeClientError::Disconnected);
+                                        }
+                                        continue;
+                                    }
+
                                     let Some(backend) = self.config.backend_for(spec.backend).cloned() else {
                                         if !send_stream_error(
                                             &control_tx,
@@ -622,6 +642,7 @@ impl NodeTunnelClient {
                                     let task_data_tx = data_tx.clone();
                                     let task_control_tx = control_tx.clone();
                                     let task_done_tx = done_tx.clone();
+                                    let bridge_timeouts = self.config.bridge_timeouts();
 
                                     let handle = tokio::spawn(async move {
                                         let _done_guard = DoneGuard {
@@ -632,11 +653,12 @@ impl NodeTunnelClient {
 
                                         let (chunk_tx, mut chunk_rx) =
                                             mpsc::channel::<Vec<u8>>(BRIDGE_CHUNK_CHANNEL_CAPACITY);
-                                        let bridge_fut = stream_local_inference(
+                                        let bridge_fut = stream_local_inference_with_timeouts(
                                             &backend,
                                             target_dialect,
                                             &payload,
                                             chunk_tx,
+                                            bridge_timeouts,
                                         );
                                         let req_id_for_chunks = task_req_id.clone();
                                         let data_tx_for_chunks = task_data_tx.clone();
