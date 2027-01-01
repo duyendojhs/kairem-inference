@@ -108,7 +108,7 @@ fn build_gateway(
     .expect("compile policy");
 
     GatewayRouter::new(
-        Router::new(
+        Router::with_virtual_clock(
             RouterHandle::new(RoutingSnapshot::new(policy, reg)),
             InMemoryQuotaStore::new(),
         ),

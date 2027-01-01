@@ -39,23 +39,28 @@ pub const fn can_retry(
 
 /// Pure, overflow-free and underflow-free budget reconciliation mirroring Phase 2 Lua accounting.
 ///
-/// Returns `(new_reserved, new_spent, refunded)`.
+/// Returns `(new_reserved, new_spent, refunded, over_cap)`.
 #[must_use]
 pub const fn reconcile_budget(
     current_reserved: u64,
     spent: u64,
-    reserved_for_req: u64,
+    lease_reserved: u64,
     actual_cost: u64,
-) -> (u64, u64, u64) {
-    let release = if current_reserved < reserved_for_req {
+    budget_cap: Option<u64>,
+) -> (u64, u64, u64, bool) {
+    let release = if current_reserved < lease_reserved {
         current_reserved
     } else {
-        reserved_for_req
+        lease_reserved
     };
     let new_reserved = current_reserved - release;
     let new_spent = spent.saturating_add(actual_cost);
-    let refunded = reserved_for_req.saturating_sub(actual_cost);
-    (new_reserved, new_spent, refunded)
+    let refunded = release.saturating_sub(actual_cost);
+    let over_cap = match budget_cap {
+        Some(cap) => new_spent > cap,
+        None => false,
+    };
+    (new_reserved, new_spent, refunded, over_cap)
 }
 
 const fn tier_rank(tier: CostTier) -> u8 {

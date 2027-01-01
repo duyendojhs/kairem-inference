@@ -80,6 +80,7 @@ pub enum GatewayRouteError {
         alerts: Vec<OperatorAlert>,
     },
     PricingOverflow,
+    InvalidRequest,
     InvalidTenant,
 }
 
@@ -89,6 +90,7 @@ impl GatewayRouteError {
     pub const fn status_code(&self) -> u16 {
         match self {
             Self::Unauthorized | Self::InvalidTenant => 401,
+            Self::InvalidRequest => 400,
             Self::UnknownModel => 404,
             Self::BudgetExceeded => 402,
             Self::BudgetCapUnset
@@ -115,6 +117,7 @@ impl GatewayRouteError {
             | Self::BudgetStoreUnavailable
             | Self::NoEligibleCandidate
             | Self::PricingOverflow
+            | Self::InvalidRequest
             | Self::InvalidTenant => &[],
         }
     }
@@ -144,6 +147,7 @@ impl From<RouteError> for GatewayRouteError {
                 attempts,
                 alerts,
             },
+            RouteError::InvalidRequest => Self::InvalidRequest,
             RouteError::InvalidQuotaKey => Self::InvalidTenant,
         }
     }
@@ -178,6 +182,7 @@ impl fmt::Display for GatewayRouteError {
                 write!(f, "upstream returned non-retryable status {status}")
             }
             Self::PricingOverflow => f.write_str("pricing calculation overflowed bounds"),
+            Self::InvalidRequest => f.write_str("invalid routing request parameters"),
             Self::InvalidTenant => f.write_str("invalid verified tenant context"),
         }
     }
@@ -215,6 +220,7 @@ impl fmt::Debug for GatewayRouteError {
                 .field("alert_count", &alerts.len())
                 .finish(),
             Self::PricingOverflow => f.write_str("GatewayRouteError::PricingOverflow"),
+            Self::InvalidRequest => f.write_str("GatewayRouteError::InvalidRequest"),
             Self::InvalidTenant => f.write_str("GatewayRouteError::InvalidTenant"),
         }
     }
@@ -254,12 +260,12 @@ impl fmt::Debug for GatewayRoutingInput<'_> {
 
 /// Authenticated HTTP gateway wrapper around [`kairem_router::Router`].
 #[derive(Clone, Debug)]
-pub struct GatewayRouter<S: QuotaStore> {
+pub struct GatewayRouter<S: QuotaStore + Clone + Send + Sync + 'static> {
     router: Router<S>,
     affinity_key: PrefixAffinityKey,
 }
 
-impl<S: QuotaStore> GatewayRouter<S> {
+impl<S: QuotaStore + Clone + Send + Sync + 'static> GatewayRouter<S> {
     /// Creates a new [`GatewayRouter`] with the given [`Router`] and tenant prefix-affinity key.
     #[must_use]
     pub fn new(router: Router<S>, affinity_key: PrefixAffinityKey) -> Self {
@@ -465,7 +471,7 @@ mod tests {
         .expect("policy");
 
         let gw = GatewayRouter::new(
-            Router::new(
+            Router::with_virtual_clock(
                 RouterHandle::new(RoutingSnapshot::new(policy, reg)),
                 InMemoryQuotaStore::new(),
             ),
@@ -522,7 +528,7 @@ mod tests {
         .expect("policy");
 
         let gw = GatewayRouter::new(
-            Router::new(
+            Router::with_virtual_clock(
                 RouterHandle::new(RoutingSnapshot::new(policy, reg)),
                 InMemoryQuotaStore::new(),
             ),
@@ -578,7 +584,7 @@ mod tests {
         .expect("policy");
 
         let gw = GatewayRouter::new(
-            Router::new(
+            Router::with_virtual_clock(
                 RouterHandle::new(RoutingSnapshot::new(policy, reg)),
                 InMemoryQuotaStore::new(),
             ),
@@ -634,7 +640,7 @@ mod tests {
             status: 401,
         };
 
-        let cases: [(GatewayRouteError, u16); 11] = [
+        let cases: [(GatewayRouteError, u16); 12] = [
             (GatewayRouteError::Unauthorized, 401),
             (GatewayRouteError::UnknownModel, 404),
             (GatewayRouteError::BudgetExceeded, 402),
@@ -664,8 +670,14 @@ mod tests {
                 422,
             ),
             (GatewayRouteError::PricingOverflow, 500),
+            (GatewayRouteError::InvalidRequest, 400),
             (GatewayRouteError::InvalidTenant, 401),
         ];
+
+        assert_eq!(
+            GatewayRouteError::from(RouteError::InvalidRequest),
+            GatewayRouteError::InvalidRequest
+        );
 
         for (err, expected_status) in cases {
             assert_eq!(err.status_code(), expected_status);
