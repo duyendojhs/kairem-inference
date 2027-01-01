@@ -5,6 +5,7 @@ use std::fmt;
 
 use kairem_ir::{
     CanonicalRequest, CanonicalResponse, CodecError, Dialect, ProtocolCodec, Route, StreamEvent,
+    Usage,
 };
 use kairem_proto_anthropic::{AnthropicCodec, MessageStream};
 use kairem_proto_gemini::GeminiCodec;
@@ -238,18 +239,43 @@ pub fn translate_response<'a>(
     Ok(Cow::Owned(encoded))
 }
 
+fn merge_usage(prev: Usage, next: Usage) -> Usage {
+    let pick = |new: u64, old: u64| if new == 0 { old } else { new };
+    let prompt = pick(next.prompt_tokens, prev.prompt_tokens);
+    let completion = pick(next.completion_tokens, prev.completion_tokens);
+    let total = if prompt != 0 || completion != 0 {
+        prompt.saturating_add(completion)
+    } else {
+        pick(next.total_tokens, prev.total_tokens)
+    };
+    Usage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: total,
+        reasoning_tokens: match next.reasoning_tokens {
+            Some(value) if value != 0 => Some(value),
+            _ => prev.reasoning_tokens.or(next.reasoning_tokens),
+        },
+        cache_read_tokens: match next.cache_read_tokens {
+            Some(value) if value != 0 => Some(value),
+            _ => prev.cache_read_tokens.or(next.cache_read_tokens),
+        },
+    }
+}
+
 struct TranslateStream {
     decoder: SseDecoder,
     ingress: Codec,
     egress: Codec,
     anthropic: Option<Box<MessageStream>>,
+    usage: Option<Usage>,
     saw_done: bool,
     sealed: bool,
 }
 
 enum StreamMode {
     FastPath(FrameTap),
-    Translate(TranslateStream),
+    Translate(Box<TranslateStream>),
 }
 
 /// Stateful SSE stream translator supporting zero-copy fast-path observation and cross-dialect translation (`I-05`, `I-06`, `I-07`).
@@ -274,14 +300,15 @@ impl StreamTranslator {
         let mode = if route.is_fast_path() {
             StreamMode::FastPath(FrameTap::new())
         } else {
-            StreamMode::Translate(TranslateStream {
+            StreamMode::Translate(Box::new(TranslateStream {
                 decoder: SseDecoder::new(),
                 ingress: codec_for(route.ingress),
                 egress: codec_for(route.egress),
                 anthropic: (route.egress == Dialect::Anthropic).then(Box::default),
+                usage: None,
                 saw_done: false,
                 sealed: false,
-            })
+            }))
         };
         Self {
             mode,
@@ -346,8 +373,7 @@ impl StreamTranslator {
                 if !state.saw_done {
                     return Err(CodecError::MissingField("finish_reason").into());
                 }
-                let egress = state.egress;
-                finalize_egress(egress, state.anthropic.as_deref_mut(), &mut out)?;
+                finalize_egress(state, &mut out)?;
                 state.sealed = true;
                 Ok(out)
             }
@@ -355,16 +381,20 @@ impl StreamTranslator {
     }
 }
 
-fn finalize_egress(
-    egress: Codec,
-    anthropic: Option<&mut MessageStream>,
-    out: &mut Vec<u8>,
-) -> Result<(), ProtocolError> {
-    if let Some(state) = anthropic {
+fn finalize_egress(stream: &mut TranslateStream, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
+    if let Some(state) = stream.anthropic.as_deref_mut() {
         for (event_name, data) in state.finish()? {
             out.extend_from_slice(&encode_sse_event(event_name, &data)?);
         }
-    } else if matches!(egress, Codec::OpenAi(_)) {
+    } else if matches!(stream.egress, Codec::OpenAi(_)) {
+        if let Some(usage) = stream.usage.take() {
+            for (event_name, data) in stream
+                .egress
+                .encode_stream_event(&StreamEvent::Usage { usage })?
+            {
+                out.extend_from_slice(&encode_sse_event(event_name, &data)?);
+            }
+        }
         out.extend_from_slice(&encode_sse_event(None, "[DONE]")?);
     }
     Ok(())
@@ -398,7 +428,23 @@ fn process_sse_frame(
         }
         let frames = match stream.anthropic.as_deref_mut() {
             Some(state) => state.push(ev)?,
-            None => stream.egress.encode_stream_event(ev)?,
+            None => match ev {
+                StreamEvent::Usage { usage } => {
+                    let merged = match stream.usage {
+                        Some(prev) => merge_usage(prev, *usage),
+                        None => *usage,
+                    };
+                    stream.usage = Some(merged);
+                    if matches!(stream.egress, Codec::OpenAi(_)) {
+                        Vec::new()
+                    } else {
+                        stream
+                            .egress
+                            .encode_stream_event(&StreamEvent::Usage { usage: merged })?
+                    }
+                }
+                _ => stream.egress.encode_stream_event(ev)?,
+            },
         };
         for (event_name, data) in frames {
             out.extend_from_slice(&encode_sse_event(event_name, &data)?);
@@ -410,8 +456,7 @@ fn process_sse_frame(
         if !stream.saw_done {
             return Err(CodecError::MissingField("finish_reason").into());
         }
-        let egress = stream.egress;
-        finalize_egress(egress, stream.anthropic.as_deref_mut(), out)?;
+        finalize_egress(stream, out)?;
         stream.sealed = true;
     }
     Ok(())
@@ -420,7 +465,7 @@ fn process_sse_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kairem_ir::{ContentBlock, FinishReason, Role, Usage};
+    use kairem_ir::{ContentBlock, FinishReason, Role};
 
     #[test]
     fn fast_path_unary_is_zero_copy_and_skips_json_parse() {
@@ -664,6 +709,15 @@ mod tests {
                         usage: Usage::default(),
                     },
                 );
+            } else if egress == Dialect::OpenAi {
+                // OpenAI emits one cumulative usage chunk after finish_reason, right before [DONE].
+                if let Some(pos) = expected
+                    .iter()
+                    .position(|ev| matches!(ev, StreamEvent::Usage { .. }))
+                {
+                    let usage = expected.remove(pos);
+                    expected.push(usage);
+                }
             }
             assert_eq!(decoded, expected, "mismatch on {ingress:?} -> {egress:?}");
         }
