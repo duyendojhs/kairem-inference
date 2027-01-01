@@ -5,8 +5,8 @@
 
 use std::borrow::Cow;
 
-use kairem_gateway::pipeline::{GatewayRoute, StreamTranslator, codec_for};
-use kairem_ir::{Dialect, FinishReason, ProtocolCodec, StreamEvent, Usage};
+use kairem_gateway::pipeline::{GatewayRoute, ProtocolError, StreamTranslator, codec_for};
+use kairem_ir::{CodecError, Dialect, FinishReason, ProtocolCodec, StreamEvent, Usage};
 use kairem_sse::{FrameTap, SseDecoder, SseError, SseEvent, encode_sse_event};
 
 fn decode_sse_bytewise_with_empty(wire: &[u8]) -> Result<Vec<SseEvent>, SseError> {
@@ -171,6 +171,20 @@ fn stream_translator_one_byte_chunks_preserve_utf8_and_rich_events_across_dialec
                 let text = std::str::from_utf8(&raw).expect("valid utf8 wire");
                 ingress_wire.extend_from_slice(text.replace('\n', line_ending).as_bytes());
             }
+        }
+        match ingress {
+            Dialect::OpenAi => {
+                let raw = encode_sse_event(None, "[DONE]").expect("encode done");
+                let text = std::str::from_utf8(&raw).expect("valid utf8 wire");
+                ingress_wire.extend_from_slice(text.replace('\n', line_ending).as_bytes());
+            }
+            Dialect::Anthropic => {
+                let raw = encode_sse_event(Some("message_stop"), r#"{"type":"message_stop"}"#)
+                    .expect("encode message_stop");
+                let text = std::str::from_utf8(&raw).expect("valid utf8 wire");
+                ingress_wire.extend_from_slice(text.replace('\n', line_ending).as_bytes());
+            }
+            Dialect::Gemini | Dialect::Ollama => {}
         }
         // Strip final blank-line terminator to exercise EOF flush in StreamTranslator::finish().
         let double_sep = if ingress == Dialect::Ollama {
@@ -631,5 +645,179 @@ fn anthropic_to_non_anthropic_merges_cumulative_usage_and_emits_single_openai_us
             }),
             "cumulative usage mismatch on Anthropic -> {egress:?}"
         );
+    }
+}
+
+#[test]
+fn openai_eof_after_finish_reason_without_done_fails_closed() {
+    let wire_with_blank = concat!(
+        "data: {\"id\":\"chatcmpl-trunc\",\"model\":\"gpt-5\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-trunc\",\"model\":\"gpt-5\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    );
+    let wire_trimmed = wire_with_blank.strip_suffix("\n\n").expect("trailing");
+
+    let routes = [
+        GatewayRoute::direct(Dialect::OpenAi, Dialect::Anthropic),
+        GatewayRoute {
+            profile_rewrite: true,
+            ..GatewayRoute::direct(Dialect::OpenAi, Dialect::OpenAi)
+        },
+        GatewayRoute::direct(Dialect::OpenAi, Dialect::Gemini),
+        GatewayRoute::direct(Dialect::OpenAi, Dialect::Ollama),
+    ];
+
+    for route in routes {
+        for wire in [wire_with_blank, wire_trimmed] {
+            let mut stream = StreamTranslator::new(route);
+            let mut out = Vec::new();
+            for byte in wire.as_bytes().chunks(1) {
+                out.extend_from_slice(&stream.feed(byte).expect("feed truncated openai"));
+            }
+            let emitted = String::from_utf8_lossy(&out);
+            assert!(
+                !emitted.contains("[DONE]") && !emitted.contains("message_stop"),
+                "must not emit terminal sentinel before upstream [DONE] on {route:?}: {emitted}"
+            );
+            assert_eq!(
+                stream.finish(),
+                Err(ProtocolError::Codec(CodecError::MissingField(
+                    "stream_terminator"
+                ))),
+                "EOF after finish_reason without [DONE] must fail closed on {route:?}"
+            );
+            assert_eq!(
+                stream.finish(),
+                Err(ProtocolError::Codec(CodecError::MissingField(
+                    "stream_terminator"
+                ))),
+                "repeated finish() must remain fail-closed on {route:?}"
+            );
+        }
+    }
+
+    // Positive control: trailing [DONE] with stripped blank line still seals cleanly at EOF.
+    let valid_trimmed = format!("{wire_with_blank}data: [DONE]");
+    let mut anth = StreamTranslator::new(GatewayRoute::direct(Dialect::OpenAi, Dialect::Anthropic));
+    let mut out = Vec::new();
+    for byte in valid_trimmed.as_bytes().chunks(1) {
+        out.extend_from_slice(&anth.feed(byte).expect("feed valid openai"));
+    }
+    out.extend_from_slice(&anth.finish().expect("stripped [DONE] must seal cleanly"));
+    let frames = decode_sse_bytewise_with_empty(&out).expect("decode anthropic");
+    assert_eq!(
+        frames.last().and_then(|f| f.event.as_deref()),
+        Some("message_stop")
+    );
+}
+
+#[test]
+fn anthropic_eof_after_stop_reason_without_message_stop_fails_closed() {
+    let wire_with_blank = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_trunc\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-4\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+    );
+    let wire_trimmed = wire_with_blank.strip_suffix("\n\n").expect("trailing");
+
+    let routes = [
+        GatewayRoute::direct(Dialect::Anthropic, Dialect::OpenAi),
+        GatewayRoute {
+            profile_rewrite: true,
+            ..GatewayRoute::direct(Dialect::Anthropic, Dialect::Anthropic)
+        },
+        GatewayRoute::direct(Dialect::Anthropic, Dialect::Gemini),
+        GatewayRoute::direct(Dialect::Anthropic, Dialect::Ollama),
+    ];
+
+    for route in routes {
+        for wire in [wire_with_blank, wire_trimmed] {
+            let mut stream = StreamTranslator::new(route);
+            let mut out = Vec::new();
+            for byte in wire.as_bytes().chunks(1) {
+                out.extend_from_slice(&stream.feed(byte).expect("feed truncated anthropic"));
+            }
+            let emitted = String::from_utf8_lossy(&out);
+            assert!(
+                !emitted.contains("[DONE]") && !emitted.contains("message_stop"),
+                "must not emit terminal sentinel before upstream message_stop on {route:?}: {emitted}"
+            );
+            assert_eq!(
+                stream.finish(),
+                Err(ProtocolError::Codec(CodecError::MissingField(
+                    "stream_terminator"
+                ))),
+                "EOF after stop_reason without message_stop must fail closed on {route:?}"
+            );
+            assert_eq!(
+                stream.finish(),
+                Err(ProtocolError::Codec(CodecError::MissingField(
+                    "stream_terminator"
+                ))),
+                "repeated finish() must remain fail-closed on {route:?}"
+            );
+        }
+    }
+
+    // Positive control: trailing message_stop with stripped blank line still seals cleanly at EOF.
+    let valid_trimmed =
+        format!("{wire_with_blank}event: message_stop\ndata: {{\"type\":\"message_stop\"}}");
+    let mut oai = StreamTranslator::new(GatewayRoute::direct(Dialect::Anthropic, Dialect::OpenAi));
+    let mut out = Vec::new();
+    for byte in valid_trimmed.as_bytes().chunks(1) {
+        out.extend_from_slice(&oai.feed(byte).expect("feed valid anthropic"));
+    }
+    out.extend_from_slice(
+        &oai.finish()
+            .expect("stripped message_stop must seal cleanly"),
+    );
+    let frames = decode_sse_bytewise_with_empty(&out).expect("decode openai");
+    assert_eq!(frames.last().map(|f| f.data.as_str()), Some("[DONE]"));
+}
+
+#[test]
+fn gemini_and_ollama_complete_cleanly_at_eof_without_separate_sentinel() {
+    let gemini_wire = concat!(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"STOP\"}]}\n\n",
+    );
+    let gemini_trimmed = gemini_wire.strip_suffix("\n\n").expect("trailing");
+
+    let ollama_wire = concat!(
+        "{\"model\":\"llama\",\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"done\":false}\n",
+        "{\"model\":\"llama\",\"done\":true,\"done_reason\":\"stop\"}\n",
+    );
+    let ollama_trimmed = ollama_wire.strip_suffix('\n').expect("trailing");
+
+    for (ingress, wires) in [
+        (Dialect::Gemini, [gemini_wire, gemini_trimmed]),
+        (Dialect::Ollama, [ollama_wire, ollama_trimmed]),
+    ] {
+        for egress in [Dialect::OpenAi, Dialect::Anthropic] {
+            for wire in wires {
+                let mut stream = StreamTranslator::new(GatewayRoute::direct(ingress, egress));
+                let mut out = Vec::new();
+                for byte in wire.as_bytes().chunks(1) {
+                    out.extend_from_slice(&stream.feed(byte).expect("feed"));
+                }
+                out.extend_from_slice(&stream.finish().expect("EOF finish must succeed"));
+                assert!(stream.finish().expect("second finish").is_empty());
+
+                let frames = decode_sse_bytewise_with_empty(&out).expect("decode egress");
+                match egress {
+                    Dialect::OpenAi => {
+                        assert_eq!(frames.last().map(|f| f.data.as_str()), Some("[DONE]"));
+                    }
+                    Dialect::Anthropic => {
+                        assert_eq!(
+                            frames.last().and_then(|f| f.event.as_deref()),
+                            Some("message_stop")
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
     }
 }
