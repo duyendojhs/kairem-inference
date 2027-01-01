@@ -32,19 +32,22 @@ impl ModelRegistry {
         self.endpoints.is_empty()
     }
 
-    /// Returns all registered endpoints in deterministic `(provider_id, key_id, canonical_model)` order.
+    /// Returns all registered endpoints in deterministic
+    /// `(provider_id, key_id, canonical_model, tenant_owner)` order.
     #[must_use]
     pub fn endpoints(&self) -> &[ModelEndpoint] {
         &self.endpoints
     }
 
     /// Validates and registers `endpoint`, rejecting empty identifiers, nil BYOK tenant IDs,
-    /// zero weights, zero quota limits, or duplicate `(provider_id, key_id, canonical_model)` keys.
+    /// zero weights, zero quota limits, or duplicate
+    /// `(tenant_owner, provider_id, key_id, canonical_model)` keys.
     pub fn register(&mut self, endpoint: ModelEndpoint) -> Result<(), RegistryError> {
         validate_endpoint(&endpoint)?;
 
         let duplicate = self.endpoints.iter().any(|existing| {
-            existing.provider_id == endpoint.provider_id
+            existing.tenant_owner == endpoint.tenant_owner
+                && existing.provider_id == endpoint.provider_id
                 && existing.key_id == endpoint.key_id
                 && existing.canonical_model == endpoint.canonical_model
         });
@@ -62,12 +65,13 @@ impl ModelRegistry {
                 .cmp(&b.provider_id)
                 .then_with(|| a.key_id.cmp(&b.key_id))
                 .then_with(|| a.canonical_model.cmp(&b.canonical_model))
+                .then_with(|| a.tenant_owner.cmp(&b.tenant_owner))
         });
         Ok(())
     }
 
     /// Returns all eligible endpoints for `(canonical_model, tenant_id, required)` sorted
-    /// deterministically by `(provider_id, key_id)`.
+    /// deterministically by `(provider_id, key_id, canonical_model, tenant_owner)`.
     ///
     /// Fails closed (returns empty) if `tenant_id` is nil (`[0u8; 16]`) or `canonical_model`
     /// is empty. Strictly enforces BYOK tenant isolation: only shared endpoints
@@ -97,6 +101,8 @@ impl ModelRegistry {
             a.provider_id
                 .cmp(&b.provider_id)
                 .then_with(|| a.key_id.cmp(&b.key_id))
+                .then_with(|| a.canonical_model.cmp(&b.canonical_model))
+                .then_with(|| a.tenant_owner.cmp(&b.tenant_owner))
         });
         matches
     }

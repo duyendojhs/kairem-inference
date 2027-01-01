@@ -381,6 +381,7 @@ mod tests {
                 wire.extend_from_slice(&encode_sse_event(name, &data).expect("sse"));
             }
         }
+        wire.extend_from_slice(&encode_sse_event(None, "[DONE]").expect("sse"));
         let trimmed = wire.strip_suffix(b"\n\n").expect("trailing").to_vec();
 
         let mut stream = bridge_stream(

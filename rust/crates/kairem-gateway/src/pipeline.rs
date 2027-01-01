@@ -385,6 +385,9 @@ impl StreamTranslator {
                 if !state.saw_done {
                     return Err(CodecError::MissingField("finish_reason").into());
                 }
+                if matches!(state.ingress, Codec::OpenAi(_) | Codec::Anthropic(_)) {
+                    return Err(CodecError::MissingField("stream_terminator").into());
+                }
                 finalize_egress(state, &mut out)?;
                 state.sealed = true;
                 Ok(out)
@@ -688,6 +691,20 @@ mod tests {
                         encode_sse_event_into(&mut ingress_wire, name, &data).expect("sse");
                     }
                 }
+            }
+            match ingress {
+                Dialect::OpenAi => {
+                    encode_sse_event_into(&mut ingress_wire, None, "[DONE]").expect("sse");
+                }
+                Dialect::Anthropic => {
+                    encode_sse_event_into(
+                        &mut ingress_wire,
+                        Some("message_stop"),
+                        r#"{"type":"message_stop"}"#,
+                    )
+                    .expect("sse");
+                }
+                Dialect::Gemini | Dialect::Ollama => {}
             }
             // Strip the final blank line on the last event to exercise finish() flush too.
             let ending: &[u8] = if ingress == Dialect::Ollama {

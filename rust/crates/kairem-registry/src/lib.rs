@@ -318,6 +318,77 @@ mod tests {
     }
 
     #[test]
+    fn registry_allows_same_key_id_across_tenants_and_shared_with_deterministic_order() {
+        let shared = sample_endpoint("openai", "default", "gpt-5", None);
+        let byok_a = sample_endpoint("openai", "default", "gpt-5", Some(TENANT_A));
+        let byok_b = sample_endpoint("openai", "default", "gpt-5", Some(TENANT_B));
+        let eps = [shared.clone(), byok_a.clone(), byok_b.clone()];
+        let perms = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+
+        let mut baseline: Option<ModelRegistry> = None;
+        for perm in perms {
+            let mut reg = ModelRegistry::new();
+            for idx in perm {
+                reg.register(eps[idx].clone())
+                    .expect("tenant-scoped BYOK and shared keys must coexist");
+            }
+            assert_eq!(reg.len(), 3);
+
+            // Re-registering with the same tenant_owner still fails as DuplicateEndpoint.
+            assert_eq!(
+                reg.register(byok_a.clone()),
+                Err(RegistryError::DuplicateEndpoint {
+                    provider_id: "openai".to_owned(),
+                    key_id: "default".to_owned(),
+                    canonical_model: "gpt-5".to_owned(),
+                })
+            );
+            assert_eq!(
+                reg.register(shared.clone()),
+                Err(RegistryError::DuplicateEndpoint {
+                    provider_id: "openai".to_owned(),
+                    key_id: "default".to_owned(),
+                    canonical_model: "gpt-5".to_owned(),
+                })
+            );
+
+            // Endpoints are totally ordered with tenant_owner tie-breaker: None < TENANT_A < TENANT_B.
+            let owners: Vec<Option<[u8; 16]>> =
+                reg.endpoints().iter().map(|e| e.tenant_owner).collect();
+            assert_eq!(owners, vec![None, Some(TENANT_A), Some(TENANT_B)]);
+
+            // Candidates isolate each tenant strictly to shared + own key, in deterministic order.
+            let req = RequiredCapabilities::default();
+            let a_owners: Vec<Option<[u8; 16]>> = reg
+                .candidates("gpt-5", TENANT_A, &req)
+                .into_iter()
+                .map(|e| e.tenant_owner)
+                .collect();
+            assert_eq!(a_owners, vec![None, Some(TENANT_A)]);
+
+            let b_owners: Vec<Option<[u8; 16]>> = reg
+                .candidates("gpt-5", TENANT_B, &req)
+                .into_iter()
+                .map(|e| e.tenant_owner)
+                .collect();
+            assert_eq!(b_owners, vec![None, Some(TENANT_B)]);
+
+            if let Some(ref prev) = baseline {
+                assert_eq!(prev, &reg);
+            } else {
+                baseline = Some(reg);
+            }
+        }
+    }
+
+    #[test]
     fn registry_error_display_messages_are_non_empty() {
         let errs = [
             RegistryError::EmptyField("provider_id"),

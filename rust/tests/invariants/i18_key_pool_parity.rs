@@ -649,3 +649,119 @@ fn arc_swap_concurrent_wait_free_hot_reload_preserves_atomic_snapshot_consistenc
         t.join().expect("thread finished cleanly");
     }
 }
+
+#[tokio::test]
+async fn multi_tenant_byok_same_key_id_labels_coexist_isolated_and_deterministic() {
+    let auth = build_auth();
+    let mut byok_a = make_endpoint(
+        "openai",
+        "default",
+        CostTier::Tier2Paid,
+        Some(tenant_a().into_bytes()),
+        100,
+    );
+    byok_a.upstream_model = "openai/gpt-4o-tenant-a".to_owned();
+
+    let mut byok_b = make_endpoint(
+        "openai",
+        "default",
+        CostTier::Tier2Paid,
+        Some(tenant_b().into_bytes()),
+        100,
+    );
+    byok_b.upstream_model = "openai/gpt-4o-tenant-b".to_owned();
+
+    let shared = make_endpoint("openai", "default", CostTier::Tier1Free, None, 100);
+
+    // Deterministic across shuffled insertions.
+    let mut reg_ab = ModelRegistry::new();
+    reg_ab.register(byok_a.clone()).expect("byok_a");
+    reg_ab.register(byok_b.clone()).expect("byok_b");
+    reg_ab.register(shared.clone()).expect("shared");
+
+    let mut reg_ba = ModelRegistry::new();
+    reg_ba.register(shared).expect("shared");
+    reg_ba.register(byok_b).expect("byok_b");
+    reg_ba.register(byok_a).expect("byok_a");
+
+    assert_eq!(reg_ab, reg_ba);
+
+    let req_caps = RequiredCapabilities::default();
+    let a_owners: Vec<Option<[u8; 16]>> = reg_ab
+        .candidates("gpt-4o", tenant_a().into_bytes(), &req_caps)
+        .into_iter()
+        .map(|ep| ep.tenant_owner)
+        .collect();
+    assert_eq!(a_owners, vec![None, Some(tenant_a().into_bytes())]);
+
+    let b_owners: Vec<Option<[u8; 16]>> = reg_ab
+        .candidates("gpt-4o", tenant_b().into_bytes(), &req_caps)
+        .into_iter()
+        .map(|ep| ep.tenant_owner)
+        .collect();
+    assert_eq!(b_owners, vec![None, Some(tenant_b().into_bytes())]);
+
+    // PaidOnly routing dispatches each tenant exclusively to its own ("openai", "default") BYOK key.
+    let policy =
+        CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(1_000_000))])
+            .expect("policy");
+    let gw = GatewayRouter::new(
+        Router::new(
+            RouterHandle::new(RoutingSnapshot::new(policy, reg_ab)),
+            InMemoryQuotaStore::new(),
+        ),
+        PrefixAffinityKey::new([0x86; 32]),
+    );
+
+    let input = GatewayRoutingInput {
+        canonical_model: "gpt-4o".to_owned(),
+        required: req_caps,
+        estimated_prompt_tokens: 100,
+        max_output_tokens: 100,
+        normalized_prefix: None,
+        now_ms: BASE_NOW_MS,
+        jitter_seed: 7,
+    };
+
+    let req_a = Request::builder()
+        .uri("/v1/chat/completions")
+        .header(AUTHORIZATION, format!("Bearer {TOKEN_A}"))
+        .body(())
+        .expect("req a");
+    let res_a = gw
+        .dispatch_http(&auth, &req_a, &input, |target, _| {
+            assert_eq!(target.endpoint.tenant_owner, Some(tenant_a().into_bytes()));
+            assert_eq!(target.endpoint.upstream_model, "openai/gpt-4o-tenant-a");
+            async {
+                UpstreamOutcome::Success {
+                    value: "a-ok",
+                    actual_prompt_tokens: 10,
+                    actual_output_tokens: 10,
+                }
+            }
+        })
+        .await
+        .expect("Tenant A dispatches own BYOK key");
+    assert_eq!(res_a.key_id, "default");
+
+    let req_b = Request::builder()
+        .uri("/v1/chat/completions")
+        .header(AUTHORIZATION, format!("Bearer {TOKEN_B}"))
+        .body(())
+        .expect("req b");
+    let res_b = gw
+        .dispatch_http(&auth, &req_b, &input, |target, _| {
+            assert_eq!(target.endpoint.tenant_owner, Some(tenant_b().into_bytes()));
+            assert_eq!(target.endpoint.upstream_model, "openai/gpt-4o-tenant-b");
+            async {
+                UpstreamOutcome::Success {
+                    value: "b-ok",
+                    actual_prompt_tokens: 10,
+                    actual_output_tokens: 10,
+                }
+            }
+        })
+        .await
+        .expect("Tenant B dispatches own BYOK key");
+    assert_eq!(res_b.key_id, "default");
+}
