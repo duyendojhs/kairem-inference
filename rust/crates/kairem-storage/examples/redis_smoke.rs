@@ -1,9 +1,10 @@
 //! Run against an isolated, password-protected Redis 7 instance.
 
 use kairem_storage::lua::{
-    BudgetSnapshot, DEFAULT_PREEMPTIVE_PCT, LEASE_AND_RESERVE_LUA, LeaseKeys, LeaseOutcome,
-    LeaseRequest, LuaScript, OutcomeKeys, OutcomeRequest, OutcomeResult, QuotaStore,
-    QuotaStoreError, RECORD_OUTCOME_LUA, RedisQuotaStore, UpstreamOutcomeKind,
+    BudgetSnapshot, DEFAULT_LEASE_TTL_MS, DEFAULT_PREEMPTIVE_PCT, LEASE_AND_RESERVE_LUA, LeaseKeys,
+    LeaseOutcome, LeaseRequest, LuaScript, OutcomeKeys, OutcomeRequest, OutcomeResult, QuotaStore,
+    QuotaStoreError, RECORD_OUTCOME_LUA, RELEASE_LEASE_LUA, RedisQuotaStore, ReleaseKeys,
+    ReleaseRequest, ReleaseResult, UpstreamOutcomeKind,
 };
 use kairem_storage::redis::{
     RedisPassword, TenantNamespace, client_for_tcp, client_for_tcp_with_user, ready,
@@ -32,8 +33,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Verify Redis 7 ACL tenant-prefix isolation (I-03 full) and Lua ERR_CROSS_TENANT_KEY guard.
     assert_acl_tenant_isolation(&client, &host, port, deadline).await?;
 
-    // Verify live EVALSHA two-phase lease_and_reserve + record_outcome behavior (ADR-006, I-09, I-17).
+    // Verify live EVALSHA two-phase lease_and_reserve + record_outcome + release_lease behavior (ADR-006, I-09, I-17).
     assert_live_lua_two_phase(&client, deadline).await?;
+
+    // Verify Issue #172 per-lease tracking, replay idempotency, release_lease, TTL lazy reaping, and over-cap detection.
+    assert_live_lease_lifecycle(&client, deadline).await?;
 
     if let Some(container) = std::env::var("TEST_REDIS_CONTAINER")
         .ok()
@@ -59,7 +63,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert_acl_tenant_isolation(&client, &host, port, deadline).await?;
     }
 
-    println!("redis_smoke: all connectivity, Redis 7 ACL I-03, and EVALSHA Lua checks passed.");
+    println!(
+        "redis_smoke: all connectivity, Redis 7 ACL I-03, EVALSHA Lua, and lease-lifecycle checks passed."
+    );
     Ok(())
 }
 
@@ -78,12 +84,30 @@ async fn assert_tenant_roundtrip(
     Ok(())
 }
 
-async fn delete_keys(client: &redis::Client, keys: &[String]) -> redis::RedisResult<()> {
-    if keys.is_empty() {
-        return Ok(());
-    }
+async fn delete_tenant_keys(
+    client: &redis::Client,
+    tenant: TenantNamespace,
+) -> redis::RedisResult<()> {
     let mut conn = client.get_multiplexed_async_connection().await?;
-    let _: usize = redis::cmd("DEL").arg(keys).query_async(&mut conn).await?;
+    let pattern = format!("{}*", tenant.prefix());
+    let mut cursor: u64 = 0;
+    loop {
+        let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(&pattern)
+            .arg("COUNT")
+            .arg(200)
+            .query_async(&mut conn)
+            .await?;
+        if !keys.is_empty() {
+            let _: usize = redis::cmd("DEL").arg(&keys).query_async(&mut conn).await?;
+        }
+        cursor = next_cursor;
+        if cursor == 0 {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -97,26 +121,13 @@ async fn assert_acl_tenant_isolation(
     let tenant_b = TenantNamespace::try_new([0xB2; 16])?;
     let now_ms = 1_750_000_000_000_u64;
 
-    let keys_a = LeaseKeys::build(tenant_a, "openai", "acl-key", now_ms)?;
-    let keys_b = LeaseKeys::build(tenant_b, "openai", "acl-key", now_ms)?;
+    let keys_a = LeaseKeys::build(tenant_a, "openai", "acl-key", now_ms, "mixed-lease-1")?;
+    let keys_b = LeaseKeys::build(tenant_b, "openai", "acl-key", now_ms, "mixed-lease-1")?;
     let probe_a = tenant_a.key("acl_probe")?;
     let probe_b = tenant_b.key("acl_probe")?;
 
-    let cleanup_list = vec![
-        keys_a.budget.clone(),
-        keys_a.state.clone(),
-        keys_a.rpm.clone(),
-        keys_a.tpm.clone(),
-        keys_a.rpd.clone(),
-        keys_b.budget.clone(),
-        keys_b.state.clone(),
-        keys_b.rpm.clone(),
-        keys_b.tpm.clone(),
-        keys_b.rpd.clone(),
-        probe_a.clone(),
-        probe_b.clone(),
-    ];
-    delete_keys(admin_client, &cleanup_list).await?;
+    delete_tenant_keys(admin_client, tenant_a).await?;
+    delete_tenant_keys(admin_client, tenant_b).await?;
 
     let acl_user = "kairem_smoke_tenant_a";
     let acl_pass_raw = "smoke-tenant-a-isolated-pass";
@@ -136,9 +147,15 @@ async fn assert_acl_tenant_isolation(
             .arg("+ping")
             .arg("+get")
             .arg("+set")
+            .arg("+del")
+            .arg("+exists")
             .arg("+hmget")
             .arg("+hget")
+            .arg("+hgetall")
             .arg("+hset")
+            .arg("+hdel")
+            .arg("+hlen")
+            .arg("+hexists")
             .arg("+hincrby")
             .arg("+incrby")
             .arg("+expire")
@@ -186,6 +203,8 @@ async fn assert_acl_tenant_isolation(
             tenant: tenant_a,
             provider_id: "openai".to_owned(),
             key_id: "acl-key".to_owned(),
+            lease_id: "acl-lease-1".to_owned(),
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
             now_ms,
             rpm_limit: Some(100),
             tpm_limit: Some(10_000),
@@ -208,9 +227,11 @@ async fn assert_acl_tenant_isolation(
             tenant: tenant_a,
             provider_id: "openai".to_owned(),
             key_id: "acl-key".to_owned(),
+            lease_id: "acl-lease-1".to_owned(),
             now_ms,
             reserved_micro_usd: 1_000,
             actual_micro_usd: 400,
+            budget_cap_micro_usd: Some(5_000),
             estimated_tokens: 120,
             actual_tokens: 150,
             outcome: UpstreamOutcomeKind::Success,
@@ -223,6 +244,9 @@ async fn assert_acl_tenant_isolation(
                 refunded_micro_usd: 600,
                 breaker_opened: false,
                 key_disabled_alert: false,
+                already_settled: false,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 400,
             }
         );
         assert_eq!(
@@ -236,14 +260,27 @@ async fn assert_acl_tenant_isolation(
         // Tenant A ACL user attempting EVALSHA or HMGET against Tenant B MUST receive PermissionDenied (NOPERM).
         let mut req_b = req_a.clone();
         req_b.tenant = tenant_b;
+        req_b.lease_id = "acl-lease-b".to_owned();
         assert_eq!(
             tenant_a_store.lease_and_reserve(&req_b).await,
             Err(QuotaStoreError::PermissionDenied)
         );
         let mut outcome_b = outcome_a.clone();
         outcome_b.tenant = tenant_b;
+        outcome_b.lease_id = "acl-lease-b".to_owned();
         assert_eq!(
             tenant_a_store.record_outcome(&outcome_b).await,
+            Err(QuotaStoreError::PermissionDenied)
+        );
+        assert_eq!(
+            tenant_a_store
+                .release_lease(&ReleaseRequest {
+                    tenant: tenant_b,
+                    provider_id: "openai".to_owned(),
+                    key_id: "acl-key".to_owned(),
+                    lease_id: "acl-lease-b".to_owned(),
+                })
+                .await,
             Err(QuotaStoreError::PermissionDenied)
         );
         assert_eq!(
@@ -266,6 +303,9 @@ async fn assert_acl_tenant_isolation(
                         keys_a.rpm.as_str(),
                         keys_a.tpm.as_str(),
                         keys_a.rpd.as_str(),
+                        keys_a.budget_leases.as_str(),
+                        keys_a.probe_leases.as_str(),
+                        keys_a.settled.as_str(),
                     ],
                     &[
                         prefix_a.as_str(),
@@ -279,6 +319,8 @@ async fn assert_acl_tenant_isolation(
                         "0",
                         "0",
                         "0",
+                        "mixed-lease-1",
+                        "300000",
                     ],
                 )
                 .await;
@@ -289,16 +331,21 @@ async fn assert_acl_tenant_isolation(
                 "expected ERR_CROSS_TENANT_KEY in lease_and_reserve.lua, got {lease_err:?}"
             );
 
-            let outcome_keys_a = OutcomeKeys::build(tenant_a, "openai", "acl-key", now_ms)?;
-            let outcome_keys_b = OutcomeKeys::build(tenant_b, "openai", "acl-key", now_ms)?;
+            let outcome_keys_a =
+                OutcomeKeys::build(tenant_a, "openai", "acl-key", now_ms, "mixed-out-1")?;
+            let outcome_keys_b =
+                OutcomeKeys::build(tenant_b, "openai", "acl-key", now_ms, "mixed-out-1")?;
             let outcome_script = LuaScript::new(RECORD_OUTCOME_LUA);
-            let mixed_outcome: redis::RedisResult<(i64, i64, i64)> = outcome_script
+            let mixed_outcome: redis::RedisResult<(i64, i64, i64, i64, i64, i64)> = outcome_script
                 .invoke_async(
                     &mut admin_conn,
                     &[
                         outcome_keys_a.budget.as_str(),
                         outcome_keys_a.state.as_str(),
                         outcome_keys_b.tpm.as_str(), // cross-tenant key injection!
+                        outcome_keys_a.budget_leases.as_str(),
+                        outcome_keys_a.probe_leases.as_str(),
+                        outcome_keys_a.settled.as_str(),
                     ],
                     &[
                         prefix_a.as_str(),
@@ -310,6 +357,8 @@ async fn assert_acl_tenant_isolation(
                         "0",
                         "3",
                         "10000",
+                        "mixed-out-1",
+                        "0",
                     ],
                 )
                 .await;
@@ -318,6 +367,29 @@ async fn assert_acl_tenant_isolation(
                 outcome_err.code() == Some("ERR_CROSS_TENANT_KEY")
                     || outcome_err.detail() == Some("ERR_CROSS_TENANT_KEY"),
                 "expected ERR_CROSS_TENANT_KEY in record_outcome.lua, got {outcome_err:?}"
+            );
+
+            let release_keys_a = ReleaseKeys::build(tenant_a, "openai", "acl-key", "mixed-rel-1")?;
+            let release_keys_b = ReleaseKeys::build(tenant_b, "openai", "acl-key", "mixed-rel-1")?;
+            let release_script = LuaScript::new(RELEASE_LEASE_LUA);
+            let mixed_release: redis::RedisResult<(i64, i64, i64)> = release_script
+                .invoke_async(
+                    &mut admin_conn,
+                    &[
+                        release_keys_a.budget.as_str(),
+                        release_keys_a.state.as_str(),
+                        release_keys_a.budget_leases.as_str(),
+                        release_keys_b.probe_leases.as_str(), // cross-tenant key injection!
+                        release_keys_a.settled.as_str(),
+                    ],
+                    &[prefix_a.as_str(), "mixed-rel-1"],
+                )
+                .await;
+            let release_err = mixed_release.expect_err("mixed-tenant release MUST fail in Lua");
+            assert!(
+                release_err.code() == Some("ERR_CROSS_TENANT_KEY")
+                    || release_err.detail() == Some("ERR_CROSS_TENANT_KEY"),
+                "expected ERR_CROSS_TENANT_KEY in release_lease.lua, got {release_err:?}"
             );
         }
 
@@ -334,7 +406,8 @@ async fn assert_acl_tenant_isolation(
             .query_async(&mut admin_conn)
             .await?;
     }
-    delete_keys(admin_client, &cleanup_list).await?;
+    delete_tenant_keys(admin_client, tenant_a).await?;
+    delete_tenant_keys(admin_client, tenant_b).await?;
 
     test_result
 }
@@ -346,51 +419,20 @@ async fn assert_live_lua_two_phase(
     let store = RedisQuotaStore::new(client.clone(), deadline);
     let tenant_lua = TenantNamespace::try_new([0xC3; 16])?;
     let now_ms = 1_760_000_000_000_u64;
-
-    let keys_preempt = LeaseKeys::build(tenant_lua, "modelscope", "free-k1", now_ms)?;
-    let keys_budget = LeaseKeys::build(tenant_lua, "openai", "paid-k1", now_ms)?;
-    let keys_breaker = LeaseKeys::build(tenant_lua, "anthropic", "cb-k1", now_ms)?;
-    let keys_breaker_t2 = LeaseKeys::build(tenant_lua, "anthropic", "cb-k1", now_ms + 15_000)?;
-    let keys_auth = LeaseKeys::build(tenant_lua, "openai", "auth-k1", now_ms)?;
     let tenant_large = TenantNamespace::try_new([0xD4; 16])?;
     let large_now_ms = 1_700_000_000_000_000_u64;
-    let keys_large = LeaseKeys::build(tenant_large, "openai", "large-k1", large_now_ms)?;
 
-    let cleanup_list = vec![
-        keys_preempt.budget.clone(),
-        keys_preempt.state.clone(),
-        keys_preempt.rpm.clone(),
-        keys_preempt.tpm.clone(),
-        keys_preempt.rpd.clone(),
-        keys_budget.state.clone(),
-        keys_budget.rpm.clone(),
-        keys_budget.tpm.clone(),
-        keys_budget.rpd.clone(),
-        keys_breaker.state.clone(),
-        keys_breaker.rpm.clone(),
-        keys_breaker.tpm.clone(),
-        keys_breaker.rpd.clone(),
-        keys_breaker_t2.rpm.clone(),
-        keys_breaker_t2.tpm.clone(),
-        keys_breaker_t2.rpd.clone(),
-        keys_auth.state.clone(),
-        keys_auth.rpm.clone(),
-        keys_auth.tpm.clone(),
-        keys_auth.rpd.clone(),
-        keys_large.budget.clone(),
-        keys_large.state.clone(),
-        keys_large.rpm.clone(),
-        keys_large.tpm.clone(),
-        keys_large.rpd.clone(),
-    ];
-    delete_keys(client, &cleanup_list).await?;
+    delete_tenant_keys(client, tenant_lua).await?;
+    delete_tenant_keys(client, tenant_large).await?;
 
     let test_result: Result<(), Box<dyn std::error::Error>> = async {
         // 1. 85% pre-emptive rotation on live Redis EVALSHA.
-        let preempt_req = LeaseRequest {
+        let mut preempt_req = LeaseRequest {
             tenant: tenant_lua,
             provider_id: "modelscope".to_owned(),
             key_id: "free-k1".to_owned(),
+            lease_id: "preempt-0".to_owned(),
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
             now_ms,
             rpm_limit: Some(10),
             tpm_limit: None,
@@ -402,7 +444,8 @@ async fn assert_live_lua_two_phase(
             budget_cap_micro_usd: None,
             reserve_micro_usd: 0,
         };
-        for _ in 0..9 {
+        for idx in 0..9 {
+            preempt_req.lease_id = format!("preempt-{idx}");
             assert_eq!(
                 store.lease_and_reserve(&preempt_req).await?,
                 LeaseOutcome::Leased {
@@ -410,6 +453,7 @@ async fn assert_live_lua_two_phase(
                 }
             );
         }
+        preempt_req.lease_id = "preempt-9".to_owned();
         assert_eq!(
             store.lease_and_reserve(&preempt_req).await?,
             LeaseOutcome::Preempted85Pct
@@ -420,6 +464,8 @@ async fn assert_live_lua_two_phase(
             tenant: tenant_lua,
             provider_id: "openai".to_owned(),
             key_id: "paid-k1".to_owned(),
+            lease_id: "paid-1".to_owned(),
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
             now_ms,
             rpm_limit: Some(100),
             tpm_limit: Some(100_000),
@@ -444,6 +490,7 @@ async fn assert_live_lua_two_phase(
             }
         );
 
+        paid_req.lease_id = "paid-over".to_owned();
         paid_req.reserve_micro_usd = 400;
         assert_eq!(
             store.lease_and_reserve(&paid_req).await?,
@@ -456,9 +503,11 @@ async fn assert_live_lua_two_phase(
             tenant: tenant_lua,
             provider_id: "openai".to_owned(),
             key_id: "paid-k1".to_owned(),
+            lease_id: "paid-1".to_owned(),
             now_ms,
             reserved_micro_usd: 700,
             actual_micro_usd: 250,
+            budget_cap_micro_usd: Some(1_000),
             estimated_tokens: 200,
             actual_tokens: 320,
             outcome: UpstreamOutcomeKind::Success,
@@ -471,6 +520,9 @@ async fn assert_live_lua_two_phase(
                 refunded_micro_usd: 450,
                 breaker_opened: false,
                 key_disabled_alert: false,
+                already_settled: false,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 250,
             }
         );
         assert_eq!(
@@ -482,6 +534,7 @@ async fn assert_live_lua_two_phase(
         );
 
         // With 750 remaining under the 1_000 cap, a 750 reservation succeeds!
+        paid_req.lease_id = "paid-2".to_owned();
         paid_req.reserve_micro_usd = 750;
         assert_eq!(
             store.lease_and_reserve(&paid_req).await?,
@@ -495,9 +548,11 @@ async fn assert_live_lua_two_phase(
             tenant: tenant_lua,
             provider_id: "anthropic".to_owned(),
             key_id: "cb-k1".to_owned(),
+            lease_id: "cb-fail-1".to_owned(),
             now_ms,
             reserved_micro_usd: 0,
             actual_micro_usd: 0,
+            budget_cap_micro_usd: None,
             estimated_tokens: 0,
             actual_tokens: 0,
             outcome: UpstreamOutcomeKind::TransientError,
@@ -510,8 +565,12 @@ async fn assert_live_lua_two_phase(
                 refunded_micro_usd: 0,
                 breaker_opened: false,
                 key_disabled_alert: false,
+                already_settled: false,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 250,
             }
         );
+        cb_fail.lease_id = "cb-fail-2".to_owned();
         cb_fail.now_ms = now_ms + 100;
         assert_eq!(
             store.record_outcome(&cb_fail).await?,
@@ -519,6 +578,9 @@ async fn assert_live_lua_two_phase(
                 refunded_micro_usd: 0,
                 breaker_opened: true,
                 key_disabled_alert: false,
+                already_settled: false,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 250,
             }
         );
         let cooldown_until = now_ms + 5_100;
@@ -527,6 +589,8 @@ async fn assert_live_lua_two_phase(
             tenant: tenant_lua,
             provider_id: "anthropic".to_owned(),
             key_id: "cb-k1".to_owned(),
+            lease_id: "cb-cooldown".to_owned(),
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
             now_ms: now_ms + 1_000,
             rpm_limit: Some(100),
             tpm_limit: None,
@@ -547,12 +611,14 @@ async fn assert_live_lua_two_phase(
 
         // Half-open recovery: 1st probe admitted, 2nd concurrent probe rejected with Cooldown.
         cb_lease.now_ms = cooldown_until;
+        cb_lease.lease_id = "cb-probe-1".to_owned();
         assert_eq!(
             store.lease_and_reserve(&cb_lease).await?,
             LeaseOutcome::Leased {
                 reserved_micro_usd: 0
             }
         );
+        cb_lease.lease_id = "cb-probe-2".to_owned();
         assert_eq!(
             store.lease_and_reserve(&cb_lease).await?,
             LeaseOutcome::Cooldown {
@@ -561,6 +627,7 @@ async fn assert_live_lua_two_phase(
         );
 
         // Half-open probe fails -> breaker re-opens immediately.
+        cb_fail.lease_id = "cb-probe-1".to_owned();
         cb_fail.now_ms = cooldown_until + 50;
         cb_fail.failure_threshold = 99;
         assert_eq!(
@@ -569,12 +636,16 @@ async fn assert_live_lua_two_phase(
                 refunded_micro_usd: 0,
                 breaker_opened: true,
                 key_disabled_alert: false,
+                already_settled: false,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 250,
             }
         );
         let second_until = cooldown_until + 5_050;
 
         // Second half-open probe succeeds -> breaker closes.
         cb_lease.now_ms = second_until;
+        cb_lease.lease_id = "cb-probe-3".to_owned();
         assert_eq!(
             store.lease_and_reserve(&cb_lease).await?,
             LeaseOutcome::Leased {
@@ -582,6 +653,7 @@ async fn assert_live_lua_two_phase(
             }
         );
         let cb_ok = OutcomeRequest {
+            lease_id: "cb-probe-3".to_owned(),
             now_ms: second_until + 10,
             outcome: UpstreamOutcomeKind::Success,
             ..cb_fail.clone()
@@ -592,9 +664,13 @@ async fn assert_live_lua_two_phase(
                 refunded_micro_usd: 0,
                 breaker_opened: false,
                 key_disabled_alert: false,
+                already_settled: false,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 250,
             }
         );
         cb_lease.now_ms = second_until + 20;
+        cb_lease.lease_id = "cb-after-close".to_owned();
         assert_eq!(
             store.lease_and_reserve(&cb_lease).await?,
             LeaseOutcome::Leased {
@@ -602,30 +678,16 @@ async fn assert_live_lua_two_phase(
             }
         );
 
-        // Verify our EVALSHA SHA-1 matches Redis 7's script cache (1-RTT EVALSHA hot path).
-        {
-            let mut conn = client.get_multiplexed_async_connection().await?;
-            let exists: Vec<u8> = redis::cmd("SCRIPT")
-                .arg("EXISTS")
-                .arg(store.lease_script_sha1())
-                .arg(store.outcome_script_sha1())
-                .query_async(&mut conn)
-                .await?;
-            assert_eq!(
-                exists,
-                vec![1, 1],
-                "expected both Lua scripts cached in Redis 7 under computed EVALSHA digests"
-            );
-        }
-
         // 4. Permanent auth error (401/403) disables key immediately and emits alert.
         let auth_err = OutcomeRequest {
             tenant: tenant_lua,
             provider_id: "openai".to_owned(),
             key_id: "auth-k1".to_owned(),
+            lease_id: "auth-err-1".to_owned(),
             now_ms,
             reserved_micro_usd: 0,
             actual_micro_usd: 0,
+            budget_cap_micro_usd: None,
             estimated_tokens: 0,
             actual_tokens: 0,
             outcome: UpstreamOutcomeKind::PermanentAuthError,
@@ -638,12 +700,17 @@ async fn assert_live_lua_two_phase(
                 refunded_micro_usd: 0,
                 breaker_opened: false,
                 key_disabled_alert: true,
+                already_settled: false,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 250,
             }
         );
         let auth_lease = LeaseRequest {
             tenant: tenant_lua,
             provider_id: "openai".to_owned(),
             key_id: "auth-k1".to_owned(),
+            lease_id: "auth-after-disable".to_owned(),
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
             now_ms: now_ms + 999_999,
             rpm_limit: Some(100),
             tpm_limit: None,
@@ -669,10 +736,12 @@ async fn assert_live_lua_two_phase(
         let large_act_tokens = 250_000_000_000_000_u64;
         let large_cooldown = 10_000_u64;
 
-        let large_lease = LeaseRequest {
+        let mut large_lease = LeaseRequest {
             tenant: tenant_large,
             provider_id: "openai".to_owned(),
             key_id: "large-k1".to_owned(),
+            lease_id: "large-1".to_owned(),
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
             now_ms: large_now_ms,
             rpm_limit: Some(100),
             tpm_limit: None,
@@ -695,9 +764,11 @@ async fn assert_live_lua_two_phase(
             tenant: tenant_large,
             provider_id: "openai".to_owned(),
             key_id: "large-k1".to_owned(),
+            lease_id: "large-1".to_owned(),
             now_ms: large_now_ms,
             reserved_micro_usd: large_reserve,
             actual_micro_usd: large_actual,
+            budget_cap_micro_usd: Some(large_cap),
             estimated_tokens: large_est_tokens,
             actual_tokens: large_act_tokens,
             outcome: UpstreamOutcomeKind::TransientError,
@@ -710,6 +781,9 @@ async fn assert_live_lua_two_phase(
                 refunded_micro_usd: large_reserve - large_actual,
                 breaker_opened: true,
                 key_disabled_alert: false,
+                already_settled: false,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: large_actual,
             }
         );
         assert_eq!(
@@ -719,6 +793,7 @@ async fn assert_live_lua_two_phase(
                 reserved_micro_usd: 0,
             }
         );
+        large_lease.lease_id = "large-2".to_owned();
         assert_eq!(
             store.lease_and_reserve(&large_lease).await?,
             LeaseOutcome::Cooldown {
@@ -729,18 +804,26 @@ async fn assert_live_lua_two_phase(
         // 6. Negative numeric argument guard inside record_outcome.lua MUST return ERR_INVALID_ARG.
         {
             let mut conn = client.get_multiplexed_async_connection().await?;
-            let outcome_keys =
-                OutcomeKeys::build(tenant_large, "openai", "large-k1", large_now_ms)?;
+            let outcome_keys = OutcomeKeys::build(
+                tenant_large,
+                "openai",
+                "large-k1",
+                large_now_ms,
+                "neg-arg-1",
+            )?;
             let outcome_script = LuaScript::new(RECORD_OUTCOME_LUA);
             let prefix = tenant_large.prefix();
             let now_s = large_now_ms.to_string();
-            let neg_res: redis::RedisResult<(i64, i64, i64)> = outcome_script
+            let neg_res: redis::RedisResult<(i64, i64, i64, i64, i64, i64)> = outcome_script
                 .invoke_async(
                     &mut conn,
                     &[
                         outcome_keys.budget.as_str(),
                         outcome_keys.state.as_str(),
                         outcome_keys.tpm.as_str(),
+                        outcome_keys.budget_leases.as_str(),
+                        outcome_keys.probe_leases.as_str(),
+                        outcome_keys.settled.as_str(),
                     ],
                     &[
                         prefix.as_str(),
@@ -752,6 +835,8 @@ async fn assert_live_lua_two_phase(
                         "0",
                         "1",
                         "1000",
+                        "neg-arg-1",
+                        "0",
                     ],
                 )
                 .await;
@@ -767,6 +852,415 @@ async fn assert_live_lua_two_phase(
     }
     .await;
 
-    delete_keys(client, &cleanup_list).await?;
+    delete_tenant_keys(client, tenant_lua).await?;
+    delete_tenant_keys(client, tenant_large).await?;
+    test_result
+}
+
+async fn assert_live_lease_lifecycle(
+    client: &redis::Client,
+    deadline: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let store = RedisQuotaStore::new(client.clone(), deadline);
+    let t_idem = TenantNamespace::try_new([0xE5; 16])?;
+    let t_release = TenantNamespace::try_new([0xE6; 16])?;
+    let t_reap = TenantNamespace::try_new([0xE7; 16])?;
+    let t_overcap = TenantNamespace::try_new([0xE8; 16])?;
+    let now_ms = 1_770_000_000_000_u64;
+
+    for t in [t_idem, t_release, t_reap, t_overcap] {
+        delete_tenant_keys(client, t).await?;
+    }
+
+    let test_result: Result<(), Box<dyn std::error::Error>> = async {
+        // 1. Replay idempotency with concurrent second lease (proving reservation is NOT stolen!).
+        let l1 = LeaseRequest {
+            tenant: t_idem,
+            provider_id: "openai".to_owned(),
+            key_id: "idem-k1".to_owned(),
+            lease_id: "idem-1".to_owned(),
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+            now_ms,
+            rpm_limit: Some(100),
+            tpm_limit: None,
+            rpd_limit: None,
+            estimated_tokens: 100,
+            preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
+            half_open_probes: 1,
+            is_paid: true,
+            budget_cap_micro_usd: Some(1_000),
+            reserve_micro_usd: 600,
+        };
+        assert_eq!(
+            store.lease_and_reserve(&l1).await?,
+            LeaseOutcome::Leased {
+                reserved_micro_usd: 600
+            }
+        );
+
+        let mut l2 = l1.clone();
+        l2.lease_id = "idem-2".to_owned();
+        l2.reserve_micro_usd = 400;
+        assert_eq!(
+            store.lease_and_reserve(&l2).await?,
+            LeaseOutcome::Leased {
+                reserved_micro_usd: 400
+            }
+        );
+
+        // Duplicate active lease_id guard in live Redis Lua!
+        assert_eq!(
+            store.lease_and_reserve(&l2).await,
+            Err(QuotaStoreError::DuplicateLease)
+        );
+
+        let out1 = OutcomeRequest {
+            tenant: t_idem,
+            provider_id: "openai".to_owned(),
+            key_id: "idem-k1".to_owned(),
+            lease_id: "idem-1".to_owned(),
+            now_ms,
+            reserved_micro_usd: 600,
+            actual_micro_usd: 250,
+            budget_cap_micro_usd: Some(1_000),
+            estimated_tokens: 100,
+            actual_tokens: 100,
+            outcome: UpstreamOutcomeKind::TransientError,
+            failure_threshold: 2,
+            cooldown_ms: 10_000,
+        };
+        assert_eq!(
+            store.record_outcome(&out1).await?,
+            OutcomeResult {
+                refunded_micro_usd: 350,
+                breaker_opened: false,
+                key_disabled_alert: false,
+                already_settled: false,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 250,
+            }
+        );
+        // Replay MUST be a complete no-op: no double spend, no stealing idem-2's 400, no 2nd failure!
+        assert_eq!(
+            store.record_outcome(&out1).await?,
+            OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: false,
+                already_settled: true,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 250,
+            }
+        );
+        assert_eq!(
+            store.budget_snapshot(t_idem).await?,
+            BudgetSnapshot {
+                spent_micro_usd: 250,
+                reserved_micro_usd: 400,
+            }
+        );
+
+        // Reusing an already-settled lease_id after record_outcome MUST return DuplicateLease!
+        assert_eq!(
+            store.lease_and_reserve(&l1).await,
+            Err(QuotaStoreError::DuplicateLease)
+        );
+
+        // 2. release_lease freeing budget + half-open probe WITHOUT tripping breaker.
+        let trip = OutcomeRequest {
+            tenant: t_release,
+            provider_id: "anthropic".to_owned(),
+            key_id: "rel-k1".to_owned(),
+            lease_id: "rel-trip".to_owned(),
+            now_ms,
+            reserved_micro_usd: 0,
+            actual_micro_usd: 0,
+            budget_cap_micro_usd: None,
+            estimated_tokens: 0,
+            actual_tokens: 0,
+            outcome: UpstreamOutcomeKind::TransientError,
+            failure_threshold: 1,
+            cooldown_ms: 5_000,
+        };
+        assert!(store.record_outcome(&trip).await?.breaker_opened);
+        let probe_t = now_ms + 5_000;
+
+        let mut probe_lease = LeaseRequest {
+            tenant: t_release,
+            provider_id: "anthropic".to_owned(),
+            key_id: "rel-k1".to_owned(),
+            lease_id: "rel-probe-1".to_owned(),
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+            now_ms: probe_t,
+            rpm_limit: Some(100),
+            tpm_limit: None,
+            rpd_limit: None,
+            estimated_tokens: 10,
+            preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
+            half_open_probes: 1,
+            is_paid: true,
+            budget_cap_micro_usd: Some(1_000),
+            reserve_micro_usd: 500,
+        };
+        assert_eq!(
+            store.lease_and_reserve(&probe_lease).await?,
+            LeaseOutcome::Leased {
+                reserved_micro_usd: 500
+            }
+        );
+        let mut second_probe = probe_lease.clone();
+        second_probe.lease_id = "rel-probe-2".to_owned();
+        assert_eq!(
+            store.lease_and_reserve(&second_probe).await?,
+            LeaseOutcome::Cooldown { until_ms: probe_t }
+        );
+
+        let rel_req = ReleaseRequest {
+            tenant: t_release,
+            provider_id: "anthropic".to_owned(),
+            key_id: "rel-k1".to_owned(),
+            lease_id: "rel-probe-1".to_owned(),
+        };
+        assert_eq!(
+            store.release_lease(&rel_req).await?,
+            ReleaseResult {
+                released_micro_usd: 500,
+                released_probe: true,
+                already_settled: false,
+            }
+        );
+        assert_eq!(
+            store.release_lease(&rel_req).await?,
+            ReleaseResult {
+                released_micro_usd: 0,
+                released_probe: false,
+                already_settled: true,
+            }
+        );
+        assert_eq!(
+            store.budget_snapshot(t_release).await?,
+            BudgetSnapshot {
+                spent_micro_usd: 0,
+                reserved_micro_usd: 0,
+            }
+        );
+        // Reusing an already-released lease_id after release_lease MUST return DuplicateLease!
+        assert_eq!(
+            store.lease_and_reserve(&probe_lease).await,
+            Err(QuotaStoreError::DuplicateLease)
+        );
+        // Immediately acquire replacement half-open probe cleanly!
+        assert_eq!(
+            store.lease_and_reserve(&second_probe).await?,
+            LeaseOutcome::Leased {
+                reserved_micro_usd: 500
+            }
+        );
+
+        // Verify ALL THREE Lua scripts are cached in Redis 7 under computed EVALSHA digests!
+        {
+            let mut conn = client.get_multiplexed_async_connection().await?;
+            let exists: Vec<u8> = redis::cmd("SCRIPT")
+                .arg("EXISTS")
+                .arg(store.lease_script_sha1())
+                .arg(store.outcome_script_sha1())
+                .arg(store.release_script_sha1())
+                .query_async(&mut conn)
+                .await?;
+            assert_eq!(
+                exists,
+                vec![1, 1, 1],
+                "expected all 3 Lua scripts cached in Redis 7 under computed EVALSHA digests"
+            );
+        }
+
+        // 3. TTL lazy reaping for both cross-key budget reservations and half-open probes.
+        let orphan_paid = LeaseRequest {
+            tenant: t_reap,
+            provider_id: "openai".to_owned(),
+            key_id: "reap-a".to_owned(),
+            lease_id: "orphan-paid-1".to_owned(),
+            lease_ttl_ms: 1_000,
+            now_ms,
+            rpm_limit: Some(100),
+            tpm_limit: None,
+            rpd_limit: None,
+            estimated_tokens: 10,
+            preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
+            half_open_probes: 1,
+            is_paid: true,
+            budget_cap_micro_usd: Some(1_000),
+            reserve_micro_usd: 800,
+        };
+        assert_eq!(
+            store.lease_and_reserve(&orphan_paid).await?,
+            LeaseOutcome::Leased {
+                reserved_micro_usd: 800
+            }
+        );
+
+        let mut key_b = LeaseRequest {
+            key_id: "reap-b".to_owned(),
+            lease_id: "reap-b-early".to_owned(),
+            now_ms: now_ms + 500,
+            reserve_micro_usd: 300,
+            ..orphan_paid.clone()
+        };
+        assert_eq!(
+            store.lease_and_reserve(&key_b).await?,
+            LeaseOutcome::BudgetExceeded {
+                committed_micro_usd: 800
+            }
+        );
+
+        key_b.lease_id = "reap-b-after".to_owned();
+        key_b.now_ms = now_ms + 1_000;
+        key_b.reserve_micro_usd = 900;
+        assert_eq!(
+            store.lease_and_reserve(&key_b).await?,
+            LeaseOutcome::Leased {
+                reserved_micro_usd: 900
+            }
+        );
+        assert_eq!(
+            store.budget_snapshot(t_reap).await?,
+            BudgetSnapshot {
+                spent_micro_usd: 0,
+                reserved_micro_usd: 900,
+            }
+        );
+
+        // Half-open probe lazy TTL reaping on key reap-c.
+        let trip_c = OutcomeRequest {
+            tenant: t_reap,
+            provider_id: "openai".to_owned(),
+            key_id: "reap-c".to_owned(),
+            lease_id: "trip-c".to_owned(),
+            now_ms,
+            reserved_micro_usd: 0,
+            actual_micro_usd: 0,
+            budget_cap_micro_usd: None,
+            estimated_tokens: 0,
+            actual_tokens: 0,
+            outcome: UpstreamOutcomeKind::TransientError,
+            failure_threshold: 1,
+            cooldown_ms: 2_000,
+        };
+        assert!(store.record_outcome(&trip_c).await?.breaker_opened);
+        let probe_c1 = LeaseRequest {
+            tenant: t_reap,
+            provider_id: "openai".to_owned(),
+            key_id: "reap-c".to_owned(),
+            lease_id: "orphan-probe-c1".to_owned(),
+            lease_ttl_ms: 1_500,
+            now_ms: now_ms + 2_000,
+            rpm_limit: Some(100),
+            tpm_limit: None,
+            rpd_limit: None,
+            estimated_tokens: 10,
+            preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
+            half_open_probes: 1,
+            is_paid: false,
+            budget_cap_micro_usd: None,
+            reserve_micro_usd: 0,
+        };
+        assert_eq!(
+            store.lease_and_reserve(&probe_c1).await?,
+            LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            }
+        );
+        let mut probe_c2 = probe_c1.clone();
+        probe_c2.lease_id = "probe-c2-early".to_owned();
+        probe_c2.now_ms = now_ms + 3_000;
+        assert_eq!(
+            store.lease_and_reserve(&probe_c2).await?,
+            LeaseOutcome::Cooldown {
+                until_ms: now_ms + 2_000
+            }
+        );
+        probe_c2.lease_id = "probe-c2-after".to_owned();
+        probe_c2.now_ms = now_ms + 3_500;
+        assert_eq!(
+            store.lease_and_reserve(&probe_c2).await?,
+            LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            }
+        );
+
+        // 4. actual > reserved exceeding budget_cap returns budget_cap_exceeded = true & blocks next paid lease.
+        let over_lease = LeaseRequest {
+            tenant: t_overcap,
+            provider_id: "openai".to_owned(),
+            key_id: "over-k1".to_owned(),
+            lease_id: "over-1".to_owned(),
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+            now_ms,
+            rpm_limit: Some(100),
+            tpm_limit: None,
+            rpd_limit: None,
+            estimated_tokens: 50,
+            preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
+            half_open_probes: 1,
+            is_paid: true,
+            budget_cap_micro_usd: Some(1_000),
+            reserve_micro_usd: 400,
+        };
+        assert_eq!(
+            store.lease_and_reserve(&over_lease).await?,
+            LeaseOutcome::Leased {
+                reserved_micro_usd: 400
+            }
+        );
+        let over_out = OutcomeRequest {
+            tenant: t_overcap,
+            provider_id: "openai".to_owned(),
+            key_id: "over-k1".to_owned(),
+            lease_id: "over-1".to_owned(),
+            now_ms,
+            reserved_micro_usd: 400,
+            actual_micro_usd: 1_300,
+            budget_cap_micro_usd: Some(1_000),
+            estimated_tokens: 50,
+            actual_tokens: 50,
+            outcome: UpstreamOutcomeKind::Success,
+            failure_threshold: 3,
+            cooldown_ms: 10_000,
+        };
+        assert_eq!(
+            store.record_outcome(&over_out).await?,
+            OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: false,
+                already_settled: false,
+                budget_cap_exceeded: true,
+                new_spent_micro_usd: 1_300,
+            }
+        );
+        let mut over_next = over_lease.clone();
+        over_next.lease_id = "over-2".to_owned();
+        over_next.reserve_micro_usd = 1;
+        assert_eq!(
+            store.lease_and_reserve(&over_next).await?,
+            LeaseOutcome::BudgetExceeded {
+                committed_micro_usd: 1_300
+            }
+        );
+
+        // Keep probe_lease mutable warning-free by testing one final non-reused assertion.
+        probe_lease.lease_id = "rel-probe-3".to_owned();
+        assert_eq!(
+            store.lease_and_reserve(&probe_lease).await?,
+            LeaseOutcome::Cooldown { until_ms: probe_t }
+        );
+
+        Ok(())
+    }
+    .await;
+
+    for t in [t_idem, t_release, t_reap, t_overcap] {
+        delete_tenant_keys(client, t).await?;
+    }
     test_result
 }

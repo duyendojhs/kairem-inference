@@ -6,6 +6,9 @@
 --   KEYS[3] = kairem:v1:{<tid>}:key:<provider>:<key_id>:rpm:<min_bucket>
 --   KEYS[4] = kairem:v1:{<tid>}:key:<provider>:<key_id>:tpm:<min_bucket>
 --   KEYS[5] = kairem:v1:{<tid>}:key:<provider>:<key_id>:rpd:<day_bucket>
+--   KEYS[6] = kairem:v1:{<tid>}:budget_leases
+--   KEYS[7] = kairem:v1:{<tid>}:key:<provider>:<key_id>:probe_leases
+--   KEYS[8] = kairem:v1:{<tid>}:settled:<lease_id>
 --
 -- ARGV:
 --   ARGV[1]  = tenant_prefix ("kairem:v1:{<32-hex>}:")
@@ -19,9 +22,11 @@
 --   ARGV[9]  = is_paid (0 or 1)
 --   ARGV[10] = budget_cap_micro_usd (<=0 means unset)
 --   ARGV[11] = reserve_micro_usd
+--   ARGV[12] = lease_id (non-empty segment, no ':')
+--   ARGV[13] = lease_ttl_ms (>= 1)
 
 local prefix = ARGV[1]
-if #KEYS ~= 5
+if #KEYS ~= 8
   or type(prefix) ~= "string"
   or #prefix ~= 45
   or not string.match(prefix, "^kairem:v1:{[0-9a-f]+}:$")
@@ -47,6 +52,8 @@ local half_open_probes = tonumber(ARGV[8]) or 1
 local is_paid = tonumber(ARGV[9]) or 0
 local budget_cap = tonumber(ARGV[10]) or 0
 local reserve_micro_usd = tonumber(ARGV[11]) or 0
+local lease_id = ARGV[12]
+local lease_ttl_ms = tonumber(ARGV[13]) or 0
 
 if now_ms < 0
   or estimated_tokens < 0
@@ -54,15 +61,70 @@ if now_ms < 0
   or preemptive_pct > 100
   or half_open_probes < 0
   or reserve_micro_usd < 0
+  or type(lease_id) ~= "string"
+  or #lease_id == 0
+  or string.find(lease_id, ":", 1, true) ~= nil
+  or lease_ttl_ms < 1
 then
   return redis.error_reply("ERR_INVALID_ARG")
 end
 
+-- 0. Lazy orphan reaping before duplicate/cooldown/budget checks.
+-- Format large integers with "%.0f" so Lua 5.1 never emits "%.14g" scientific notation (>= 1e14).
+local budget_entries = redis.call("HGETALL", KEYS[6])
+if #budget_entries > 0 then
+  local current_reserved = nil
+  local total_release = 0
+  for i = 1, #budget_entries, 2 do
+    local lid = budget_entries[i]
+    local val = budget_entries[i + 1]
+    local res_str, exp_str = string.match(val, "^(%d+):(%d+)$")
+    local entry_res = tonumber(res_str) or 0
+    local exp_ms = tonumber(exp_str) or 0
+    if exp_ms <= now_ms then
+      redis.call("HDEL", KEYS[6], lid)
+      if entry_res > 0 then
+        if current_reserved == nil then
+          current_reserved = tonumber(redis.call("HGET", KEYS[1], "reserved_micro_usd")) or 0
+        end
+        local release = math.min(current_reserved, entry_res)
+        current_reserved = current_reserved - release
+        total_release = total_release + release
+      end
+    end
+  end
+  if total_release > 0 then
+    redis.call("HINCRBY", KEYS[1], "reserved_micro_usd", string.format("%.0f", -total_release))
+  end
+end
+
+local probe_entries = redis.call("HGETALL", KEYS[7])
+local reaped_probes = 0
+for i = 1, #probe_entries, 2 do
+  local lid = probe_entries[i]
+  local exp_ms = tonumber(probe_entries[i + 1]) or 0
+  if exp_ms <= now_ms then
+    redis.call("HDEL", KEYS[7], lid)
+    reaped_probes = reaped_probes + 1
+  end
+end
+local active_probes = tonumber(redis.call("HLEN", KEYS[7])) or 0
+if reaped_probes > 0 then
+  redis.call("HSET", KEYS[2], "half_open_inflight", active_probes)
+end
+
+-- Duplicate active or already-settled lease guard.
+if redis.call("HEXISTS", KEYS[6], lease_id) == 1
+  or redis.call("HEXISTS", KEYS[7], lease_id) == 1
+  or redis.call("EXISTS", KEYS[8]) == 1
+then
+  return redis.error_reply("ERR_DUPLICATE_LEASE")
+end
+
 -- 1. Key disabled check (permanent 401/403).
-local state = redis.call("HMGET", KEYS[2], "disabled", "cooldown_until_ms", "half_open_inflight")
+local state = redis.call("HMGET", KEYS[2], "disabled", "cooldown_until_ms")
 local disabled = tonumber(state[1]) or 0
 local cooldown_until_ms = tonumber(state[2]) or 0
-local half_open_inflight = tonumber(state[3]) or 0
 
 if disabled ~= 0 then
   return {"KEY_DISABLED", 0}
@@ -73,7 +135,7 @@ local is_half_open_probe = false
 if cooldown_until_ms > now_ms then
   return {"COOLDOWN", cooldown_until_ms}
 elseif cooldown_until_ms > 0 then
-  if half_open_probes <= 0 or half_open_inflight >= half_open_probes then
+  if half_open_probes <= 0 or active_probes >= half_open_probes then
     return {"COOLDOWN", cooldown_until_ms}
   end
   is_half_open_probe = true
@@ -120,10 +182,16 @@ if is_paid == 1 then
   actual_reserved = reserve_micro_usd
 end
 
--- 5. All checks passed: commit budget reservation, quota counters, and half-open probe atomically.
--- Format large integers with "%.0f" so Lua 5.1 never emits "%.14g" scientific notation (>= 1e14).
+-- 5. All checks passed: commit budget reservation, lease records, quota counters, and probe atomically.
+local expires_at_ms = now_ms + lease_ttl_ms
 if is_paid == 1 and actual_reserved > 0 then
   redis.call("HINCRBY", KEYS[1], "reserved_micro_usd", string.format("%.0f", actual_reserved))
+  redis.call(
+    "HSET",
+    KEYS[6],
+    lease_id,
+    string.format("%.0f:%.0f", actual_reserved, expires_at_ms)
+  )
 end
 
 redis.call("INCRBY", KEYS[3], 1)
@@ -138,7 +206,8 @@ redis.call("INCRBY", KEYS[5], 1)
 redis.call("EXPIRE", KEYS[5], 172800)
 
 if is_half_open_probe then
-  redis.call("HINCRBY", KEYS[2], "half_open_inflight", 1)
+  redis.call("HSET", KEYS[7], lease_id, string.format("%.0f", expires_at_ms))
+  redis.call("HSET", KEYS[2], "half_open_inflight", active_probes + 1)
 end
 
 return {"LEASED", actual_reserved}

@@ -2,14 +2,40 @@
 
 use std::fmt;
 use std::future::Future;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kairem_profiles::{DEFAULT_PREEMPTIVE_PCT, RetryPolicy, SpendMode};
 use kairem_registry::{CostTier, ModelEndpoint, RequiredCapabilities};
 use kairem_storage::lua::{
-    LeaseOutcome, LeaseRequest, OutcomeRequest, QuotaStore, QuotaStoreError, UpstreamOutcomeKind,
+    DEFAULT_LEASE_TTL_MS, LeaseOutcome, LeaseRequest, OutcomeRequest, QuotaStore, QuotaStoreError,
+    UpstreamOutcomeKind,
 };
 use kairem_storage::redis::TenantNamespace;
+use ring::rand::{SecureRandom, SystemRandom};
+
+static PROCESS_LEASE_NONCE: OnceLock<u64> = OnceLock::new();
+static NEXT_LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn process_lease_nonce() -> u64 {
+    *PROCESS_LEASE_NONCE.get_or_init(|| {
+        let mut bytes = [0_u8; 8];
+        if SystemRandom::new().fill(&mut bytes).is_ok() {
+            u64::from_be_bytes(bytes)
+        } else {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
+        }
+    })
+}
+
+fn next_lease_id(attempt: u8) -> String {
+    let nonce = process_lease_nonce();
+    let seq = NEXT_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("rt-{nonce:016x}-{seq}-a{attempt}")
+}
 
 use crate::selector::{can_retry, ordered_candidates};
 use crate::snapshot::RouterHandle;
@@ -159,7 +185,8 @@ fn map_store_error(err: QuotaStoreError) -> RouteError {
         QuotaStoreError::InvalidKey(_)
         | QuotaStoreError::InvalidInput(_)
         | QuotaStoreError::CrossTenantKey
-        | QuotaStoreError::PermissionDenied => RouteError::InvalidQuotaKey,
+        | QuotaStoreError::PermissionDenied
+        | QuotaStoreError::DuplicateLease => RouteError::InvalidQuotaKey,
     }
 }
 
@@ -285,7 +312,7 @@ impl<S: QuotaStore> Router<S> {
         let mut alerts: Vec<OperatorAlert> = Vec::new();
 
         loop {
-            let mut leased_target: Option<(usize, &ModelEndpoint, u64)> = None;
+            let mut leased_target: Option<(usize, &ModelEndpoint, u64, String)> = None;
             let mut saw_budget_exceeded = false;
 
             for offset in 0..candidates.len() {
@@ -301,10 +328,13 @@ impl<S: QuotaStore> Router<S> {
                     0
                 };
 
+                let lease_id = next_lease_id(attempt.saturating_add(1));
                 let lease_req = LeaseRequest {
                     tenant: req.tenant,
                     provider_id: ep.provider_id.clone(),
                     key_id: ep.key_id.clone(),
+                    lease_id: lease_id.clone(),
+                    lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
                     now_ms,
                     rpm_limit: Some(ep.quota.rpm),
                     tpm_limit: Some(ep.quota.tpm),
@@ -324,7 +354,7 @@ impl<S: QuotaStore> Router<S> {
 
                 match lease_outcome {
                     LeaseOutcome::Leased { reserved_micro_usd } => {
-                        leased_target = Some((idx, ep, reserved_micro_usd));
+                        leased_target = Some((idx, ep, reserved_micro_usd, lease_id));
                         break;
                     }
                     LeaseOutcome::Preempted85Pct
@@ -343,7 +373,7 @@ impl<S: QuotaStore> Router<S> {
                 }
             }
 
-            let Some((chosen_idx, ep, reserved_micro_usd)) = leased_target else {
+            let Some((chosen_idx, ep, reserved_micro_usd, lease_id)) = leased_target else {
                 if rule.spend_mode == SpendMode::FreeThenPaid && rule.hard_budget_cap.is_none() {
                     return Err(RouteError::BudgetCapUnset);
                 }
@@ -387,9 +417,11 @@ impl<S: QuotaStore> Router<S> {
                         tenant: req.tenant,
                         provider_id: ep.provider_id.clone(),
                         key_id: ep.key_id.clone(),
+                        lease_id,
                         now_ms,
                         reserved_micro_usd,
                         actual_micro_usd,
+                        budget_cap_micro_usd,
                         estimated_tokens,
                         actual_tokens,
                         outcome: UpstreamOutcomeKind::Success,
@@ -433,9 +465,11 @@ impl<S: QuotaStore> Router<S> {
                         tenant: req.tenant,
                         provider_id: ep.provider_id.clone(),
                         key_id: ep.key_id.clone(),
+                        lease_id,
                         now_ms,
                         reserved_micro_usd,
                         actual_micro_usd,
+                        budget_cap_micro_usd,
                         estimated_tokens,
                         actual_tokens,
                         outcome: outcome_kind,
