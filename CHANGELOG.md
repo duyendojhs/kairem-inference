@@ -28,6 +28,7 @@ Security fixes and vulnerability advisories are tracked in dedicated `### Securi
   - Implemented all 4 Wave 1 protocol codec crates (`kairem-proto-openai`, `kairem-proto-anthropic`, `kairem-proto-gemini`, `kairem-proto-ollama`) with `#![forbid(unsafe_code)]`, zero DOM expansion, and 1-byte UTF-8 SSE round-trips (`#126`, `#127`).
   - Wired multi-protocol zero-copy `Cow::Borrowed` fast-path (`kairem-gateway::pipeline`) with redacted `ProtocolError` and immediate `< 50ms` upstream abort propagation (`kairem-gateway::abort`, resilient to full-channel backpressure) (`#128`).
   - Activated offline deterministic invariant suites `i05_lossless_fast_path.rs`, `i06_semantic_integrity.rs` (4x4 matrix), `i07_sse_utf8.rs`, `i08_abort_propagation.rs`, and 3rd `cargo-fuzz` harness `sse_decoder` (`#129`), verified in Nightly run `53052463188` (`kairem-ir` 100.0%, `kairem-sse` 97.5%, `kairem-security` 100.0%; B1 `4.47x`, B3 `55.80x` vs Python).
+  - Added independent literal native provider wire fixtures for OpenAI, Anthropic, Gemini, and Ollama responses (`rust/crates/kairem-gateway/tests/provider_wire.rs`, `#135` / `#142`) and enforced `docs/HANDOFF.md` ↔ `docs/04-quality/invariant-matrix.json` verifier/count consistency in `scripts/ci/check_docs_consistency.py` (`#141`).
 
 ### Security
 

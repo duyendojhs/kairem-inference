@@ -2,8 +2,8 @@
 
 - **Repository:** `duyendojhs/kairem-inference` (Single Owner: `@duyendojhs`)
 - **Contract Baseline:** [`docs/BUILD-CONTRACT.md`](BUILD-CONTRACT.md) **v1.0 (Frozen for S0–S6)**
-- **Snapshot Date:** `2026-12-31`
-- **Verified `main` SHA (Pre-Handoff):** `f9e0bb4`
+- **Snapshot Date:** `2027-01-01`
+- **Verified `main` SHA (Pre-Handoff):** `a57acf5`
 
 ## 1. Completed Milestones (`S0`, `S0.1`, `S0.2`, `S1`, `S2`)
 
@@ -21,8 +21,9 @@
 | Wave 1 Protocol Codecs (`I-06`, `I-07`) | Bidirectional `ProtocolCodec` implementations with `#![forbid(unsafe_code)]`, zero DOM expansion, and 1-byte UTF-8 SSE tests across `kairem-proto-openai`, `kairem-proto-anthropic`, `kairem-proto-gemini`, and `kairem-proto-ollama` | #126, #127 |
 | Multi-Protocol Gateway & `< 50ms` Abort (`I-05`, `I-08`) | `kairem-gateway::pipeline` (zero-alloc `Codec` enum, `Cow::Borrowed` zero-copy fast-path, redacted `ProtocolError`, `StreamTranslator`) and `kairem-gateway::abort` (`tokio::sync::watch` `AbortHandle`/`AbortSignal`, `ClientStream` abort-on-drop, biased-select `bridge_stream` resilient to full-channel backpressure) | #128 |
 | S2 Invariant Exit Gate & Fuzzing (`I-05..I-08`, `I-14`) | Offline deterministic suites `i05_lossless_fast_path.rs`, `i06_semantic_integrity.rs` (4x4 matrix), `i07_sse_utf8.rs`, `i08_abort_propagation.rs`, 3rd `cargo-fuzz` harness (`sse_decoder`), and `docs/04-quality/invariant-matrix.json` promotion | #129 |
+| Independent Provider Wire Fixtures (`I-06`) | Literal native response payloads decoded independently of production encoders across OpenAI, Anthropic, Gemini, and Ollama (`provider_wire.rs`) | #142 (`#135`) |
 
-## 2. Verified Sprint S2 Exit Gate Evidence (`main` @ `f9e0bb4`)
+## 2. Verified Sprint S2 Exit Gate Evidence (`main` @ `a57acf5`)
 
 ### Active Invariant Verifiers (`docs/04-quality/invariant-matrix.json`, `14/19` Active, Zero Skips)
 - **`I-01` (Active / Full):** `rust/tests/invariants/i01_zpr.rs`, `rust/crates/kairem-gateway/tests/zpr_dispatch.rs`
@@ -30,7 +31,7 @@
 - **`I-03` (Active / Partial — S3 Redis ACL/Lua pending):** `rust/tests/invariants/i03_tenant_isolation.rs`, `rust/crates/kairem-gateway/tests/auth_boundary.rs`, `rust/crates/kairem-storage/tests/tenant_schema.sql`, `rust/crates/kairem-storage/examples/redis_smoke.rs`
 - **`I-04` (Active / Full):** `rust/tests/invariants/i04_ssrf_guard.rs`, `rust/crates/kairem-gateway/tests/ssrf_transport.rs`
 - **`I-05` (Active / Full):** `rust/tests/invariants/i05_lossless_fast_path.rs`
-- **`I-06` (Active / Full):** `rust/tests/invariants/i06_semantic_integrity.rs`
+- **`I-06` (Active / Full):** `rust/tests/invariants/i06_semantic_integrity.rs`, `rust/crates/kairem-gateway/tests/provider_wire.rs`
 - **`I-07` (Active / Full):** `rust/tests/invariants/i07_sse_utf8.rs`
 - **`I-08` (Active / Full):** `rust/tests/invariants/i08_abort_propagation.rs`
 - **`I-10` (Active / Full):** `rust/tests/invariants/i10_audit_chain.rs`, `rust/crates/kairem-storage/tests/tenant_schema.sql`
@@ -40,13 +41,13 @@
 - **`I-15` (Active / Partial — S5 `kairem-router`/`kairem-storage` pending):** `scripts/ci/run_checks.py`, `scripts/ci/check_mutations.py`, `benchmarks/rust-vs-python/mutation_gate.py`, `scripts/verify.sh`
 - **`I-16` (Active / Full):** `scripts/ci/check_action_shas.py`, `scripts/ci/check_single_owner.py`, `scripts/ci/check_path_ownership.py`, `scripts/ci/check_rust_boundaries.py`
 
-### Live Green Workflow Runs on `main` (`f9e0bb4`)
-- **Continuous Integration (`CI Gate`):** [Run `53052455146`](https://github.com/duyendojhs/kairem-inference/actions/runs/53052455146) (`success`, `0` annotations)
-- **Security Checks (`Security Gate`):** [Run `53052454850`](https://github.com/duyendojhs/kairem-inference/actions/runs/53052454850) (`success`, `0` annotations)
-- **OpenSSF Scorecard:** [Run `53052454867`](https://github.com/duyendojhs/kairem-inference/actions/runs/53052454867) (`success`, `0` annotations; `Fuzzing = 10/10`, `CII-Best-Practices = 5/10 Passing`)
-- **Nightly Verification (Mutations + B1/B3 Smoke):** [Run `53052463188`](https://github.com/duyendojhs/kairem-inference/actions/runs/53052463188) (`success`)
+### Live Green Workflow Runs on `main` (`a57acf5`)
+- **Continuous Integration (`CI Gate`):** [Run `53056159777`](https://github.com/duyendojhs/kairem-inference/actions/runs/53056159777) (`success`, `0` annotations)
+- **Security Checks (`Security Gate`):** [Run `53056159782`](https://github.com/duyendojhs/kairem-inference/actions/runs/53056159782) (`success`, `0` annotations)
+- **OpenSSF Scorecard:** [Run `53056159816`](https://github.com/duyendojhs/kairem-inference/actions/runs/53056159816) (`success`, `0` annotations; `Fuzzing = 10/10`, `CII-Best-Practices = 5/10 Passing`)
+- **Nightly Verification (Mutations + B1/B3 Smoke):** [Run `53052463188`](https://github.com/duyendojhs/kairem-inference/actions/runs/53052463188) (`success`; latest Nightly run, executed on `f9e0bb4` via `workflow_dispatch`, before the test-only `#142`; Nightly is schedule/`workflow_dispatch`-only and does not trigger on push)
 
-### Live Nightly `cargo-mutants` & B1/B3 Benchmark Results (Run `53052463188`)
+### Live Nightly `cargo-mutants` & B1/B3 Benchmark Results (Run `53052463188`, `f9e0bb4`)
 - **Rust Mutation Kill Rates (`floor = 80%`, `timeout = 0`):**
   - `kairem-ir`: `26/26` = **`100.0%`** (`0` missed, `3` unviable)
   - `kairem-sse`: `39/40` = **`97.5%`** (`1` missed, `6` unviable, completed in `11s`)

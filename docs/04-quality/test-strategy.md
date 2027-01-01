@@ -18,6 +18,7 @@ Tests themselves are continuously audited so green CI never hides broken guards:
 - **Python AST Mutation Gate (`check_mutations.py >= 80%`, Active in S0.2):** Mutates production guard logic across `scripts/ci/*.py` (`Compare`, `BoolOp`, `not`, `return`/`if` booleans) and fails CI if kill score drops below `80%` (`python scripts/ci/run_checks.py --mode mutation`).
 - **Zero Silent Skips (`I-13`):** `check_no_skips.py` statically rejects `#[ignore]`, `pytest.skip`, `xit`, `.only`, and JUnit skipped/zero-test suites (with XXE guard).
 - **Invariant Bijection (`I-14`):** `check_invariants.py` validates 1-to-1 mapping of `I-01..I-19` in `docs/04-quality/invariant-matrix.json` with zero dangling verifiers.
+- **Handoff ↔ Matrix Consistency (`#141`):** `check_docs_consistency.py` enforces that `docs/HANDOFF.md` lists every active invariant verifier in matrix order and matches the active/total invariant count, with negative self-tests for drift.
 - **Early Mutation Testing Gate (`cargo-mutants >= 80%`, `ADR-012`):**
   - **Starts in Sprint S1** as an early quality gate targeting **`>= 80%` mutation kill score** on **`kairem-ir`**, **`kairem-security`** (crypto/AAD/redaction/auth), and **`kairem-sse`** (1-byte SSE/NDJSON framing & UTF-8 safety) to prevent late test debt.
   - **Mandatory Release Gate (`S5`–`S6`):** Expands across critical routing/budget paths (`kairem-router`, `kairem-storage`) and blocks release if kill score drops below `80%` (`I-15`).
