@@ -1,5 +1,6 @@
 //! 1-byte chunk and split multi-byte UTF-8 safe WHATWG SSE decoder and encoder (I-07).
 
+use crate::{find_byte, find_byte2};
 use std::fmt;
 
 /// A decoded Server-Sent Event frame.
@@ -45,7 +46,7 @@ struct FrameState {
 
 impl FrameState {
     fn process_line(&mut self, line: &[u8]) -> Result<(), SseError> {
-        let (field, value) = match memchr::memchr(b':', line) {
+        let (field, value) = match find_byte(b':', line) {
             Some(0) => return Ok(()),
             Some(colon) => {
                 let (field, rest) = line.split_at(colon);
@@ -147,7 +148,7 @@ impl SseDecoder {
     pub fn feed(&mut self, mut chunk: &[u8]) -> Result<Vec<SseEvent>, SseError> {
         let mut events = Vec::new();
 
-        while let Some(pos) = memchr::memchr2(b'\r', b'\n', chunk) {
+        while let Some(pos) = find_byte2(b'\r', b'\n', chunk) {
             let (prefix, rest) = chunk.split_at(pos);
             let Some((&delim, tail)) = rest.split_first() else {
                 break;
@@ -190,12 +191,14 @@ impl SseDecoder {
     }
 
     fn push_line_bytes(&mut self, bytes: &[u8]) -> Result<(), SseError> {
-        let next = self.frame.frame_bytes.saturating_add(bytes.len());
-        if next > self.max_frame_bytes {
-            return Err(SseError::FrameTooLarge {
+        let next = self
+            .frame
+            .frame_bytes
+            .checked_add(bytes.len())
+            .filter(|&n| n <= self.max_frame_bytes)
+            .ok_or(SseError::FrameTooLarge {
                 limit: self.max_frame_bytes,
-            });
-        }
+            })?;
         self.frame.frame_bytes = next;
         self.line_buf.extend_from_slice(bytes);
         Ok(())
@@ -212,6 +215,28 @@ impl SseDecoder {
     }
 }
 
+/// Splits the next SSE `data:` line from `rest` across `\r\n`, `\n`, or bare `\r`.
+///
+/// Returns `(line, Some(remaining))` when a line break was consumed (strictly
+/// shrinking `remaining.len() < rest.len()`), or `(rest, None)` for the final line.
+fn next_sse_data_line(rest: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match find_byte2(b'\r', b'\n', rest) {
+        Some(pos) => {
+            let (line, rem) = rest.split_at(pos);
+            let Some((&delim, after_delim)) = rem.split_first() else {
+                return (line, None);
+            };
+            let next = if delim == b'\r' {
+                after_delim.strip_prefix(b"\n").unwrap_or(after_delim)
+            } else {
+                after_delim
+            };
+            (line, Some(next))
+        }
+        None => (rest, None),
+    }
+}
+
 /// Appends an encoded SSE event frame directly into `out` without allocating
 /// an intermediate frame buffer.
 ///
@@ -224,7 +249,7 @@ pub fn encode_sse_event_into(
     data: &str,
 ) -> Result<(), SseError> {
     if let Some(name) = event
-        && memchr::memchr2(b'\r', b'\n', name.as_bytes()).is_some()
+        && find_byte2(b'\r', b'\n', name.as_bytes()).is_some()
     {
         return Err(SseError::InvalidEventName);
     }
@@ -238,25 +263,12 @@ pub fn encode_sse_event_into(
     let mut rest = data.as_bytes();
     loop {
         out.extend_from_slice(b"data: ");
-        match memchr::memchr2(b'\r', b'\n', rest) {
-            Some(pos) => {
-                let (line, rem) = rest.split_at(pos);
-                out.extend_from_slice(line);
-                out.push(b'\n');
-                let Some((&delim, after_delim)) = rem.split_first() else {
-                    break;
-                };
-                rest = if delim == b'\r' {
-                    after_delim.strip_prefix(b"\n").unwrap_or(after_delim)
-                } else {
-                    after_delim
-                };
-            }
-            None => {
-                out.extend_from_slice(rest);
-                out.push(b'\n');
-                break;
-            }
+        let (line, next) = next_sse_data_line(rest);
+        out.extend_from_slice(line);
+        out.push(b'\n');
+        match next {
+            Some(rem) => rest = rem,
+            None => break,
         }
     }
     out.push(b'\n');
@@ -532,5 +544,95 @@ mod tests {
             buf,
             b"prefix\nevent: delta\ndata: a\ndata: b\n\ndata: [DONE]\n\n"
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{SseDecoder, SseError, encode_sse_event_into, next_sse_data_line};
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_encode_sse_event_into_rejects_bad_event_without_mutating_out() {
+        const BAD_EVENTS: [&str; 7] = ["\r", "\n", "\r\n", "a\r", "a\n", "\ra", "\na"];
+        let idx: usize = kani::any();
+        kani::assume(idx < BAD_EVENTS.len());
+
+        let mut out = Vec::with_capacity(4);
+        out.extend_from_slice(b"p\n");
+        let res = encode_sse_event_into(&mut out, Some(BAD_EVENTS[idx]), "payload");
+        assert_eq!(res, Err(SseError::InvalidEventName));
+        assert_eq!(out, b"p\n");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_next_sse_data_line_strips_crlf_and_strictly_terminates() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let input = &buf[..len];
+
+        let (line, next) = next_sse_data_line(input);
+        // Universal quantifier: emitted data line never contains CR or LF.
+        if !line.is_empty() {
+            let i: usize = kani::any();
+            kani::assume(i < line.len());
+            assert_ne!(line[i], b'\r');
+            assert_ne!(line[i], b'\n');
+        }
+        match next {
+            Some(rem) => {
+                // Strict termination: every step consumes 1 (`\r`/`\n`) or 2 (`\r\n`) bytes.
+                assert!(rem.len() < input.len());
+                let consumed = input.len() - line.len() - rem.len();
+                assert!(consumed == 1 || consumed == 2);
+                if consumed == 2 {
+                    assert_eq!(&input[line.len()..line.len() + 2], b"\r\n");
+                } else {
+                    let delim = input[line.len()];
+                    assert!(delim == b'\r' || delim == b'\n');
+                }
+            }
+            None => assert_eq!(line.len(), input.len()),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_sse_decoder_frame_budget_no_overflow() {
+        // Prove push_line_bytes enforces max_frame_bytes fail-closed for arbitrary
+        // existing frame_bytes (up to usize::MAX) and arbitrary chunk lengths.
+        let limit: usize = kani::any();
+        let initial_frame_bytes: usize = kani::any();
+        let buf: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        kani::assume(initial_frame_bytes <= limit);
+
+        let mut decoder = SseDecoder::with_max_frame_bytes(limit);
+        decoder.frame.frame_bytes = initial_frame_bytes;
+
+        match decoder.push_line_bytes(&buf[..len]) {
+            Ok(()) => {
+                assert!(decoder.frame.frame_bytes <= limit);
+                assert_eq!(decoder.line_buf.len(), len);
+                assert_eq!(
+                    decoder.frame.frame_bytes,
+                    initial_frame_bytes.checked_add(len).unwrap()
+                );
+            }
+            Err(SseError::FrameTooLarge { limit: err_limit }) => {
+                assert_eq!(err_limit, limit);
+                assert!(
+                    initial_frame_bytes
+                        .checked_add(len)
+                        .is_none_or(|n| n > limit)
+                );
+                assert_eq!(decoder.frame.frame_bytes, initial_frame_bytes);
+                assert!(decoder.line_buf.is_empty());
+            }
+            Err(_) => unreachable!("push_line_bytes only returns FrameTooLarge"),
+        }
     }
 }

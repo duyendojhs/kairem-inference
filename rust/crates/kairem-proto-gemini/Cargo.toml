@@ -13,3 +13,6 @@ serde_json = { version = "1", features = ["raw_value"] }
 
 [dev-dependencies]
 kairem-sse = { path = "../kairem-sse" }
+
+[lints]
+workspace = true

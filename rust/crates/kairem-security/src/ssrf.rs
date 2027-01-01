@@ -719,3 +719,53 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::is_blocked_ip;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[kani::proof]
+    fn prove_blocked_ipv4_all_ranges() {
+        let o: [u8; 4] = kani::any();
+        let ip = IpAddr::V4(Ipv4Addr::from(o));
+        let blocked = is_blocked_ip(ip);
+
+        // Exhaustive over all 2^32 IPv4 addresses via independent numeric range specs.
+        let must_block = o[0] == 0
+            || o[0] == 10
+            || (o[0] == 100 && o[1] >= 64 && o[1] <= 127)
+            || o[0] == 127
+            || (o[0] == 169 && o[1] == 254)
+            || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+            || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+            || (o[0] == 192 && o[1] == 168)
+            || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+            || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+            || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+            || o[0] >= 224;
+
+        assert_eq!(blocked, must_block);
+    }
+
+    #[kani::proof]
+    fn prove_blocked_ipv6_all_ranges() {
+        let s: [u16; 8] = kani::any();
+        let v6 = Ipv6Addr::from(s);
+        let ip = IpAddr::V6(v6);
+        let n = u128::from(v6);
+
+        // Independent u128 CIDR prefix specification over all 2^128 IPv6 addresses.
+        let must_block = (n >> 32) == 0
+            || (n >> 32) == 0xffff
+            || (n >> 32) == 0x0064_ff9b_0000_0000_0000_0000
+            || (n >> 80) == 0x0064_ff9b_0001
+            || (n >> 64) == 0x0100_0000_0000_0000
+            || (n >> 96) == 0x2001_0db8
+            || (n >> 121) == 0x7e
+            || (n >> 118) == 0x3fa
+            || (n >> 120) == 0xff;
+
+        assert_eq!(is_blocked_ip(ip), must_block);
+    }
+}
