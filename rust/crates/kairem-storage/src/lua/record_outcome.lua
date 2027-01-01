@@ -1,0 +1,113 @@
+-- Phase 2 — Post-Outcome atomic budget reconciliation & circuit-breaker update (ADR-006, I-03, I-09, I-17).
+--
+-- KEYS:
+--   KEYS[1] = kairem:v1:{<tid>}:budget
+--   KEYS[2] = kairem:v1:{<tid>}:key:<provider>:<key_id>:state
+--   KEYS[3] = kairem:v1:{<tid>}:key:<provider>:<key_id>:tpm:<min_bucket>
+--
+-- ARGV:
+--   ARGV[1] = tenant_prefix ("kairem:v1:{<32-hex>}:")
+--   ARGV[2] = now_ms
+--   ARGV[3] = reserved_micro_usd
+--   ARGV[4] = actual_micro_usd
+--   ARGV[5] = estimated_tokens
+--   ARGV[6] = actual_tokens
+--   ARGV[7] = outcome_code (0 = Success, 1 = TransientError, 2 = PermanentAuthError)
+--   ARGV[8] = failure_threshold
+--   ARGV[9] = cooldown_ms
+
+local prefix = ARGV[1]
+if #KEYS ~= 3
+  or type(prefix) ~= "string"
+  or #prefix ~= 45
+  or not string.match(prefix, "^kairem:v1:{[0-9a-f]+}:$")
+  or prefix == "kairem:v1:{00000000000000000000000000000000}:"
+then
+  return redis.error_reply("ERR_CROSS_TENANT_KEY")
+end
+
+for i = 1, #KEYS do
+  local key = KEYS[i]
+  if type(key) ~= "string" or string.sub(key, 1, #prefix) ~= prefix then
+    return redis.error_reply("ERR_CROSS_TENANT_KEY")
+  end
+end
+
+local now_ms = tonumber(ARGV[2]) or 0
+local reserved_micro_usd = tonumber(ARGV[3]) or 0
+local actual_micro_usd = tonumber(ARGV[4]) or 0
+local estimated_tokens = tonumber(ARGV[5]) or 0
+local actual_tokens = tonumber(ARGV[6]) or 0
+local outcome_code = tonumber(ARGV[7])
+local failure_threshold = tonumber(ARGV[8]) or 1
+local cooldown_ms = tonumber(ARGV[9]) or 0
+
+if now_ms < 0
+  or reserved_micro_usd < 0
+  or actual_micro_usd < 0
+  or estimated_tokens < 0
+  or actual_tokens < 0
+  or failure_threshold < 1
+  or cooldown_ms < 0
+then
+  return redis.error_reply("ERR_INVALID_ARG")
+end
+
+if outcome_code ~= 0 and outcome_code ~= 1 and outcome_code ~= 2 then
+  return redis.error_reply("ERR_INVALID_OUTCOME")
+end
+
+-- 1. Reconcile micro-USD reservation atomically (never underflows reserved below 0).
+-- Format large integers with "%.0f" so Lua 5.1 never emits "%.14g" scientific notation (>= 1e14).
+local refunded = 0
+if reserved_micro_usd > 0 or actual_micro_usd > 0 then
+  local current_reserved = tonumber(redis.call("HGET", KEYS[1], "reserved_micro_usd")) or 0
+  local release = math.min(current_reserved, reserved_micro_usd)
+  if release > 0 then
+    redis.call("HINCRBY", KEYS[1], "reserved_micro_usd", string.format("%.0f", -release))
+  end
+  if actual_micro_usd > 0 then
+    redis.call("HINCRBY", KEYS[1], "spent_micro_usd", string.format("%.0f", actual_micro_usd))
+  end
+  if reserved_micro_usd > actual_micro_usd then
+    refunded = reserved_micro_usd - actual_micro_usd
+  end
+end
+
+-- 2. Reconcile TPM delta if actual token usage exceeded estimate.
+if actual_tokens > estimated_tokens then
+  local delta_tokens = actual_tokens - estimated_tokens
+  redis.call("INCRBY", KEYS[3], string.format("%.0f", delta_tokens))
+  redis.call("EXPIRE", KEYS[3], 120)
+end
+
+-- 3. Update key health / circuit-breaker state.
+local breaker_opened = 0
+local key_disabled_alert = 0
+
+if outcome_code == 0 then
+  redis.call("HSET", KEYS[2], "failures", 0, "cooldown_until_ms", 0, "half_open_inflight", 0)
+elseif outcome_code == 1 then
+  local state = redis.call("HMGET", KEYS[2], "cooldown_until_ms", "half_open_inflight")
+  local prev_cooldown = tonumber(state[1]) or 0
+  local prev_inflight = tonumber(state[2]) or 0
+  local was_half_open = (prev_inflight > 0) or (prev_cooldown > 0 and prev_cooldown <= now_ms)
+
+  local failures = redis.call("HINCRBY", KEYS[2], "failures", 1)
+  if failures >= failure_threshold or was_half_open then
+    redis.call(
+      "HSET",
+      KEYS[2],
+      "cooldown_until_ms",
+      string.format("%.0f", now_ms + cooldown_ms),
+      "half_open_inflight",
+      0
+    )
+    breaker_opened = 1
+  end
+elseif outcome_code == 2 then
+  redis.call("HSET", KEYS[2], "disabled", 1, "half_open_inflight", 0)
+  key_disabled_alert = 1
+end
+
+return {refunded, breaker_opened, key_disabled_alert}
