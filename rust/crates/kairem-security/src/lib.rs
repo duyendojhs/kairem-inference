@@ -4,6 +4,7 @@
 
 pub mod audit;
 pub mod auth;
+pub mod node_auth;
 pub mod privacy;
 pub mod ssrf;
 pub mod vault;

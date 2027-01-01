@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod canonical;
+pub mod tunnel;
 
 pub use canonical::{
     CanonicalRequest, CanonicalResponse, CodecError, ContentBlock, Dialect, FinishReason, Message,
