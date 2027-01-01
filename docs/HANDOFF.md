@@ -39,7 +39,7 @@
 
 ## 2. Verified Sprint S4 / S4.1 Exit Gate Evidence (Pre-Handoff `main` @ `f8b07d6`)
 
-### Active Invariant Verifiers (`docs/04-quality/invariant-matrix.json`, `18/19` Active, Zero Skips)
+### Active Invariant Verifiers (`docs/04-quality/invariant-matrix.json`, `19/19` Active, Zero Skips)
 - **`I-01` (Active / Full):** `rust/tests/invariants/i01_zpr.rs`, `rust/crates/kairem-gateway/tests/zpr_dispatch.rs`
 - **`I-02` (Active / Full):** `rust/tests/invariants/i02_secret_redaction.rs`, `rust/tests/invariants/i01_zpr.rs`
 - **`I-03` (Active / Full):** `rust/tests/invariants/i03_tenant_isolation.rs`, `rust/crates/kairem-gateway/tests/auth_boundary.rs`, `rust/crates/kairem-storage/tests/tenant_schema.sql`, `rust/crates/kairem-storage/examples/redis_smoke.rs`, `rust/crates/kairem-storage/src/lua.rs`
@@ -58,6 +58,7 @@
 - **`I-16` (Active / Full):** `scripts/ci/check_action_shas.py`, `scripts/ci/check_single_owner.py`, `scripts/ci/check_path_ownership.py`, `scripts/ci/check_rust_boundaries.py`
 - **`I-17` (Active / Full):** `rust/tests/invariants/i17_zero_unintended_spend.rs`
 - **`I-18` (Active / Full):** `rust/tests/invariants/i18_key_pool_parity.rs`
+- **`I-19` (Active / Full):** `ml/oracle/verify_parity.py`
 
 ### Formal Verification & Nightly Quality Gates
 - **Kani Bounded Model Checking (`20/20` proofs verified across 8 crates):** `kairem-ir`, `kairem-security`, `kairem-sse`, `kairem-gateway`, `kairem-profiles`, `kairem-registry`, `kairem-router`, `kairem-node`.
