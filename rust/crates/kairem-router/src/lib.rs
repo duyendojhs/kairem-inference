@@ -1,0 +1,1220 @@
+//! Deterministic, fail-closed, quota-aware, multi-tier LLM routing engine
+//! (ADR-004, ADR-006, I-01, I-03, I-09, I-16, I-17, I-18).
+
+#![forbid(unsafe_code)]
+
+mod affinity;
+mod executor;
+mod selector;
+mod snapshot;
+
+pub use affinity::{PrefixAffinityKey, affinity_score, prefix_fingerprint};
+pub use executor::{
+    DispatchResult, OperatorAlert, RouteError, RouteRequest, Router, SelectedTarget,
+    UpstreamOutcome,
+};
+pub use selector::{can_retry, is_tier_allowed, ordered_candidates, reconcile_budget};
+pub use snapshot::{RouterHandle, RoutingSnapshot};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use kairem_ir::Dialect;
+    use kairem_profiles::{
+        CircuitBreakerPolicy, CompiledPolicy, HardBudgetCap, RetryPolicy, RoutingRule, SpendMode,
+    };
+    use kairem_registry::{
+        Capabilities, CostTier, EndpointQuota, ModelEndpoint, ModelPricing, ModelRegistry,
+        RequiredCapabilities,
+    };
+    use kairem_storage::lua::{InMemoryQuotaStore, QuotaStore};
+    use kairem_storage::redis::TenantNamespace;
+
+    use super::*;
+
+    const TENANT_A: [u8; 16] = [0xAA; 16];
+    const TENANT_B: [u8; 16] = [0xBB; 16];
+    const BASE_NOW_MS: u64 = 1_700_000_000_000;
+
+    fn tenant_ns(id: [u8; 16]) -> TenantNamespace {
+        TenantNamespace::try_new(id).expect("non-nil tenant id")
+    }
+
+    fn make_endpoint(
+        provider: &str,
+        key: &str,
+        tier: CostTier,
+        tenant_owner: Option<[u8; 16]>,
+        weight: u32,
+    ) -> ModelEndpoint {
+        ModelEndpoint {
+            provider_id: provider.to_owned(),
+            key_id: key.to_owned(),
+            canonical_model: "gpt-4o".to_owned(),
+            upstream_model: format!("{provider}/gpt-4o"),
+            dialect: Dialect::OpenAi,
+            cost_tier: tier,
+            tenant_owner,
+            weight,
+            capabilities: Capabilities {
+                tools: true,
+                vision: false,
+                structured_json: true,
+                max_context_tokens: 128_000,
+            },
+            pricing: if tier == CostTier::Tier2Paid {
+                ModelPricing {
+                    input_micro_usd_per_1k: 1_000,
+                    output_micro_usd_per_1k: 2_000,
+                }
+            } else {
+                ModelPricing::default()
+            },
+            quota: EndpointQuota {
+                rpm: 100,
+                tpm: 100_000,
+                rpd: 1_000,
+            },
+        }
+    }
+
+    fn make_rule(spend_mode: SpendMode, cap: Option<u64>) -> RoutingRule {
+        RoutingRule {
+            name: "gpt-4o-default".to_owned(),
+            canonical_model: "gpt-4o".to_owned(),
+            priority: 1,
+            spend_mode,
+            hard_budget_cap: cap.map(|v| HardBudgetCap::try_new(v).expect("valid cap")),
+            retry: RetryPolicy::try_new(3, 50, 500).expect("valid retry"),
+            breaker: CircuitBreakerPolicy::try_new(2, 10_000, 1).expect("valid breaker"),
+            preferred_providers: Vec::new(),
+        }
+    }
+
+    fn make_req(tenant_id: [u8; 16]) -> RouteRequest {
+        RouteRequest {
+            tenant: tenant_ns(tenant_id),
+            tenant_id,
+            canonical_model: "gpt-4o".to_owned(),
+            required: RequiredCapabilities::default(),
+            estimated_prompt_tokens: 1_000,
+            max_output_tokens: 500,
+            prefix_fingerprint: None,
+            now_ms: BASE_NOW_MS,
+            jitter_seed: 42,
+        }
+    }
+
+    #[test]
+    fn shuffled_registry_insertion_produces_identical_deterministic_candidate_order() {
+        let mut rule = make_rule(SpendMode::FreeThenPaid, Some(1_000_000));
+        rule.preferred_providers = vec!["groq".to_owned(), "openai".to_owned()];
+
+        let endpoints = [
+            make_endpoint("openai", "paid-2", CostTier::Tier2Paid, None, 50),
+            make_endpoint("groq", "free-b", CostTier::Tier1Free, None, 100),
+            make_endpoint("groq", "free-a", CostTier::Tier1Free, None, 100),
+            make_endpoint("anthropic", "free-z", CostTier::Tier1Free, None, 200),
+            make_endpoint("openai", "paid-1", CostTier::Tier2Paid, None, 50),
+            make_endpoint("groq", "free-hi", CostTier::Tier1Free, None, 150),
+        ];
+
+        let permutations = [
+            [0, 1, 2, 3, 4, 5],
+            [5, 4, 3, 2, 1, 0],
+            [3, 0, 5, 2, 4, 1],
+            [2, 4, 1, 5, 0, 3],
+        ];
+
+        let expected_no_fp = vec![
+            ("groq", "free-hi"),
+            ("groq", "free-a"),
+            ("groq", "free-b"),
+            ("anthropic", "free-z"),
+            ("openai", "paid-1"),
+            ("openai", "paid-2"),
+        ];
+
+        let key = PrefixAffinityKey::new([0x11; 32]);
+        let fp = prefix_fingerprint(&key, TENANT_A, b"system:you are helpful");
+        let mut baseline_with_fp: Option<Vec<(String, String)>> = None;
+
+        for perm in permutations {
+            let mut reg = ModelRegistry::new();
+            for idx in perm {
+                reg.register(endpoints[idx].clone()).expect("register");
+            }
+            let ordered = ordered_candidates(
+                &rule,
+                &reg,
+                TENANT_A,
+                &RequiredCapabilities::default(),
+                None,
+            )
+            .expect("ordered candidates");
+            let pairs: Vec<(&str, &str)> = ordered
+                .iter()
+                .map(|ep| (ep.provider_id.as_str(), ep.key_id.as_str()))
+                .collect();
+            assert_eq!(pairs, expected_no_fp);
+
+            let ordered_fp = ordered_candidates(
+                &rule,
+                &reg,
+                TENANT_A,
+                &RequiredCapabilities::default(),
+                Some(&fp),
+            )
+            .expect("ordered with fp");
+            let fp_pairs: Vec<(String, String)> = ordered_fp
+                .iter()
+                .map(|ep| (ep.provider_id.clone(), ep.key_id.clone()))
+                .collect();
+            if let Some(ref prev) = baseline_with_fp {
+                assert_eq!(prev, &fp_pairs);
+            } else {
+                baseline_with_fp = Some(fp_pairs);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_free_never_dispatches_tier2_under_429_503_preemption_or_disablement() {
+        let mut reg = ModelRegistry::new();
+        let mut free_ep = make_endpoint("groq", "free-1", CostTier::Tier1Free, None, 100);
+        free_ep.quota.rpm = 10;
+        let paid_ep = make_endpoint("openai", "paid-1", CostTier::Tier2Paid, None, 100);
+        reg.register(free_ep).expect("register free");
+        reg.register(paid_ep).expect("register paid");
+
+        let rule = make_rule(SpendMode::StrictFree, Some(10_000_000));
+        let policy = CompiledPolicy::compile_rules(vec![rule]).expect("compile policy");
+        let handle = RouterHandle::new(RoutingSnapshot::new(policy, reg));
+        let store = InMemoryQuotaStore::new();
+        let router = Router::new(handle, store.clone());
+
+        // 1. Upstream returns 429 then 503 -> exhausts retries on Tier 1 only, NEVER calls Tier 2.
+        let req = make_req(TENANT_A);
+        let err = router
+            .dispatch(&req, |target| {
+                assert_eq!(target.endpoint.cost_tier, CostTier::Tier1Free);
+                assert_eq!(target.endpoint.provider_id, "groq");
+                let status = if target.attempt == 1 { 429 } else { 503 };
+                async move {
+                    UpstreamOutcome::<&str>::Failed {
+                        status,
+                        first_byte_emitted: false,
+                        actual_prompt_tokens: 0,
+                        actual_output_tokens: 0,
+                    }
+                }
+            })
+            .await
+            .expect_err("must fail without touching Tier 2");
+        assert!(matches!(err, RouteError::RetriesExhausted { .. }));
+
+        // 2. Now free-1 is in cooldown (breaker threshold=2 tripped above). Dispatch fails with
+        //    NoEligibleCandidate and NEVER dispatches paid-1.
+        let mut req2 = make_req(TENANT_A);
+        req2.now_ms = BASE_NOW_MS + 1_000;
+        let err2 = router
+            .dispatch::<(), _, _>(&req2, |_target| async {
+                panic!("paid endpoint must never be called under strict-free");
+            })
+            .await
+            .expect_err("must fail closed");
+        assert_eq!(err2, RouteError::NoEligibleCandidate);
+
+        // 3. After cooldown expires, drive free-1 to 85% preemption (9 of 10 RPM in a fresh minute),
+        //    then verify next request fails with NoEligibleCandidate and NEVER spills to Tier 2.
+        let fresh_minute = BASE_NOW_MS + 120_000;
+        for i in 0..9 {
+            let mut r = make_req(TENANT_A);
+            r.now_ms = fresh_minute + i;
+            let res = router
+                .dispatch(&r, |target| {
+                    assert_eq!(target.endpoint.cost_tier, CostTier::Tier1Free);
+                    async {
+                        UpstreamOutcome::Success {
+                            value: "ok",
+                            actual_prompt_tokens: 100,
+                            actual_output_tokens: 50,
+                        }
+                    }
+                })
+                .await
+                .expect("free call succeeds below 85%");
+            assert_eq!(res.cost_tier, CostTier::Tier1Free);
+        }
+        let mut preempted_req = make_req(TENANT_A);
+        preempted_req.now_ms = fresh_minute + 100;
+        let err3 = router
+            .dispatch::<(), _, _>(&preempted_req, |_target| async {
+                panic!("paid endpoint must never be called on Tier 1 preemption under strict-free");
+            })
+            .await
+            .expect_err("preempted Tier 1 under strict-free");
+        assert_eq!(err3, RouteError::NoEligibleCandidate);
+
+        // 4. In next minute, free-1 returns 401 -> permanently disabled; subsequent request fails
+        //    with NoEligibleCandidate and NEVER spills to Tier 2.
+        let next_minute = fresh_minute + 120_000;
+        let mut auth_req = make_req(TENANT_A);
+        auth_req.now_ms = next_minute;
+        let err4 = router
+            .dispatch(&auth_req, |target| {
+                assert_eq!(target.endpoint.cost_tier, CostTier::Tier1Free);
+                async {
+                    UpstreamOutcome::<&str>::Failed {
+                        status: 401,
+                        first_byte_emitted: false,
+                        actual_prompt_tokens: 0,
+                        actual_output_tokens: 0,
+                    }
+                }
+            })
+            .await
+            .expect_err("401 non-retryable");
+        assert!(matches!(
+            err4,
+            RouteError::UpstreamNonRetryable { status: 401, .. }
+        ));
+
+        let mut after_disable = make_req(TENANT_A);
+        after_disable.now_ms = next_minute + 10;
+        let err5 = router
+            .dispatch::<(), _, _>(&after_disable, |_target| async {
+                panic!("paid endpoint must never be called when Tier 1 key is disabled");
+            })
+            .await
+            .expect_err("disabled Tier 1 under strict-free");
+        assert_eq!(err5, RouteError::NoEligibleCandidate);
+
+        // Zero paid spend ever occurred.
+        let snap = store
+            .budget_snapshot(tenant_ns(TENANT_A))
+            .await
+            .expect("budget snapshot");
+        assert_eq!(snap.spent_micro_usd, 0);
+        assert_eq!(snap.reserved_micro_usd, 0);
+    }
+
+    #[tokio::test]
+    async fn free_then_paid_tiers_fail_closed_on_unset_cap_and_store_outage_and_reconcile_refund() {
+        let mut reg = ModelRegistry::new();
+        let mut free_ep = make_endpoint("groq", "free-1", CostTier::Tier1Free, None, 100);
+        free_ep.quota.rpm = 1; // 1 RPM -> after 1 request, next request is RateLimited/Preempted
+        let paid_ep = make_endpoint("openai", "paid-1", CostTier::Tier2Paid, None, 100);
+        reg.register(free_ep).expect("register free");
+        reg.register(paid_ep).expect("register paid");
+
+        // Phase A: FreeThenPaid with NO cap set.
+        let policy_no_cap =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::FreeThenPaid, None)])
+                .expect("policy");
+        let handle = RouterHandle::new(RoutingSnapshot::new(policy_no_cap, reg.clone()));
+        let store = InMemoryQuotaStore::new();
+        let router = Router::new(handle.clone(), store.clone());
+
+        // First call uses Tier 1 Free successfully.
+        let req = make_req(TENANT_A);
+        let first = router
+            .dispatch(&req, |target| {
+                assert_eq!(target.endpoint.cost_tier, CostTier::Tier1Free);
+                assert_eq!(target.reserved_micro_usd, 0);
+                async {
+                    UpstreamOutcome::Success {
+                        value: "from-free",
+                        actual_prompt_tokens: 500,
+                        actual_output_tokens: 100,
+                    }
+                }
+            })
+            .await
+            .expect("first call uses Tier 1");
+        assert_eq!(first.cost_tier, CostTier::Tier1Free);
+        assert_eq!(first.value, "from-free");
+
+        // Second call in same minute: Tier 1 exhausted -> cap unset -> fails closed with BudgetCapUnset!
+        let err = router
+            .dispatch::<(), _, _>(&req, |_target| async {
+                panic!("paid endpoint must never be called when hard_budget_cap is unset");
+            })
+            .await
+            .expect_err("must fail closed with BudgetCapUnset");
+        assert_eq!(err, RouteError::BudgetCapUnset);
+
+        // Phase B: Hot-swap policy to FreeThenPaid WITH hard budget cap = 5_000 micro-USD.
+        let policy_with_cap =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::FreeThenPaid, Some(5_000))])
+                .expect("policy with cap");
+        handle.swap(RoutingSnapshot::new(policy_with_cap, reg));
+
+        // Store outage -> fails closed with BudgetStoreUnavailable (never dispatches!).
+        store.set_unavailable(true);
+        let outage_err = router
+            .dispatch::<(), _, _>(&req, |_target| async {
+                panic!("must never dispatch during store outage");
+            })
+            .await
+            .expect_err("store outage must fail closed");
+        assert_eq!(outage_err, RouteError::BudgetStoreUnavailable);
+        store.set_unavailable(false);
+
+        // Store recovers -> Tier 1 still exhausted -> spills to Tier 2 with atomic pre-flight
+        // reservation (1000 input @ 1000/1k + 500 max_out @ 2000/1k = 2000 micro_usd),
+        // actual usage (500 input @ 1000/1k + 250 out @ 2000/1k = 1000 micro_usd) -> 1000 refunded!
+        let paid_res = router
+            .dispatch(&req, |target| {
+                assert_eq!(target.endpoint.cost_tier, CostTier::Tier2Paid);
+                assert_eq!(target.reserved_micro_usd, 2_000);
+                async {
+                    UpstreamOutcome::Success {
+                        value: "from-paid",
+                        actual_prompt_tokens: 500,
+                        actual_output_tokens: 250,
+                    }
+                }
+            })
+            .await
+            .expect("paid spillover with cap succeeds");
+        assert_eq!(paid_res.cost_tier, CostTier::Tier2Paid);
+        assert_eq!(paid_res.provider_id, "openai");
+        assert_eq!(paid_res.reserved_micro_usd, 2_000);
+        assert_eq!(paid_res.actual_micro_usd, 1_000);
+        assert_eq!(paid_res.refunded_micro_usd, 1_000);
+
+        let snap = store
+            .budget_snapshot(tenant_ns(TENANT_A))
+            .await
+            .expect("budget snapshot");
+        assert_eq!(snap.reserved_micro_usd, 0);
+        assert_eq!(snap.spent_micro_usd, 1_000);
+    }
+
+    #[tokio::test]
+    async fn paid_only_fails_closed_without_cap_on_outage_and_on_budget_exceeded() {
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint(
+            "groq",
+            "free-1",
+            CostTier::Tier1Free,
+            None,
+            100,
+        ))
+        .expect("free");
+        reg.register(make_endpoint(
+            "openai",
+            "paid-1",
+            CostTier::Tier2Paid,
+            None,
+            100,
+        ))
+        .expect("paid");
+
+        // 1. No cap -> BudgetCapUnset.
+        let policy_no_cap =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, None)])
+                .expect("policy");
+        let handle = RouterHandle::new(RoutingSnapshot::new(policy_no_cap, reg.clone()));
+        let store = InMemoryQuotaStore::new();
+        let router = Router::new(handle.clone(), store.clone());
+
+        let req = make_req(TENANT_A);
+        let err = router
+            .dispatch::<(), _, _>(&req, |_| async { panic!("must not dispatch") })
+            .await
+            .expect_err("cap unset");
+        assert_eq!(err, RouteError::BudgetCapUnset);
+
+        // 2. Cap = 2_500 micro-USD.
+        let policy_capped =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(2_500))])
+                .expect("policy");
+        handle.swap(RoutingSnapshot::new(policy_capped, reg));
+
+        // Outage -> BudgetStoreUnavailable.
+        store.set_unavailable(true);
+        assert_eq!(
+            router
+                .dispatch::<(), _, _>(&req, |_| async { panic!("must not dispatch") })
+                .await
+                .expect_err("outage"),
+            RouteError::BudgetStoreUnavailable
+        );
+        store.set_unavailable(false);
+
+        // First call reserves 2_000 <= 2_500, spends 1_500 (refunds 500).
+        let res = router
+            .dispatch(&req, |target| {
+                assert_eq!(target.endpoint.cost_tier, CostTier::Tier2Paid);
+                assert_eq!(target.reserved_micro_usd, 2_000);
+                async {
+                    UpstreamOutcome::Success {
+                        value: 1,
+                        actual_prompt_tokens: 1_000,
+                        actual_output_tokens: 250,
+                    }
+                }
+            })
+            .await
+            .expect("first paid call succeeds");
+        assert_eq!(res.actual_micro_usd, 1_500);
+        assert_eq!(res.refunded_micro_usd, 500);
+
+        // Second call needs 2_000 reserve; 1_500 + 2_000 = 3_500 > 2_500 -> BudgetExceeded!
+        let err2 = router
+            .dispatch::<(), _, _>(&req, |_| async {
+                panic!("must not dispatch when budget exceeded")
+            })
+            .await
+            .expect_err("budget exceeded");
+        assert_eq!(err2, RouteError::BudgetExceeded);
+    }
+
+    #[tokio::test]
+    async fn preemptive_85_percent_rotation_across_rpm_tpm_and_rpd() {
+        // Test each quota axis independently: RPM, TPM, and RPD.
+        for axis in ["rpm", "tpm", "rpd"] {
+            let mut reg = ModelRegistry::new();
+            let mut primary = make_endpoint("alpha", "k1", CostTier::Tier1Free, None, 200);
+            let backup = make_endpoint("beta", "k2", CostTier::Tier1Free, None, 100);
+            match axis {
+                "rpm" => {
+                    primary.quota = EndpointQuota {
+                        rpm: 10,
+                        tpm: 1_000_000,
+                        rpd: 10_000,
+                    };
+                }
+                "tpm" => {
+                    primary.quota = EndpointQuota {
+                        rpm: 10_000,
+                        tpm: 10_000,
+                        rpd: 10_000,
+                    };
+                }
+                "rpd" => {
+                    primary.quota = EndpointQuota {
+                        rpm: 10_000,
+                        tpm: 1_000_000,
+                        rpd: 10,
+                    };
+                }
+                _ => unreachable!(),
+            }
+            reg.register(primary).expect("primary");
+            reg.register(backup).expect("backup");
+
+            let policy =
+                CompiledPolicy::compile_rules(vec![make_rule(SpendMode::StrictFree, None)])
+                    .expect("policy");
+            let router = Router::new(
+                RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+                InMemoryQuotaStore::new(),
+            );
+
+            // Drive primary to >= 85% on the chosen axis without hitting 100%.
+            let warmup_calls = match axis {
+                "rpm" | "rpd" => 9, // 9/10 = 90% >= 85%, still < 100%
+                "tpm" => 6,         // 6 * 1500 = 9000/10000 = 90% >= 85%, still < 100%
+                _ => unreachable!(),
+            };
+
+            for i in 0..warmup_calls {
+                let mut req = make_req(TENANT_A);
+                req.now_ms = BASE_NOW_MS + i;
+                let res = router
+                    .dispatch(&req, |_| async {
+                        UpstreamOutcome::Success {
+                            value: "warm",
+                            actual_prompt_tokens: 1_000,
+                            actual_output_tokens: 500,
+                        }
+                    })
+                    .await
+                    .expect("warmup call succeeds on primary");
+                assert_eq!(res.provider_id, "alpha", "axis={axis} call={i}");
+            }
+
+            // Next call MUST pre-emptively rotate to backup ("beta") at >= 85% utilization!
+            let mut rotated_req = make_req(TENANT_A);
+            rotated_req.now_ms = BASE_NOW_MS + 100;
+            let rotated = router
+                .dispatch(&rotated_req, |_| async {
+                    UpstreamOutcome::Success {
+                        value: "rotated",
+                        actual_prompt_tokens: 1_000,
+                        actual_output_tokens: 500,
+                    }
+                })
+                .await
+                .expect("preemptive rotation succeeds");
+            assert_eq!(
+                rotated.provider_id, "beta",
+                "axis={axis} must pre-emptively rotate at 85%"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn i09_retries_408_429_503_blocks_post_first_byte_and_4xx_and_handles_auth_and_breaker() {
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint("alpha", "k1", CostTier::Tier1Free, None, 200))
+            .expect("k1");
+        reg.register(make_endpoint("beta", "k2", CostTier::Tier1Free, None, 100))
+            .expect("k2");
+
+        let mut rule = make_rule(SpendMode::StrictFree, None);
+        rule.retry = RetryPolicy::try_new(4, 10, 100).expect("retry");
+        rule.breaker = CircuitBreakerPolicy::try_new(2, 5_000, 1).expect("breaker");
+        let policy = CompiledPolicy::compile_rules(vec![rule]).expect("policy");
+        let store = InMemoryQuotaStore::new();
+        let router = Router::new(
+            RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+            store.clone(),
+        );
+
+        // 1. Pre-first-byte retry across 408 -> 429 -> 503 -> Success on attempt 4.
+        let req = make_req(TENANT_A);
+        let res = router
+            .dispatch(&req, |target| {
+                let outcome = match target.attempt {
+                    1 => UpstreamOutcome::Failed {
+                        status: 408,
+                        first_byte_emitted: false,
+                        actual_prompt_tokens: 0,
+                        actual_output_tokens: 0,
+                    },
+                    2 => UpstreamOutcome::Failed {
+                        status: 429,
+                        first_byte_emitted: false,
+                        actual_prompt_tokens: 0,
+                        actual_output_tokens: 0,
+                    },
+                    3 => UpstreamOutcome::Failed {
+                        status: 503,
+                        first_byte_emitted: false,
+                        actual_prompt_tokens: 0,
+                        actual_output_tokens: 0,
+                    },
+                    _ => UpstreamOutcome::Success {
+                        value: "recovered",
+                        actual_prompt_tokens: 100,
+                        actual_output_tokens: 50,
+                    },
+                };
+                async move { outcome }
+            })
+            .await
+            .expect("succeeds on attempt 4");
+        assert_eq!(res.attempts, 4);
+        assert_eq!(res.value, "recovered");
+
+        // 2. NEVER retry after first_byte_emitted == true (even for 503!).
+        let post_byte_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&post_byte_calls);
+        let mut req_post = make_req(TENANT_A);
+        req_post.now_ms = BASE_NOW_MS + 60_000;
+        let err_post = router
+            .dispatch(&req_post, |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async {
+                    UpstreamOutcome::<&str>::Failed {
+                        status: 503,
+                        first_byte_emitted: true,
+                        actual_prompt_tokens: 100,
+                        actual_output_tokens: 10,
+                    }
+                }
+            })
+            .await
+            .expect_err("must not retry after first byte");
+        assert_eq!(post_byte_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            err_post,
+            RouteError::UpstreamFailedAfterFirstByte {
+                status: 503,
+                alerts: Vec::new(),
+            }
+        );
+
+        // 3. NEVER retry 400, 404, 422 (single attempt, no breaker trip).
+        for status in [400u16, 404, 422] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = Arc::clone(&calls);
+            let mut r = make_req(TENANT_A);
+            r.now_ms = BASE_NOW_MS + 120_000;
+            let err = router
+                .dispatch(&r, |_| {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        UpstreamOutcome::<&str>::Failed {
+                            status,
+                            first_byte_emitted: false,
+                            actual_prompt_tokens: 0,
+                            actual_output_tokens: 0,
+                        }
+                    }
+                })
+                .await
+                .expect_err("4xx must not retry");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                err,
+                RouteError::UpstreamNonRetryable {
+                    status,
+                    alerts: Vec::new(),
+                }
+            );
+        }
+
+        // 4. 401 and 403 permanently disable keys and emit OperatorAlert::KeyDisabled without retrying.
+        let mut r_auth = make_req(TENANT_A);
+        r_auth.now_ms = BASE_NOW_MS + 180_000;
+        let auth_calls = Arc::new(AtomicUsize::new(0));
+        let ac = Arc::clone(&auth_calls);
+        let err_401 = router
+            .dispatch(&r_auth, |target| {
+                assert_eq!(target.endpoint.provider_id, "alpha");
+                ac.fetch_add(1, Ordering::SeqCst);
+                async {
+                    UpstreamOutcome::<&str>::Failed {
+                        status: 401,
+                        first_byte_emitted: false,
+                        actual_prompt_tokens: 0,
+                        actual_output_tokens: 0,
+                    }
+                }
+            })
+            .await
+            .expect_err("401 non-retryable");
+        assert_eq!(auth_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            err_401,
+            RouteError::UpstreamNonRetryable {
+                status: 401,
+                alerts: vec![OperatorAlert::KeyDisabled {
+                    tenant: tenant_ns(TENANT_A),
+                    provider_id: "alpha".to_owned(),
+                    key_id: "k1".to_owned(),
+                    status: 401,
+                }],
+            }
+        );
+
+        // Next call skips permanently disabled alpha/k1 and dispatches beta/k2!
+        let ok_beta = router
+            .dispatch(&r_auth, |target| {
+                assert_eq!(target.endpoint.provider_id, "beta");
+                async {
+                    UpstreamOutcome::Success {
+                        value: "beta-ok",
+                        actual_prompt_tokens: 10,
+                        actual_output_tokens: 10,
+                    }
+                }
+            })
+            .await
+            .expect("routes to healthy beta");
+        assert_eq!(ok_beta.provider_id, "beta");
+
+        // 5. Circuit breaker on beta/k2: 2 consecutive 503s open breaker for 5_000ms,
+        //    requests during cooldown fail, and after cooldown a half-open probe recovers it.
+        let mut r_cb = make_req(TENANT_A);
+        r_cb.now_ms = BASE_NOW_MS + 240_000;
+        let err_cb = router
+            .dispatch(&r_cb, |target| {
+                assert_eq!(target.endpoint.provider_id, "beta");
+                async {
+                    UpstreamOutcome::<&str>::Failed {
+                        status: 503,
+                        first_byte_emitted: false,
+                        actual_prompt_tokens: 0,
+                        actual_output_tokens: 0,
+                    }
+                }
+            })
+            .await
+            .expect_err("breaker opens after threshold=2");
+        assert!(matches!(
+            err_cb,
+            RouteError::RetriesExhausted {
+                last_status: 503,
+                attempts: 2,
+                ..
+            }
+        ));
+
+        // During cooldown (+1000ms < 5000ms): no eligible candidate!
+        let mut r_cool = make_req(TENANT_A);
+        r_cool.now_ms = BASE_NOW_MS + 241_000;
+        assert_eq!(
+            router
+                .dispatch::<(), _, _>(&r_cool, |_| async {
+                    panic!("must not dispatch during cooldown")
+                })
+                .await
+                .expect_err("in cooldown"),
+            RouteError::NoEligibleCandidate
+        );
+
+        // After cooldown (+10_000ms > 5_000ms): half-open probe succeeds and closes breaker!
+        let mut r_probe = make_req(TENANT_A);
+        r_probe.now_ms = BASE_NOW_MS + 250_000;
+        let recovered = router
+            .dispatch(&r_probe, |target| {
+                assert_eq!(target.endpoint.provider_id, "beta");
+                async {
+                    UpstreamOutcome::Success {
+                        value: "half-open-ok",
+                        actual_prompt_tokens: 10,
+                        actual_output_tokens: 10,
+                    }
+                }
+            })
+            .await
+            .expect("half-open probe recovers breaker");
+        assert_eq!(recovered.value, "half-open-ok");
+
+        // 403 also permanently disables beta/k2 and emits alert.
+        let mut r_403 = make_req(TENANT_A);
+        r_403.now_ms = BASE_NOW_MS + 251_000;
+        let err_403 = router
+            .dispatch(&r_403, |_| async {
+                UpstreamOutcome::<&str>::Failed {
+                    status: 403,
+                    first_byte_emitted: false,
+                    actual_prompt_tokens: 0,
+                    actual_output_tokens: 0,
+                }
+            })
+            .await
+            .expect_err("403 disables key");
+        assert_eq!(
+            err_403,
+            RouteError::UpstreamNonRetryable {
+                status: 403,
+                alerts: vec![OperatorAlert::KeyDisabled {
+                    tenant: tenant_ns(TENANT_A),
+                    provider_id: "beta".to_owned(),
+                    key_id: "k2".to_owned(),
+                    status: 403,
+                }],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn i18_capability_parity_and_cross_tenant_byok_isolation() {
+        let mut reg = ModelRegistry::new();
+        let shared = make_endpoint("groq", "shared-1", CostTier::Tier1Free, None, 100);
+        let mut byok_a =
+            make_endpoint("openai", "byok-a", CostTier::Tier2Paid, Some(TENANT_A), 100);
+        byok_a.capabilities.vision = true;
+        byok_a.capabilities.max_context_tokens = 256_000;
+
+        let mut byok_b = make_endpoint(
+            "anthropic",
+            "byok-b",
+            CostTier::Tier2Paid,
+            Some(TENANT_B),
+            100,
+        );
+        byok_b.dialect = Dialect::Anthropic;
+        byok_b.capabilities.vision = true;
+        byok_b.capabilities.max_context_tokens = 256_000;
+
+        reg.register(shared).expect("shared");
+        reg.register(byok_a).expect("byok_a");
+        reg.register(byok_b).expect("byok_b");
+
+        let policy = CompiledPolicy::compile_rules(vec![make_rule(
+            SpendMode::FreeThenPaid,
+            Some(1_000_000),
+        )])
+        .expect("policy");
+        let router = Router::new(
+            RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+            InMemoryQuotaStore::new(),
+        );
+
+        // Tenant A requiring vision MUST land on byok-a (shared lacks vision, byok-b belongs to Tenant B).
+        let mut req_a = make_req(TENANT_A);
+        req_a.required = RequiredCapabilities {
+            vision: true,
+            min_context_tokens: 200_000,
+            ..RequiredCapabilities::default()
+        };
+        let res_a = router
+            .dispatch(&req_a, |target| {
+                assert_eq!(target.endpoint.key_id, "byok-a");
+                assert_eq!(target.endpoint.tenant_owner, Some(TENANT_A));
+                async {
+                    UpstreamOutcome::Success {
+                        value: "ok-a",
+                        actual_prompt_tokens: 100,
+                        actual_output_tokens: 50,
+                    }
+                }
+            })
+            .await
+            .expect("tenant A vision routed to BYOK A");
+        assert_eq!(res_a.key_id, "byok-a");
+
+        // Tenant B requiring vision MUST land on byok-b (never byok-a).
+        let mut req_b = make_req(TENANT_B);
+        req_b.required = req_a.required;
+        let res_b = router
+            .dispatch(&req_b, |target| {
+                assert_eq!(target.endpoint.key_id, "byok-b");
+                assert_eq!(target.endpoint.tenant_owner, Some(TENANT_B));
+                async {
+                    UpstreamOutcome::Success {
+                        value: "ok-b",
+                        actual_prompt_tokens: 100,
+                        actual_output_tokens: 50,
+                    }
+                }
+            })
+            .await
+            .expect("tenant B vision routed to BYOK B");
+        assert_eq!(res_b.key_id, "byok-b");
+
+        // Request exceeding all context windows fails with NoEligibleCandidate.
+        let mut req_too_large = make_req(TENANT_A);
+        req_too_large.required.min_context_tokens = 1_000_000;
+        assert_eq!(
+            router
+                .dispatch::<(), _, _>(&req_too_large, |_| async { panic!("must not dispatch") })
+                .await
+                .expect_err("no eligible candidate"),
+            RouteError::NoEligibleCandidate
+        );
+
+        // Mismatched tenant_id vs TenantNamespace fails closed with InvalidQuotaKey (I-03).
+        let mut mismatched = make_req(TENANT_A);
+        mismatched.tenant_id = TENANT_B;
+        assert_eq!(
+            router
+                .dispatch::<(), _, _>(&mismatched, |_| async { panic!("must not dispatch") })
+                .await
+                .expect_err("mismatched tenant rejected"),
+            RouteError::InvalidQuotaKey
+        );
+    }
+
+    #[test]
+    fn i01_i03_prefix_affinity_isolates_tenants_redacts_key_and_arc_swap_handles_concurrent_reload()
+    {
+        let secret_bytes = [0x5A; 32];
+        let key = PrefixAffinityKey::new(secret_bytes);
+        assert_eq!(format!("{key:?}"), "PrefixAffinityKey([redacted])");
+        assert_eq!(format!("{key}"), "[redacted]");
+
+        let prefix = b"system:classify support tickets concisely";
+        let fp_a1 = prefix_fingerprint(&key, TENANT_A, prefix);
+        let fp_a2 = prefix_fingerprint(&key, TENANT_A, prefix);
+        let fp_b = prefix_fingerprint(&key, TENANT_B, prefix);
+        let fp_diff_prefix = prefix_fingerprint(&key, TENANT_A, b"system:different prompt");
+
+        assert_eq!(fp_a1, fp_a2, "fingerprint must be deterministic");
+        assert_ne!(
+            fp_a1, fp_b,
+            "identical prefixes for distinct tenants must produce distinct fingerprints (I-03)"
+        );
+        assert_ne!(fp_a1, fp_diff_prefix);
+
+        // Consistent-hash affinity score is deterministic and zero-weight returns 0.
+        let s1 = affinity_score(&fp_a1, "openai", "k1", 100);
+        let s2 = affinity_score(&fp_a1, "openai", "k1", 100);
+        let s_b = affinity_score(&fp_b, "openai", "k1", 100);
+        assert_eq!(s1, s2);
+        assert_ne!(s1, s_b);
+        assert_eq!(affinity_score(&fp_a1, "openai", "k1", 0), 0);
+
+        // Multi-threaded ArcSwap concurrent reads while writer swaps snapshots continuously.
+        let mut reg_v1 = ModelRegistry::new();
+        reg_v1
+            .register(make_endpoint(
+                "v1-provider",
+                "k1",
+                CostTier::Tier1Free,
+                None,
+                100,
+            ))
+            .expect("v1");
+        let mut reg_v2 = ModelRegistry::new();
+        reg_v2
+            .register(make_endpoint(
+                "v2-provider",
+                "k2",
+                CostTier::Tier1Free,
+                None,
+                100,
+            ))
+            .expect("v2");
+
+        let pol_v1 =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::StrictFree, None)]).unwrap();
+        let pol_v2 =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::FreeThenPaid, Some(50_000))])
+                .unwrap();
+
+        let snap_v1 = RoutingSnapshot::new(pol_v1, reg_v1);
+        let snap_v2 = RoutingSnapshot::new(pol_v2, reg_v2);
+        let handle = RouterHandle::new(snap_v1.clone());
+
+        let reader_count = 4;
+        let reads_per_thread = 500;
+        let mut threads = Vec::with_capacity(reader_count + 1);
+
+        for _ in 0..reader_count {
+            let h = handle.clone();
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..reads_per_thread {
+                    let s = h.load();
+                    let rule = s.policy.rule_for("gpt-4o").expect("rule always present");
+                    let ep = &s.registry.endpoints()[0];
+                    // Snapshot consistency: policy and registry always transition atomically together.
+                    if rule.spend_mode == SpendMode::StrictFree {
+                        assert_eq!(ep.provider_id, "v1-provider");
+                    } else {
+                        assert_eq!(ep.provider_id, "v2-provider");
+                    }
+                }
+            }));
+        }
+
+        let writer_handle = handle.clone();
+        threads.push(std::thread::spawn(move || {
+            for i in 0..200 {
+                if i % 2 == 0 {
+                    writer_handle.swap(snap_v2.clone());
+                } else {
+                    writer_handle.swap(snap_v1.clone());
+                }
+            }
+        }));
+
+        for t in threads {
+            t.join().expect("thread finished cleanly");
+        }
+    }
+
+    #[test]
+    fn route_error_display_and_unknown_model_and_pricing_overflow_coverage() {
+        let errs = [
+            RouteError::UnknownModel,
+            RouteError::NoEligibleCandidate,
+            RouteError::BudgetCapUnset,
+            RouteError::BudgetExceeded,
+            RouteError::BudgetStoreUnavailable,
+            RouteError::PricingOverflow,
+            RouteError::UpstreamNonRetryable {
+                status: 400,
+                alerts: Vec::new(),
+            },
+            RouteError::UpstreamFailedAfterFirstByte {
+                status: 500,
+                alerts: Vec::new(),
+            },
+            RouteError::RetriesExhausted {
+                last_status: 503,
+                attempts: 3,
+                alerts: Vec::new(),
+            },
+            RouteError::InvalidQuotaKey,
+        ];
+        for err in errs {
+            assert!(!err.to_string().is_empty());
+        }
+
+        // Pure helper sanity checks.
+        assert_eq!(reconcile_budget(500, 100, 300, 200), (200, 300, 100));
+        assert_eq!(reconcile_budget(100, 100, 300, 400), (0, 500, 0));
+        assert!(can_retry(false, 1, 3, 503));
+        assert!(!can_retry(true, 1, 3, 503));
+        assert!(!can_retry(false, 3, 3, 503));
+        assert!(!can_retry(false, 1, 3, 400));
+    }
+
+    #[tokio::test]
+    async fn unknown_model_and_pricing_overflow_fail_closed() {
+        let mut reg = ModelRegistry::new();
+        let mut extreme = make_endpoint("openai", "paid-max", CostTier::Tier2Paid, None, 100);
+        extreme.pricing = ModelPricing {
+            input_micro_usd_per_1k: u64::MAX,
+            output_micro_usd_per_1k: u64::MAX,
+        };
+        reg.register(extreme).expect("register extreme");
+
+        let policy =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(1_000_000))])
+                .expect("policy");
+        let router = Router::new(
+            RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+            InMemoryQuotaStore::new(),
+        );
+
+        let mut unknown = make_req(TENANT_A);
+        unknown.canonical_model = "does-not-exist".to_owned();
+        assert_eq!(
+            router
+                .dispatch::<(), _, _>(&unknown, |_| async { panic!("must not dispatch") })
+                .await
+                .expect_err("unknown model"),
+            RouteError::UnknownModel
+        );
+
+        let mut overflow = make_req(TENANT_A);
+        overflow.estimated_prompt_tokens = 2_000;
+        assert_eq!(
+            router
+                .dispatch::<(), _, _>(&overflow, |_| async { panic!("must not dispatch") })
+                .await
+                .expect_err("pricing overflow"),
+            RouteError::PricingOverflow
+        );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use kairem_profiles::{HardBudgetCap, SpendMode};
+    use kairem_registry::CostTier;
+
+    use crate::{can_retry, is_tier_allowed, reconcile_budget};
+
+    fn any_spend_mode() -> SpendMode {
+        match kani::any::<u8>() % 3 {
+            0 => SpendMode::StrictFree,
+            1 => SpendMode::FreeThenPaid,
+            _ => SpendMode::PaidOnly,
+        }
+    }
+
+    fn any_cost_tier() -> CostTier {
+        if kani::any::<bool>() {
+            CostTier::Tier1Free
+        } else {
+            CostTier::Tier2Paid
+        }
+    }
+
+    fn any_opt_cap() -> Option<HardBudgetCap> {
+        if kani::any::<bool>() {
+            let v: u64 = kani::any();
+            kani::assume(v > 0);
+            Some(HardBudgetCap::try_new(v).expect("positive cap"))
+        } else {
+            None
+        }
+    }
+
+    #[kani::proof]
+    fn prove_strict_free_never_allows_paid_tier() {
+        let cap = any_opt_cap();
+        assert!(!is_tier_allowed(
+            SpendMode::StrictFree,
+            CostTier::Tier2Paid,
+            cap
+        ));
+        assert!(is_tier_allowed(
+            SpendMode::StrictFree,
+            CostTier::Tier1Free,
+            cap
+        ));
+    }
+
+    #[kani::proof]
+    fn prove_paid_modes_fail_closed_without_cap() {
+        let mode = any_spend_mode();
+        let tier = any_cost_tier();
+
+        // Without a budget cap, Tier2Paid is never allowed in any spend mode,
+        // and PaidOnly allows no tier at all.
+        assert!(!is_tier_allowed(mode, CostTier::Tier2Paid, None));
+        assert!(!is_tier_allowed(SpendMode::PaidOnly, tier, None));
+
+        // With a positive budget cap, PaidOnly allows strictly Tier2Paid,
+        // and FreeThenPaid allows both tiers.
+        let cap_val: u64 = kani::any();
+        kani::assume(cap_val > 0);
+        let cap = Some(HardBudgetCap::try_new(cap_val).expect("positive cap"));
+        assert!(is_tier_allowed(
+            SpendMode::FreeThenPaid,
+            CostTier::Tier1Free,
+            cap
+        ));
+        assert!(is_tier_allowed(
+            SpendMode::FreeThenPaid,
+            CostTier::Tier2Paid,
+            cap
+        ));
+        assert!(!is_tier_allowed(
+            SpendMode::PaidOnly,
+            CostTier::Tier1Free,
+            cap
+        ));
+        assert!(is_tier_allowed(
+            SpendMode::PaidOnly,
+            CostTier::Tier2Paid,
+            cap
+        ));
+    }
+
+    #[kani::proof]
+    fn prove_retry_guard_enforces_i09() {
+        let first_byte_emitted: bool = kani::any();
+        let attempt: u8 = kani::any();
+        let max_attempts: u8 = kani::any();
+        let status: u16 = kani::any();
+
+        let allowed = can_retry(first_byte_emitted, attempt, max_attempts, status);
+
+        if first_byte_emitted {
+            assert!(!allowed);
+        }
+        if attempt >= max_attempts {
+            assert!(!allowed);
+        }
+        if (400..=499).contains(&status) && status != 408 && status != 429 {
+            assert!(!allowed);
+        }
+        if allowed {
+            assert!(!first_byte_emitted);
+            assert!(attempt < max_attempts);
+            assert!(status == 408 || status == 429 || (500..=599).contains(&status));
+        }
+    }
+
+    #[kani::proof]
+    fn prove_budget_reconciliation_never_underflows() {
+        let current_reserved: u64 = kani::any();
+        let spent: u64 = kani::any();
+        let reserved_for_req: u64 = kani::any();
+        let actual_cost: u64 = kani::any();
+
+        let (new_reserved, new_spent, refunded) =
+            reconcile_budget(current_reserved, spent, reserved_for_req, actual_cost);
+
+        assert!(new_reserved <= current_reserved);
+        assert!(new_spent >= spent);
+        assert!(refunded <= reserved_for_req);
+
+        if current_reserved >= reserved_for_req {
+            assert_eq!(new_reserved, current_reserved - reserved_for_req);
+        } else {
+            assert_eq!(new_reserved, 0);
+        }
+
+        if actual_cost <= reserved_for_req {
+            assert_eq!(actual_cost + refunded, reserved_for_req);
+        } else {
+            assert_eq!(refunded, 0);
+        }
+    }
+}
