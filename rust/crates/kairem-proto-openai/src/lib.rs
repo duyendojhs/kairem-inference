@@ -19,6 +19,11 @@ impl ProtocolCodec for OpenAiCodec {
 
     fn decode_request(&self, payload: &[u8]) -> Result<CanonicalRequest, CodecError> {
         let wire: OaiRequestDe = serde_json::from_slice(payload).map_err(json_err)?;
+        if wire.n.is_some_and(|n| n != 1) {
+            return Err(CodecError::UnsupportedFeature(
+                "OpenAI n must be one".into(),
+            ));
+        }
         let model = require_non_empty(wire.model, "model")?;
         let raw_messages = wire.messages.ok_or(CodecError::MissingField("messages"))?;
 
@@ -99,10 +104,13 @@ impl ProtocolCodec for OpenAiCodec {
         let wire: OaiResponseDe = serde_json::from_slice(payload).map_err(json_err)?;
         let id = require_non_empty(wire.id, "id")?;
         let model = require_non_empty(wire.model, "model")?;
-        let choice = wire
-            .choices
-            .and_then(|mut c| (!c.is_empty()).then(|| c.remove(0)))
-            .ok_or(CodecError::MissingField("choices"))?;
+        let mut choices = wire.choices.unwrap_or_default();
+        let choice = choices.pop().ok_or(CodecError::MissingField("choices"))?;
+        if !choices.is_empty() || choice.index != 0 {
+            return Err(CodecError::UnsupportedFeature(
+                "multiple OpenAI choices".into(),
+            ));
+        }
 
         let message = decode_message(choice.message)?;
         let finish_reason = choice
@@ -161,7 +169,13 @@ impl ProtocolCodec for OpenAiCodec {
         let chunk: OaiStreamChunkDe = serde_json::from_str(trimmed).map_err(json_err)?;
         let mut events = Vec::new();
 
-        let finish_reason = if let Some(choice) = chunk.choices.into_iter().next() {
+        let mut choices = chunk.choices;
+        let finish_reason = if let Some(choice) = choices.pop() {
+            if !choices.is_empty() || choice.index != 0 {
+                return Err(CodecError::UnsupportedFeature(
+                    "multiple OpenAI choices".into(),
+                ));
+            }
             if choice.delta.role.is_some() && (!chunk.id.is_empty() || !chunk.model.is_empty()) {
                 events.push(StreamEvent::MessageStart {
                     id: chunk.id,
@@ -588,6 +602,7 @@ fn decode_tool(tool: OaiToolDe) -> Result<ToolDef, CodecError> {
 
 #[derive(Deserialize)]
 struct OaiRequestDe {
+    n: Option<u32>,
     model: Option<String>,
     messages: Option<Vec<OaiMessageDe>>,
     #[serde(default)]
@@ -727,6 +742,8 @@ struct OaiResponseDe {
 
 #[derive(Deserialize)]
 struct OaiChoiceDe {
+    #[serde(default)]
+    index: u32,
     message: OaiMessageDe,
     #[serde(default)]
     finish_reason: Option<String>,
@@ -838,6 +855,8 @@ struct OaiStreamChunkDe {
 
 #[derive(Deserialize)]
 struct OaiStreamChoiceDe {
+    #[serde(default)]
+    index: u32,
     #[serde(default)]
     delta: OaiDeltaDe,
     #[serde(default)]
