@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/kairem-gateway",
     "crates/kairem-ir",
+    "crates/kairem-node",
     "crates/kairem-profiles",
     "crates/kairem-proto-anthropic",
     "crates/kairem-proto-gemini",
@@ -37,6 +38,7 @@ publish = false
 http = "1"
 kairem-gateway = { path = "crates/kairem-gateway" }
 kairem-ir = { path = "crates/kairem-ir" }
+kairem-node = { path = "crates/kairem-node" }
 kairem-profiles = { path = "crates/kairem-profiles" }
 kairem-proto-anthropic = { path = "crates/kairem-proto-anthropic" }
 kairem-proto-gemini = { path = "crates/kairem-proto-gemini" }

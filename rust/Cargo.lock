@@ -453,6 +453,7 @@ dependencies = [
  "http",
  "kairem-gateway",
  "kairem-ir",
+ "kairem-node",
  "kairem-profiles",
  "kairem-proto-anthropic",
  "kairem-proto-gemini",
@@ -473,6 +474,25 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "kairem-node"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "http",
+ "kairem-ir",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
