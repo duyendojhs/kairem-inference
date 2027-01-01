@@ -212,19 +212,23 @@ impl SseDecoder {
     }
 }
 
-/// Encodes an SSE event frame with optional `event:` header and normalized `data:` lines.
+/// Appends an encoded SSE event frame directly into `out` without allocating
+/// an intermediate frame buffer.
 ///
-/// Rejects event names containing CR (`\r`) or LF (`\n`) and splits `data` across
-/// `\r\n`, `\n`, and bare `\r` so injected control lines or bare CRs cannot leak
-/// into the emitted SSE wire frame.
-pub fn encode_sse_event(event: Option<&str>, data: &str) -> Result<Vec<u8>, SseError> {
+/// Rejects event names containing CR (`\r`) or LF (`\n`) without modifying `out`,
+/// and splits `data` across `\r\n`, `\n`, and bare `\r` so injected control lines
+/// or bare CRs cannot leak into the emitted SSE wire frame.
+pub fn encode_sse_event_into(
+    out: &mut Vec<u8>,
+    event: Option<&str>,
+    data: &str,
+) -> Result<(), SseError> {
     if let Some(name) = event
-        && name.bytes().any(|b| b == b'\r' || b == b'\n')
+        && memchr::memchr2(b'\r', b'\n', name.as_bytes()).is_some()
     {
         return Err(SseError::InvalidEventName);
     }
 
-    let mut out = Vec::with_capacity(data.len());
     if let Some(name) = event {
         out.extend_from_slice(b"event: ");
         out.extend_from_slice(name.as_bytes());
@@ -256,12 +260,23 @@ pub fn encode_sse_event(event: Option<&str>, data: &str) -> Result<Vec<u8>, SseE
         }
     }
     out.push(b'\n');
+    Ok(())
+}
+
+/// Encodes an SSE event frame with optional `event:` header and normalized `data:` lines.
+///
+/// Rejects event names containing CR (`\r`) or LF (`\n`) and splits `data` across
+/// `\r\n`, `\n`, and bare `\r` so injected control lines or bare CRs cannot leak
+/// into the emitted SSE wire frame.
+pub fn encode_sse_event(event: Option<&str>, data: &str) -> Result<Vec<u8>, SseError> {
+    let mut out = Vec::with_capacity(data.len());
+    encode_sse_event_into(&mut out, event, data)?;
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SseDecoder, SseError, SseEvent, encode_sse_event};
+    use super::{SseDecoder, SseError, SseEvent, encode_sse_event, encode_sse_event_into};
 
     fn decode_all(wire: &[u8], chunk_size: usize) -> Vec<SseEvent> {
         let mut decoder = SseDecoder::default();
@@ -499,6 +514,23 @@ mod tests {
                 id: None,
                 retry: None,
             }]
+        );
+    }
+
+    #[test]
+    fn encode_sse_event_into_appends_and_leaves_buffer_untouched_on_error() {
+        let mut buf = b"prefix\n".to_vec();
+        assert_eq!(
+            encode_sse_event_into(&mut buf, Some("bad\nevent"), "ignored"),
+            Err(SseError::InvalidEventName)
+        );
+        assert_eq!(buf, b"prefix\n");
+
+        encode_sse_event_into(&mut buf, Some("delta"), "a\r\nb").expect("first frame");
+        encode_sse_event_into(&mut buf, None, "[DONE]").expect("second frame");
+        assert_eq!(
+            buf,
+            b"prefix\nevent: delta\ndata: a\ndata: b\n\ndata: [DONE]\n\n"
         );
     }
 }

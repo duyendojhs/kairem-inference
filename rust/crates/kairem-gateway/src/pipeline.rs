@@ -12,7 +12,7 @@ use kairem_proto_anthropic::{AnthropicCodec, MessageStream};
 use kairem_proto_gemini::GeminiCodec;
 use kairem_proto_ollama::OllamaCodec;
 use kairem_proto_openai::OpenAiCodec;
-use kairem_sse::{SseError, SseEvent, encode_sse_event};
+use kairem_sse::{SseError, SseEvent, encode_sse_event_into};
 
 /// Zero-allocation static dispatch wrapper over all supported wire protocol codecs.
 #[derive(Clone, Copy, Debug)]
@@ -396,7 +396,7 @@ impl StreamTranslator {
 fn finalize_egress(stream: &mut TranslateStream, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
     if let Some(state) = stream.anthropic.as_deref_mut() {
         for (event_name, data) in state.finish()? {
-            out.extend_from_slice(&encode_sse_event(event_name, &data)?);
+            encode_sse_event_into(out, event_name, &data)?;
         }
     } else if matches!(stream.egress, Codec::OpenAi(_)) {
         if let Some(usage) = stream.usage.take() {
@@ -404,10 +404,10 @@ fn finalize_egress(stream: &mut TranslateStream, out: &mut Vec<u8>) -> Result<()
                 .egress
                 .encode_stream_event(&StreamEvent::Usage { usage })?
             {
-                out.extend_from_slice(&encode_sse_event(event_name, &data)?);
+                encode_sse_event_into(out, event_name, &data)?;
             }
         }
-        out.extend_from_slice(&encode_sse_event(None, "[DONE]")?);
+        encode_sse_event_into(out, None, "[DONE]")?;
     }
     Ok(())
 }
@@ -463,7 +463,7 @@ fn process_sse_frame(
                 out.extend_from_slice(data.as_bytes());
                 out.push(b'\n');
             } else {
-                out.extend_from_slice(&encode_sse_event(event_name, &data)?);
+                encode_sse_event_into(out, event_name, &data)?;
             }
         }
     }
@@ -685,8 +685,7 @@ mod tests {
                         ingress_wire.extend(data.as_bytes());
                         ingress_wire.push(b'\n');
                     } else {
-                        ingress_wire
-                            .extend_from_slice(&encode_sse_event(name, &data).expect("sse"));
+                        encode_sse_event_into(&mut ingress_wire, name, &data).expect("sse");
                     }
                 }
             }

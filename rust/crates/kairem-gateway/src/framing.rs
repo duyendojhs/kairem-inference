@@ -20,12 +20,20 @@ impl WireTap {
             Self::Sse(tap) => tap.observe(bytes),
             Self::Ndjson { nonempty } => {
                 let mut lines = 0;
-                for &byte in bytes {
-                    if byte == b'\n' {
-                        lines += usize::from(std::mem::take(nonempty));
-                    } else if !byte.is_ascii_whitespace() {
-                        *nonempty = true;
+                let mut rest = bytes;
+                while let Some(pos) = memchr::memchr(b'\n', rest) {
+                    let (line, tail) = rest.split_at(pos);
+                    let Some((_, after_nl)) = tail.split_first() else {
+                        break;
+                    };
+                    if *nonempty || line.iter().any(|b| !b.is_ascii_whitespace()) {
+                        lines += 1;
+                        *nonempty = false;
                     }
+                    rest = after_nl;
+                }
+                if !*nonempty && rest.iter().any(|b| !b.is_ascii_whitespace()) {
+                    *nonempty = true;
                 }
                 lines
             }
@@ -88,4 +96,47 @@ fn take_line(line: &mut Vec<u8>) -> Result<Option<SseEvent>, SseError> {
         id: None,
         retry: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WireTap;
+    use kairem_ir::Dialect;
+
+    fn naive_ndjson_observe(nonempty: &mut bool, bytes: &[u8]) -> usize {
+        let mut lines = 0;
+        for &byte in bytes {
+            if byte == b'\n' {
+                lines += usize::from(std::mem::take(nonempty));
+            } else if !byte.is_ascii_whitespace() {
+                *nonempty = true;
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn simd_ndjson_tap_matches_naive_oracle_across_all_chunk_splits() {
+        let streams: &[&[u8]] = &[
+            b"",
+            b"\n\n   \r\t\n",
+            b"{\"a\":1}\n\n  \r\n{\"b\":2}\n   {\"c\":3}\r\n\t \n{\"tail\":4}",
+            b"   \r{\"split\":true}\n{\"second\":2}\n\n",
+        ];
+
+        for &stream in streams {
+            for chunk_size in 1..=stream.len().max(1) {
+                let mut tap = WireTap::new(Dialect::Ollama);
+                let mut naive_nonempty = false;
+                for chunk in stream.chunks(chunk_size) {
+                    assert_eq!(
+                        tap.observe(chunk),
+                        naive_ndjson_observe(&mut naive_nonempty, chunk),
+                        "stream={stream:?} chunk_size={chunk_size}"
+                    );
+                    assert_eq!(tap.observe(b""), 0);
+                }
+            }
+        }
+    }
 }

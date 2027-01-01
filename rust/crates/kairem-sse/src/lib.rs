@@ -4,7 +4,7 @@
 
 mod decoder;
 
-pub use decoder::{SseDecoder, SseError, SseEvent, encode_sse_event};
+pub use decoder::{SseDecoder, SseError, SseEvent, encode_sse_event, encode_sse_event_into};
 
 /// Zero-retention, allocation-free SSE wire-frame boundary observer (ADR-002, I-01, I-07).
 ///
