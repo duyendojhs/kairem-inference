@@ -98,6 +98,7 @@ pub enum TunnelFrameError {
     InvalidMessage,
     InvalidJson,
     InvalidUtf8,
+    ModelMismatch,
 }
 
 impl fmt::Display for TunnelFrameError {
@@ -122,6 +123,7 @@ impl fmt::Display for TunnelFrameError {
             Self::InvalidMessage => f.write_str("invalid tunnel control message field"),
             Self::InvalidJson => f.write_str("invalid tunnel frame JSON payload"),
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 in tunnel frame identifier"),
+            Self::ModelMismatch => f.write_str("payload model does not match target model"),
         }
     }
 }
@@ -743,6 +745,130 @@ fn decode_stream_chunk(bytes: &[u8]) -> Result<TunnelFrame, TunnelFrameError> {
     })
 }
 
+enum ModelKey {
+    Model,
+    Other,
+}
+
+struct ModelKeyVisitor;
+
+impl serde::de::Visitor<'_> for ModelKeyVisitor {
+    type Value = ModelKey;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object key")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        if value == "model" {
+            Ok(ModelKey::Model)
+        } else {
+            Ok(ModelKey::Other)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        deserializer.deserialize_str(ModelKeyVisitor)
+    }
+}
+
+enum ExtractedModel {
+    Single(String),
+    Missing,
+    Duplicate,
+}
+
+struct PayloadModelVisitor;
+
+impl<'de> serde::de::Visitor<'de> for PayloadModelVisitor {
+    type Value = ExtractedModel;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a top-level JSON object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut found: Option<String> = None;
+        let mut duplicate = false;
+        while let Some(key) = map.next_key::<ModelKey>()? {
+            match key {
+                ModelKey::Model => {
+                    if found.is_some() {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        duplicate = true;
+                    } else {
+                        let value: String = map.next_value()?;
+                        found = Some(value);
+                    }
+                }
+                ModelKey::Other => {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        if duplicate {
+            Ok(ExtractedModel::Duplicate)
+        } else {
+            match found {
+                Some(model) => Ok(ExtractedModel::Single(model)),
+                None => Ok(ExtractedModel::Missing),
+            }
+        }
+    }
+}
+
+struct PayloadModelEnvelope(ExtractedModel);
+
+impl<'de> Deserialize<'de> for PayloadModelEnvelope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(PayloadModelVisitor).map(Self)
+    }
+}
+
+/// Extracts the single top-level `"model"` string field from a JSON object payload without
+/// building a JSON DOM (`I-05`).
+///
+/// All non-`"model"` fields are skipped with [`serde::de::IgnoredAny`]. Rejects invalid JSON,
+/// non-object JSON, non-string `"model"`, missing `"model"`, empty `"model"`, and duplicate
+/// top-level `"model"` keys (defeating JSON duplicate-key smuggling).
+pub fn extract_payload_model(payload: &[u8]) -> Result<String, TunnelFrameError> {
+    let PayloadModelEnvelope(extracted) =
+        serde_json::from_slice(payload).map_err(|_| TunnelFrameError::InvalidJson)?;
+    match extracted {
+        ExtractedModel::Single(model) if !model.is_empty() => Ok(model),
+        ExtractedModel::Single(_) | ExtractedModel::Missing | ExtractedModel::Duplicate => {
+            Err(TunnelFrameError::ModelMismatch)
+        }
+    }
+}
+
+/// Verifies that `payload` is a top-level JSON object whose single `"model"` string field
+/// matches `expected_model_id` without mutating or building a DOM for `payload` (`I-05`).
+pub fn verify_payload_model(
+    payload: &[u8],
+    expected_model_id: &str,
+) -> Result<(), TunnelFrameError> {
+    let actual = extract_payload_model(payload)?;
+    if actual != expected_model_id {
+        return Err(TunnelFrameError::ModelMismatch);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -797,6 +923,7 @@ mod tests {
             TunnelFrameError::InvalidMessage,
             TunnelFrameError::InvalidJson,
             TunnelFrameError::InvalidUtf8,
+            TunnelFrameError::ModelMismatch,
         ];
         let mut rendered = HashSet::new();
         for err in errors {
@@ -1696,6 +1823,140 @@ mod tests {
         for frame in non_payload_frames {
             assert!(!format!("{frame:?}").is_empty());
         }
+    }
+
+    #[test]
+    fn payload_model_extraction_and_verification_reject_smuggling_and_preserve_zero_dom() {
+        // Valid matches: simple, escaped model string, unicode-escaped key, nested "model" keys,
+        // and large ignored fields before/after "model".
+        assert_eq!(
+            extract_payload_model(br#"{"model":"llama3.1:8b","stream":true}"#),
+            Ok(String::from("llama3.1:8b"))
+        );
+        assert_eq!(
+            verify_payload_model(br#"{"model":"llama3.1:8b","stream":true}"#, "llama3.1:8b"),
+            Ok(())
+        );
+
+        let escaped = br#"{"messages":[{"role":"user","content":"{\"model\":\"other\"}"}],"extra":{"model":"nested"},"model":"local\/qwen3\u002dcoder:32b"}"#;
+        assert_eq!(
+            extract_payload_model(escaped),
+            Ok(String::from("local/qwen3-coder:32b"))
+        );
+        assert_eq!(
+            verify_payload_model(escaped, "local/qwen3-coder:32b"),
+            Ok(())
+        );
+
+        let unicode_key = br#"{"m\u006fdel":"local/escaped-key:7b"}"#;
+        assert_eq!(
+            extract_payload_model(unicode_key),
+            Ok(String::from("local/escaped-key:7b"))
+        );
+        assert_eq!(
+            verify_payload_model(unicode_key, "local/escaped-key:7b"),
+            Ok(())
+        );
+
+        let large_ignored = format!(
+            r#"{{"images":["{}"],"messages":[{{"role":"user","content":"{}"}}],"model":"local/big:70b","tools":[{{"name":"t","blob":"{}"}}]}}"#,
+            "A".repeat(32_768),
+            "B".repeat(32_768),
+            "C".repeat(16_384)
+        );
+        assert_eq!(
+            verify_payload_model(large_ignored.as_bytes(), "local/big:70b"),
+            Ok(())
+        );
+
+        // Mismatch and empty expected model ID.
+        assert_eq!(
+            verify_payload_model(br#"{"model":"secret-model"}"#, "allowed-model"),
+            Err(TunnelFrameError::ModelMismatch)
+        );
+        assert_eq!(
+            verify_payload_model(br#"{"model":"allowed-model"}"#, ""),
+            Err(TunnelFrameError::ModelMismatch)
+        );
+
+        // Missing or empty "model".
+        for payload in [
+            br#"{}"#.as_slice(),
+            br#"{"messages":[{"role":"user","content":"hi"}]}"#.as_slice(),
+            br#"{"extra":{"model":"nested-only"}}"#.as_slice(),
+            br#"{"model":""}"#.as_slice(),
+        ] {
+            assert_eq!(
+                extract_payload_model(payload),
+                Err(TunnelFrameError::ModelMismatch),
+                "expected ModelMismatch for {:?}",
+                std::str::from_utf8(payload)
+            );
+            assert_eq!(
+                verify_payload_model(payload, "allowed-model"),
+                Err(TunnelFrameError::ModelMismatch)
+            );
+        }
+
+        // Duplicate "model" keys (both distinct and identical values, including unicode-escaped key).
+        for dup in [
+            br#"{"model":"a","model":"b"}"#.as_slice(),
+            br#"{"model":"a","model":"a"}"#.as_slice(),
+            br#"{"model":"a","messages":[],"model":"b"}"#.as_slice(),
+            br#"{"model":"a","m\u006fdel":"b"}"#.as_slice(),
+            br#"{"model":"a","model":123}"#.as_slice(),
+        ] {
+            assert_eq!(
+                extract_payload_model(dup),
+                Err(TunnelFrameError::ModelMismatch),
+                "expected duplicate-key rejection for {:?}",
+                std::str::from_utf8(dup)
+            );
+            assert_eq!(
+                verify_payload_model(dup, "a"),
+                Err(TunnelFrameError::ModelMismatch)
+            );
+        }
+
+        // Non-string "model", non-object JSON, invalid JSON, and trailing garbage.
+        for bad in [
+            br#"{"model":123}"#.as_slice(),
+            br#"{"model":null}"#.as_slice(),
+            br#"{"model":true}"#.as_slice(),
+            br#"{"model":["a"]}"#.as_slice(),
+            br#"{"model":{"id":"a"}}"#.as_slice(),
+            br#"[]"#.as_slice(),
+            br#"123"#.as_slice(),
+            br#""model""#.as_slice(),
+            br#"null"#.as_slice(),
+            br#"true"#.as_slice(),
+            b"".as_slice(),
+            b"{broken".as_slice(),
+            b"\xff\xfe".as_slice(),
+            br#"{"model":"a"} trailing"#.as_slice(),
+            br#"{"model":"a","model":"b" broken"#.as_slice(),
+        ] {
+            assert_eq!(
+                extract_payload_model(bad),
+                Err(TunnelFrameError::InvalidJson),
+                "expected InvalidJson for {bad:?}"
+            );
+            assert_eq!(
+                verify_payload_model(bad, "a"),
+                Err(TunnelFrameError::InvalidJson)
+            );
+        }
+
+        // Verify custom Visitor::expecting messages directly.
+        let envelope_err = serde_json::from_slice::<PayloadModelEnvelope>(b"123")
+            .err()
+            .expect("non-object must fail");
+        assert!(envelope_err.to_string().contains("top-level JSON object"));
+
+        let key_err = serde_json::from_slice::<ModelKey>(b"123")
+            .err()
+            .expect("non-string key must fail");
+        assert!(key_err.to_string().contains("JSON object key"));
     }
 }
 

@@ -31,7 +31,53 @@ pub const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 32;
 /// Hard upper cap for concurrent inference streams on a node.
 pub const MAX_CONCURRENT_STREAMS_LIMIT: usize = 64;
 
+/// Default TCP connect timeout to a local loopback inference backend in milliseconds.
+pub const DEFAULT_BRIDGE_CONNECT_TIMEOUT_MS: u64 = 5_000;
+
+/// Default timeout for writing the request and reading HTTP response headers from a local backend in milliseconds.
+pub const DEFAULT_BRIDGE_RESPONSE_HEADERS_TIMEOUT_MS: u64 = 30_000;
+
+/// Default per-chunk idle read timeout while streaming from a local backend in milliseconds.
+pub const DEFAULT_BRIDGE_CHUNK_IDLE_TIMEOUT_MS: u64 = 60_000;
+
+/// Default total wall-clock timeout for a single local inference stream in milliseconds.
+pub const DEFAULT_BRIDGE_TOTAL_STREAM_TIMEOUT_MS: u64 = 240_000;
+
 const MAX_NODE_TOKEN_LEN: usize = 4_096;
+
+/// Timeout configuration for outbound loopback HTTP/1.1 streaming to local inference engines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalBridgeTimeouts {
+    pub connect_ms: u64,
+    pub response_headers_ms: u64,
+    pub chunk_idle_ms: u64,
+    pub total_stream_ms: u64,
+}
+
+impl Default for LocalBridgeTimeouts {
+    fn default() -> Self {
+        Self {
+            connect_ms: DEFAULT_BRIDGE_CONNECT_TIMEOUT_MS,
+            response_headers_ms: DEFAULT_BRIDGE_RESPONSE_HEADERS_TIMEOUT_MS,
+            chunk_idle_ms: DEFAULT_BRIDGE_CHUNK_IDLE_TIMEOUT_MS,
+            total_stream_ms: DEFAULT_BRIDGE_TOTAL_STREAM_TIMEOUT_MS,
+        }
+    }
+}
+
+impl LocalBridgeTimeouts {
+    /// Validates that every configured bridge timeout is strictly greater than zero.
+    pub const fn validate(&self) -> Result<(), ConfigError> {
+        if self.connect_ms == 0
+            || self.response_headers_ms == 0
+            || self.chunk_idle_ms == 0
+            || self.total_stream_ms == 0
+        {
+            return Err(ConfigError::InvalidBridgeTimeouts);
+        }
+        Ok(())
+    }
+}
 
 /// Redacted configuration errors returned by `kairem-node` (`I-01`, `I-02`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +102,7 @@ pub enum ConfigError {
     InvalidReconnectBounds,
     InvalidHeartbeatTimeout,
     InvalidMaxConcurrentStreams,
+    InvalidBridgeTimeouts,
     MissingEnvVar(&'static str),
     InvalidEnvVar(&'static str),
     Io(&'static str),
@@ -103,6 +150,9 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidMaxConcurrentStreams => {
                 f.write_str("max concurrent streams must be between 1 and 64")
+            }
+            Self::InvalidBridgeTimeouts => {
+                f.write_str("local bridge timeouts must all be greater than zero")
             }
             Self::MissingEnvVar(name) => write!(f, "missing required environment variable {name}"),
             Self::InvalidEnvVar(name) => write!(f, "invalid value for environment variable {name}"),
@@ -195,10 +245,11 @@ pub struct GatewayEndpointConfig {
 impl GatewayEndpointConfig {
     /// Parses and validates a `wss://` gateway URL and optional TLS SNI override.
     pub fn parse(raw_url: &str, tls_sni: Option<String>) -> Result<Self, ConfigError> {
-        if raw_url.len() < 7
-            || !raw_url[..6].eq_ignore_ascii_case("wss://")
-            || raw_url.as_bytes()[6] == b'/'
-        {
+        let bytes = raw_url.as_bytes();
+        let Some(prefix) = bytes.get(..6) else {
+            return Err(ConfigError::InvalidGatewayUrl);
+        };
+        if !prefix.eq_ignore_ascii_case(b"wss://") || bytes.get(6).is_none_or(|&b| b == b'/') {
             return Err(ConfigError::InvalidGatewayUrl);
         }
         let parsed = Url::parse(raw_url).map_err(|_| ConfigError::InvalidGatewayUrl)?;
@@ -291,10 +342,11 @@ pub struct LocalBackendConfig {
 impl LocalBackendConfig {
     /// Parses and validates a strictly loopback `http://` backend URL.
     pub fn parse(backend: LocalBackendKind, raw_url: &str) -> Result<Self, ConfigError> {
-        if raw_url.len() < 8
-            || !raw_url[..7].eq_ignore_ascii_case("http://")
-            || raw_url.as_bytes()[7] == b'/'
-        {
+        let bytes = raw_url.as_bytes();
+        let Some(prefix) = bytes.get(..7) else {
+            return Err(ConfigError::InvalidBackendUrl);
+        };
+        if !prefix.eq_ignore_ascii_case(b"http://") || bytes.get(7).is_none_or(|&b| b == b'/') {
             return Err(ConfigError::InvalidBackendUrl);
         }
         let parsed = Url::parse(raw_url).map_err(|_| ConfigError::InvalidBackendUrl)?;
@@ -394,6 +446,7 @@ pub struct NodeConfig {
     reconnect_max_ms: u64,
     heartbeat_timeout_ms: u64,
     max_concurrent_streams: usize,
+    bridge_timeouts: LocalBridgeTimeouts,
 }
 
 impl fmt::Debug for NodeConfig {
@@ -411,6 +464,7 @@ impl fmt::Debug for NodeConfig {
             .field("reconnect_max_ms", &self.reconnect_max_ms)
             .field("heartbeat_timeout_ms", &self.heartbeat_timeout_ms)
             .field("max_concurrent_streams", &self.max_concurrent_streams)
+            .field("bridge_timeouts", &self.bridge_timeouts)
             .finish()
     }
 }
@@ -441,6 +495,7 @@ impl NodeConfig {
             reconnect_max_ms: DEFAULT_RECONNECT_MAX_MS,
             heartbeat_timeout_ms: DEFAULT_HEARTBEAT_TIMEOUT_MS,
             max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
+            bridge_timeouts: LocalBridgeTimeouts::default(),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -469,6 +524,16 @@ impl NodeConfig {
             return Err(ConfigError::InvalidMaxConcurrentStreams);
         }
         self.max_concurrent_streams = max_streams;
+        Ok(self)
+    }
+
+    /// Overrides the local loopback inference bridge timeouts (all fields must be `> 0`).
+    pub fn with_bridge_timeouts(
+        mut self,
+        timeouts: LocalBridgeTimeouts,
+    ) -> Result<Self, ConfigError> {
+        timeouts.validate()?;
+        self.bridge_timeouts = timeouts;
         Ok(self)
     }
 
@@ -655,6 +720,7 @@ impl NodeConfig {
         {
             return Err(ConfigError::InvalidMaxConcurrentStreams);
         }
+        self.bridge_timeouts.validate()?;
         Ok(())
     }
 
@@ -730,6 +796,11 @@ impl NodeConfig {
     pub const fn max_concurrent_streams(&self) -> usize {
         self.max_concurrent_streams
     }
+
+    #[must_use]
+    pub const fn bridge_timeouts(&self) -> LocalBridgeTimeouts {
+        self.bridge_timeouts
+    }
 }
 
 fn strip_ipv6_brackets(host: &str) -> &str {
@@ -792,9 +863,9 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::{
-        ConfigError, GatewayEndpointConfig, LocalBackendConfig, MAX_RECONNECT_DELAY_MS, NodeConfig,
-        PrivateKeyKind, compute_reconnect_delay_ms, is_loopback_host, parse_cert_chain_pem,
-        parse_private_key_pem,
+        ConfigError, GatewayEndpointConfig, LocalBackendConfig, LocalBridgeTimeouts,
+        MAX_RECONNECT_DELAY_MS, NodeConfig, PrivateKeyKind, compute_reconnect_delay_ms,
+        is_loopback_host, parse_cert_chain_pem, parse_private_key_pem,
     };
 
     fn sample_model(id: &str, backend: LocalBackendKind) -> LocalModelSpec {
@@ -1159,6 +1230,82 @@ mod tests {
             compute_reconnect_delay_ms(0, MAX_RECONNECT_DELAY_MS, MAX_RECONNECT_DELAY_MS),
             MAX_RECONNECT_DELAY_MS
         );
+    }
+
+    #[test]
+    fn multibyte_utf8_url_prefixes_return_clean_errors_without_panicking() {
+        for bad in [
+            "😀😀",
+            "🚀://127.0.0.1:11434",
+            "🔥🔥🔥",
+            "😀",
+            "ééééééé",
+            "wss:/😀",
+            "http:/😀",
+            "wss://",
+            "http://",
+        ] {
+            assert_eq!(
+                GatewayEndpointConfig::parse(bad, None),
+                Err(ConfigError::InvalidGatewayUrl),
+                "expected InvalidGatewayUrl without panic for {bad:?}"
+            );
+            assert_eq!(
+                LocalBackendConfig::parse(LocalBackendKind::Ollama, bad),
+                Err(ConfigError::InvalidBackendUrl),
+                "expected InvalidBackendUrl without panic for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_bridge_timeouts_defaults_and_zero_value_rejection() {
+        let defaults = LocalBridgeTimeouts::default();
+        assert_eq!(defaults.connect_ms, 5_000);
+        assert_eq!(defaults.response_headers_ms, 30_000);
+        assert_eq!(defaults.chunk_idle_ms, 60_000);
+        assert_eq!(defaults.total_stream_ms, 240_000);
+        assert_eq!(defaults.validate(), Ok(()));
+
+        let base = sample_valid_config();
+        assert_eq!(base.bridge_timeouts(), defaults);
+
+        let custom = LocalBridgeTimeouts {
+            connect_ms: 1_000,
+            response_headers_ms: 2_000,
+            chunk_idle_ms: 3_000,
+            total_stream_ms: 4_000,
+        };
+        let updated = base
+            .clone()
+            .with_bridge_timeouts(custom)
+            .expect("custom positive timeouts");
+        assert_eq!(updated.bridge_timeouts(), custom);
+
+        for invalid in [
+            LocalBridgeTimeouts {
+                connect_ms: 0,
+                ..defaults
+            },
+            LocalBridgeTimeouts {
+                response_headers_ms: 0,
+                ..defaults
+            },
+            LocalBridgeTimeouts {
+                chunk_idle_ms: 0,
+                ..defaults
+            },
+            LocalBridgeTimeouts {
+                total_stream_ms: 0,
+                ..defaults
+            },
+        ] {
+            assert_eq!(invalid.validate(), Err(ConfigError::InvalidBridgeTimeouts));
+            assert_eq!(
+                base.clone().with_bridge_timeouts(invalid).unwrap_err(),
+                ConfigError::InvalidBridgeTimeouts
+            );
+        }
     }
 }
 
