@@ -6,6 +6,7 @@ pub mod abort;
 pub mod dispatch;
 mod framing;
 pub mod pipeline;
+pub mod routing;
 pub mod transport;
 
 use http::Request;

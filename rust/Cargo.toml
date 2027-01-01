@@ -37,10 +37,13 @@ publish = false
 http = "1"
 kairem-gateway = { path = "crates/kairem-gateway" }
 kairem-ir = { path = "crates/kairem-ir" }
+kairem-profiles = { path = "crates/kairem-profiles" }
 kairem-proto-anthropic = { path = "crates/kairem-proto-anthropic" }
 kairem-proto-gemini = { path = "crates/kairem-proto-gemini" }
 kairem-proto-ollama = { path = "crates/kairem-proto-ollama" }
 kairem-proto-openai = { path = "crates/kairem-proto-openai" }
+kairem-registry = { path = "crates/kairem-registry" }
+kairem-router = { path = "crates/kairem-router" }
 kairem-security = { path = "crates/kairem-security" }
 kairem-sse = { path = "crates/kairem-sse" }
 kairem-storage = { path = "crates/kairem-storage" }
@@ -84,12 +87,24 @@ name = "i08_abort_propagation"
 path = "tests/invariants/i08_abort_propagation.rs"
 
 [[test]]
+name = "i09_retry_breaker"
+path = "tests/invariants/i09_retry_breaker.rs"
+
+[[test]]
 name = "i10_audit_chain"
 path = "tests/invariants/i10_audit_chain.rs"
 
 [[test]]
 name = "i12_offline_deterministic"
 path = "tests/invariants/i12_offline_deterministic.rs"
+
+[[test]]
+name = "i17_zero_unintended_spend"
+path = "tests/invariants/i17_zero_unintended_spend.rs"
+
+[[test]]
+name = "i18_key_pool_parity"
+path = "tests/invariants/i18_key_pool_parity.rs"
 
 [lints]
 workspace = true
