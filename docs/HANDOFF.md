@@ -1,11 +1,11 @@
-# Sprint S3 Engineering Handoff Baseline
+# Sprint S3 / S3.1 Engineering Handoff Baseline
 
 - **Repository:** `duyendojhs/kairem-inference` (Single Owner: `@duyendojhs`)
 - **Contract Baseline:** [`docs/BUILD-CONTRACT.md`](BUILD-CONTRACT.md) **v1.0 (Frozen for S0–S6)**
 - **Snapshot Date:** `2027-01-01`
-- **Verified `main` SHA (Pre-Handoff):** `814959c`
+- **Verified `main` SHA (Pre-Handoff):** `91abffe`
 
-## 1. Completed Milestones (`S0`, `S0.1`, `S0.2`, `S1`, `S2`, `S2.1`, `S3`)
+## 1. Completed Milestones (`S0`, `S0.1`, `S0.2`, `S1`, `S2`, `S2.1`, `S3`, `S3.1`)
 
 ### Sprint S0 / S0.1 / S0.2 — Governance, Architecture & Big-Tech CI/CD Baseline
 - Frozen Build Contract (`I-01..I-19`, `D-01..D-12`, `S0–S6`), Apache-2.0 `LICENSE`, `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md`, 13-crate DAG architecture, `ADR-001..ADR-012`, `docs/traceability.md`, extensible `.ai/` agent ownership & 10 Big-Tech playbooks, Docker Compose dev/prod skeletons (`compose.yml`, `compose.prod.yml`), Node 24 SHA-pinned CI/Security/Nightly/Scorecard workflows, zero-dep Python AST mutation engine (`94.8%` kill score), Big-Tech Dependabot policy, OpenSSF Best Practices **Passing** badge (`#19123`), and `main` branch + tag protection rulesets.
@@ -13,19 +13,19 @@
 ### Sprint S1 — Core Rust Workspace, Security, Storage & Audit (`18/18` Issues Closed)
 - Pinned Rust `1.101.0` (`#![forbid(unsafe_code)]`, `check_rust_boundaries.py`, `cargo-nextest` JUnit zero-skip, `rust/deny.toml` `multiple-versions = "deny"`), PostgreSQL 16 RLS (`0001..0004`), Redis 7 tenant smoke, `kairem-ir::Route::passthrough`, `kairem-sse::FrameTap`, `kairem-security::{auth,privacy,ssrf,vault,audit}`, `kairem-storage::{byok,ledger,redis,audit}`, `kairem-gateway::{authenticate,dispatch,transport}`, `cargo-fuzz` targets (`sse_frame_tap`, `ssrf_url`), and `I-01..I-04`, `I-10`, `I-12..I-16`.
 
-### Sprint S2 & S2.1 — Multi-Protocol Gateway, Canonical IR, Streaming Lifecycles, Kani Proofs & Hot-Path Perf
-- Canonical IR v1 (`kairem-ir`), 1-byte UTF-8 safe `SseDecoder` (`kairem-sse`), 4 Wave 1 protocol codecs (`kairem-proto-openai`, `kairem-proto-anthropic`, `kairem-proto-gemini`, `kairem-proto-ollama`), zero-copy fast-path (`kairem-gateway::pipeline`), `< 50ms` abort propagation (`kairem-gateway::abort`), independent provider wire fixtures, native Ollama NDJSON framing, 16-pair round-trip verification, official Python `openai`/`anthropic` SDK compatibility CI (`sdk-compat`), Kani formal verification proofs for core crates (`#154`, `#155`, `#157`), and streaming hot-path optimization (`#159`, `#161`).
+### Sprint S2 & S2.1 — Multi-Protocol Gateway, Canonical IR, Streaming Lifecycles, Hot-Path Perf & Kani Proofs
+- Canonical IR v1 (`kairem-ir`), 1-byte UTF-8 safe `SseDecoder` (`kairem-sse`), 4 Wave 1 protocol codecs (`kairem-proto-openai`, `kairem-proto-anthropic`, `kairem-proto-gemini`, `kairem-proto-ollama`), zero-copy fast-path (`kairem-gateway::pipeline`), `< 50ms` abort propagation (`kairem-gateway::abort`), independent provider wire fixtures, native Ollama NDJSON framing, 16-pair round-trip verification, official Python `openai`/`anthropic` SDK compatibility CI (`sdk-compat`), streaming hot-path optimization (`encode_sse_event_into` + SIMD NDJSON tap, `#154`), and Kani formal verification proofs + `cargo-mutants` exclusions (`#155`, `#157`, `#159`, `#161`).
 
-### Sprint S3 — 2-Tier Key Pool, Routing DSL, Budget Caps, Retries & Circuit Breaker (`I-03` Full, `I-09`, `I-17`, `I-18`)
+### Sprint S3 & S3.1 — 2-Tier Key Pool, Routing DSL, Budget Caps, Retries, Circuit Breaker & Hardening (`I-03` Full, `I-09`, `I-17`, `I-18`)
 
 | Area | Key Deliverables | PRs |
 | :--- | :--- | :--- |
-| Routing Profiles & Model Registry (`I-09`, `I-17`, `I-18`) | Pure `#![forbid(unsafe_code)]` crates `kairem-profiles` (`SpendMode`, `HardBudgetCap`, `QuotaLimits` 85% preemption, `RetryPolicy` bounded backoff+jitter, `CircuitBreakerPolicy`, deterministic `CompiledPolicy`) and `kairem-registry` (`Capabilities`, `CostTier`, ceiling `ModelPricing`, `ModelRegistry` BYOK isolation) with 4 Kani formal proofs | #167 |
-| Redis 7 Lua `EVALSHA` & ACL Tenant Isolation (`I-03`, `I-09`, `I-17`) | Two-phase atomic Lua scripts (`lease_and_reserve.lua`, `record_outcome.lua`) with embedded SHA-1 `EVALSHA`/`NOSCRIPT`, mandatory tenant-prefix & ACL `NOPERM` guards, `RedisQuotaStore`, and deterministic offline `InMemoryQuotaStore` in `kairem-storage::lua` | #166 |
-| Deterministic Quota-Aware Router (`I-01`, `I-03`, `I-09`, `I-17`, `I-18`) | `kairem-router` (`Router`, wait-free `ArcSwap` `RouterHandle`, tenant-keyed HMAC `PrefixAffinityKey`/`prefix_fingerprint`, consistent-hash `affinity_score`, fail-closed `strict-free`/`free-then-paid`/`paid-only`, 85% RPM/TPM/RPD rotation, circuit breaker, 401/403 key disablement) with 4 Kani formal proofs | #168 |
-| Gateway Integration, S3 Invariant Suites & Nightly CI (`I-03`, `I-09`, `I-15`, `I-17`, `I-18`) | `kairem-gateway::routing` (`GatewayRouter`, `FirstByteLatch`, redacted `GatewayRouteError`), offline deterministic suites `i09_retry_breaker.rs`, `i17_zero_unintended_spend.rs` (32-task race), `i18_key_pool_parity.rs`, `docs/04-quality/invariant-matrix.json` promotion (`17/19` active), and Nightly `rust-mutation` + `rust-kani` expansion (16/16 proofs across 7 crates) | Issue #165 |
+| Routing Profiles & Model Registry (`I-09`, `I-17`, `I-18`) | Pure `#![forbid(unsafe_code)]` crates `kairem-profiles` (`SpendMode`, `HardBudgetCap`, `QuotaLimits` 85% preemption, `RetryPolicy` bounded backoff+jitter, `CircuitBreakerPolicy`, deterministic `CompiledPolicy`) and `kairem-registry` (`Capabilities`, `CostTier`, ceiling `ModelPricing`, tenant-scoped BYOK uniqueness & isolation) with 4 Kani formal proofs | #167, #176 |
+| Redis 7 Per-Lease Lua `EVALSHA` & ACL Tenant Isolation (`I-03`, `I-09`, `I-17`) | Per-lease atomic Lua scripts (`lease_and_reserve.lua`, `record_outcome.lua`, `release_lease.lua`) with `budget_leases`/`probe_leases`/`settled:<lease_id>` idempotency, lazy TTL orphan reaping, over-cap detection, embedded SHA-1 `EVALSHA`/`NOSCRIPT`, mandatory tenant-prefix & ACL `NOPERM` guards, `RedisQuotaStore`, and deterministic offline `InMemoryQuotaStore` in `kairem-storage::lua` | #166, #177 |
+| Deterministic Quota-Aware Router (`I-01`, `I-03`, `I-09`, `I-17`, `I-18`) | `kairem-router` (`Router` defaulting to real wall-clock + real backoff sleep, explicit `with_virtual_clock` for tests, RAII cancel-safe `LeaseGuard`, wait-free `ArcSwap` `RouterHandle`, tenant-keyed HMAC prefix affinity, fail-closed `strict-free`/`free-then-paid`/`paid-only`, 85% RPM/TPM/RPD rotation, `BudgetCapExceeded` & `KeyDisabled` alerts, `503`/`400`/`401` error taxonomy) with 4 Kani formal proofs & `88.3%+` mutation kill rate | #168, #171, #178 |
+| Gateway Library Integration, Strict EOF, HTTP E2E & S3 Exit Gate (`I-03`, `I-07`, `I-09`, `I-15`, `I-17`, `I-18`) | `kairem-gateway::routing` (`GatewayRouter`, `FirstByteLatch`, redacted `GatewayRouteError`), strict OpenAI `[DONE]` / Anthropic `message_stop` EOF checks, real loopback TCP/HTTP E2E (`http_routing_e2e.rs`), offline suites `i09_retry_breaker.rs`, `i17_zero_unintended_spend.rs`, `i18_key_pool_parity.rs`, `invariant-matrix.json` promotion (`17/19` active), and Nightly `rust-mutation` + `rust-kani` (16/16 proofs across 7 crates). *(Note: `kairem-gateway` is currently at the library boundary; the deployable HTTP server binary is wired in S4/S6 per `BUILD-CONTRACT.md`.)* | #169, #176, #178 |
 
-## 2. Verified Sprint S3 Exit Gate Evidence (Pre-Handoff `main` @ `814959c`)
+## 2. Verified Sprint S3 / S3.1 Exit Gate Evidence (Pre-Handoff `main` @ `91abffe`)
 
 ### Active Invariant Verifiers (`docs/04-quality/invariant-matrix.json`, `17/19` Active, Zero Skips)
 - **`I-01` (Active / Full):** `rust/tests/invariants/i01_zpr.rs`, `rust/crates/kairem-gateway/tests/zpr_dispatch.rs`
