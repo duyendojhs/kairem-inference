@@ -5,8 +5,9 @@ use std::fmt;
 
 use kairem_ir::{
     CanonicalRequest, CanonicalResponse, CodecError, Dialect, ProtocolCodec, Route, StreamEvent,
+    Usage,
 };
-use kairem_proto_anthropic::AnthropicCodec;
+use kairem_proto_anthropic::{AnthropicCodec, MessageStream};
 use kairem_proto_gemini::GeminiCodec;
 use kairem_proto_ollama::OllamaCodec;
 use kairem_proto_openai::OpenAiCodec;
@@ -238,13 +239,43 @@ pub fn translate_response<'a>(
     Ok(Cow::Owned(encoded))
 }
 
+fn merge_usage(prev: Usage, next: Usage) -> Usage {
+    let pick = |new: u64, old: u64| if new == 0 { old } else { new };
+    let prompt = pick(next.prompt_tokens, prev.prompt_tokens);
+    let completion = pick(next.completion_tokens, prev.completion_tokens);
+    let total = if prompt != 0 || completion != 0 {
+        prompt.saturating_add(completion)
+    } else {
+        pick(next.total_tokens, prev.total_tokens)
+    };
+    Usage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: total,
+        reasoning_tokens: match next.reasoning_tokens {
+            Some(value) if value != 0 => Some(value),
+            _ => prev.reasoning_tokens.or(next.reasoning_tokens),
+        },
+        cache_read_tokens: match next.cache_read_tokens {
+            Some(value) if value != 0 => Some(value),
+            _ => prev.cache_read_tokens.or(next.cache_read_tokens),
+        },
+    }
+}
+
+struct TranslateStream {
+    decoder: SseDecoder,
+    ingress: Codec,
+    egress: Codec,
+    anthropic: Option<Box<MessageStream>>,
+    usage: Option<Usage>,
+    saw_done: bool,
+    sealed: bool,
+}
+
 enum StreamMode {
     FastPath(FrameTap),
-    Translate {
-        decoder: SseDecoder,
-        ingress: Codec,
-        egress: Codec,
-    },
+    Translate(Box<TranslateStream>),
 }
 
 /// Stateful SSE stream translator supporting zero-copy fast-path observation and cross-dialect translation (`I-05`, `I-06`, `I-07`).
@@ -269,11 +300,15 @@ impl StreamTranslator {
         let mode = if route.is_fast_path() {
             StreamMode::FastPath(FrameTap::new())
         } else {
-            StreamMode::Translate {
+            StreamMode::Translate(Box::new(TranslateStream {
                 decoder: SseDecoder::new(),
                 ingress: codec_for(route.ingress),
                 egress: codec_for(route.egress),
-            }
+                anthropic: (route.egress == Dialect::Anthropic).then(Box::default),
+                usage: None,
+                saw_done: false,
+                sealed: false,
+            }))
         };
         Self {
             mode,
@@ -300,15 +335,17 @@ impl StreamTranslator {
                 self.observed_frames += tap.observe(chunk);
                 Ok(Cow::Borrowed(chunk))
             }
-            StreamMode::Translate {
-                decoder,
-                ingress,
-                egress,
-            } => {
-                let sse_events = decoder.feed(chunk)?;
+            StreamMode::Translate(state) => {
+                if state.sealed {
+                    return Ok(Cow::Owned(Vec::new()));
+                }
+                let sse_events = state.decoder.feed(chunk)?;
                 let mut out = Vec::new();
                 for sse in &sse_events {
-                    self.observed_frames += translate_sse_event(*ingress, *egress, sse, &mut out)?;
+                    if state.sealed {
+                        break;
+                    }
+                    process_sse_frame(state, sse, &mut out, &mut self.observed_frames)?;
                 }
                 Ok(Cow::Owned(out))
             }
@@ -319,41 +356,116 @@ impl StreamTranslator {
     pub fn finish(&mut self) -> Result<Vec<u8>, ProtocolError> {
         match &mut self.mode {
             StreamMode::FastPath(_) => Ok(Vec::new()),
-            StreamMode::Translate {
-                decoder,
-                ingress,
-                egress,
-            } => {
-                let mut out = Vec::new();
-                if let Some(sse) = decoder.finish()? {
-                    self.observed_frames += translate_sse_event(*ingress, *egress, &sse, &mut out)?;
+            StreamMode::Translate(state) => {
+                if state.sealed {
+                    return Ok(Vec::new());
                 }
+                let mut out = Vec::new();
+                if let Some(sse) = state.decoder.finish()? {
+                    process_sse_frame(state, &sse, &mut out, &mut self.observed_frames)?;
+                }
+                if state.sealed {
+                    return Ok(out);
+                }
+                if self.observed_frames == 0 {
+                    return Ok(out);
+                }
+                if !state.saw_done {
+                    return Err(CodecError::MissingField("finish_reason").into());
+                }
+                finalize_egress(state, &mut out)?;
+                state.sealed = true;
                 Ok(out)
             }
         }
     }
 }
 
-fn translate_sse_event(
-    ingress: Codec,
-    egress: Codec,
+fn finalize_egress(stream: &mut TranslateStream, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
+    if let Some(state) = stream.anthropic.as_deref_mut() {
+        for (event_name, data) in state.finish()? {
+            out.extend_from_slice(&encode_sse_event(event_name, &data)?);
+        }
+    } else if matches!(stream.egress, Codec::OpenAi(_)) {
+        if let Some(usage) = stream.usage.take() {
+            for (event_name, data) in stream
+                .egress
+                .encode_stream_event(&StreamEvent::Usage { usage })?
+            {
+                out.extend_from_slice(&encode_sse_event(event_name, &data)?);
+            }
+        }
+        out.extend_from_slice(&encode_sse_event(None, "[DONE]")?);
+    }
+    Ok(())
+}
+
+fn is_terminal_sse(ingress: Codec, sse: &SseEvent) -> bool {
+    match ingress {
+        Codec::OpenAi(_) | Codec::Gemini(_) => sse.data.trim() == "[DONE]",
+        Codec::Anthropic(_) => {
+            AnthropicCodec::is_terminal_frame(sse.event.as_deref(), sse.data.as_bytes())
+        }
+        Codec::Ollama(_) => false,
+    }
+}
+
+fn process_sse_frame(
+    stream: &mut TranslateStream,
     sse: &SseEvent,
     out: &mut Vec<u8>,
-) -> Result<usize, ProtocolError> {
-    let events = ingress.decode_stream_event(sse.event.as_deref(), sse.data.as_bytes())?;
+    observed_frames: &mut usize,
+) -> Result<(), ProtocolError> {
+    let events = stream
+        .ingress
+        .decode_stream_event(sse.event.as_deref(), sse.data.as_bytes())?;
+    *observed_frames += events.len();
+    let mut frame_done = false;
     for ev in &events {
-        for (event_name, data) in egress.encode_stream_event(ev)? {
-            let wire = encode_sse_event(event_name, &data)?;
-            out.extend_from_slice(&wire);
+        if matches!(ev, StreamEvent::Done { .. }) {
+            frame_done = true;
+            stream.saw_done = true;
+        }
+        let frames = match stream.anthropic.as_deref_mut() {
+            Some(state) => state.push(ev)?,
+            None => match ev {
+                StreamEvent::Usage { usage } => {
+                    let merged = match stream.usage {
+                        Some(prev) => merge_usage(prev, *usage),
+                        None => *usage,
+                    };
+                    stream.usage = Some(merged);
+                    if matches!(stream.egress, Codec::OpenAi(_)) {
+                        Vec::new()
+                    } else {
+                        stream
+                            .egress
+                            .encode_stream_event(&StreamEvent::Usage { usage: merged })?
+                    }
+                }
+                _ => stream.egress.encode_stream_event(ev)?,
+            },
+        };
+        for (event_name, data) in frames {
+            out.extend_from_slice(&encode_sse_event(event_name, &data)?);
         }
     }
-    Ok(events.len())
+    let terminal = is_terminal_sse(stream.ingress, sse)
+        || (matches!(stream.ingress, Codec::Gemini(_) | Codec::Ollama(_)) && frame_done);
+    if terminal {
+        if !stream.saw_done {
+            return Err(CodecError::MissingField("finish_reason").into());
+        }
+        finalize_egress(stream, out)?;
+        stream.sealed = true;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kairem_ir::{ContentBlock, FinishReason, Role, Usage};
+    use kairem_ir::{ContentBlock, FinishReason, Role};
 
     #[test]
     fn fast_path_unary_is_zero_copy_and_skips_json_parse() {
@@ -587,6 +699,25 @@ mod tests {
                         .decode_stream_event(frame.event.as_deref(), frame.data.as_bytes())
                         .expect("decode egress tail"),
                 );
+            }
+            let mut expected = expected.clone();
+            if egress == Dialect::Anthropic {
+                // Messages starts with zero counters and numbers every block, including thinking and text.
+                expected.insert(
+                    1,
+                    StreamEvent::Usage {
+                        usage: Usage::default(),
+                    },
+                );
+            } else if egress == Dialect::OpenAi {
+                // OpenAI emits one cumulative usage chunk after finish_reason, right before [DONE].
+                if let Some(pos) = expected
+                    .iter()
+                    .position(|ev| matches!(ev, StreamEvent::Usage { .. }))
+                {
+                    let usage = expected.remove(pos);
+                    expected.push(usage);
+                }
             }
             assert_eq!(decoded, expected, "mismatch on {ingress:?} -> {egress:?}");
         }

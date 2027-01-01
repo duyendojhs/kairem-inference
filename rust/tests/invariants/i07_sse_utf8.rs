@@ -198,6 +198,32 @@ fn stream_translator_one_byte_chunks_preserve_utf8_and_rich_events_across_dialec
             );
         }
 
+        let mut expected = expected.clone();
+        if egress == Dialect::Anthropic {
+            // Messages starts with zero counters and numbers every block, including thinking and text.
+            expected.insert(
+                1,
+                StreamEvent::Usage {
+                    usage: Usage::default(),
+                },
+            );
+            for event in &mut expected {
+                if let StreamEvent::ToolCallStart { index, .. }
+                | StreamEvent::ToolCallDelta { index, .. } = event
+                {
+                    *index = 2;
+                }
+            }
+        } else if egress == Dialect::OpenAi {
+            // OpenAI emits one cumulative usage chunk after finish_reason, right before [DONE].
+            if let Some(pos) = expected
+                .iter()
+                .position(|ev| matches!(ev, StreamEvent::Usage { .. }))
+            {
+                let usage = expected.remove(pos);
+                expected.push(usage);
+            }
+        }
         assert_eq!(
             decoded, expected,
             "1-byte streaming mismatch on {ingress:?} -> {egress:?} (eol={line_ending:?})"
@@ -266,6 +292,306 @@ fn sse_negative_security_cases_fail_closed() {
             encode_sse_event(Some(bad_name), "safe"),
             Err(SseError::InvalidEventName),
             "CR/LF event name must be rejected: {bad_name:?}"
+        );
+    }
+}
+
+#[test]
+fn anthropic_wire_has_ordered_blocks_and_one_message_stop() {
+    // Handwritten upstream frames, independent of the codecs under test.
+    let wire = concat!(
+        "data: {\"id\":\"m\",\"model\":\"test\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let mut stream =
+        StreamTranslator::new(GatewayRoute::direct(Dialect::OpenAi, Dialect::Anthropic));
+    let mut out = Vec::new();
+    for byte in wire.as_bytes().chunks(1) {
+        out.extend_from_slice(&stream.feed(byte).unwrap());
+    }
+    out.extend(stream.finish().unwrap());
+    assert!(stream.finish().unwrap().is_empty());
+    let frames = decode_sse_bytewise_with_empty(&out).unwrap();
+    let names: Vec<_> = frames
+        .iter()
+        .map(|frame| frame.event.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+        ]
+    );
+    for frame in &frames[1..4] {
+        assert!(frame.data.contains(r#""index":0"#));
+    }
+    for frame in &frames[4..8] {
+        assert!(frame.data.contains(r#""index":1"#));
+    }
+    assert!(frames[8].data.contains(r#""stop_reason":"end_turn""#));
+    assert!(frames[8].data.contains(r#""output_tokens":2"#));
+}
+
+#[test]
+fn anthropic_translation_rejects_truncation_and_content_after_stop() {
+    let route = GatewayRoute::direct(Dialect::OpenAi, Dialect::Anthropic);
+    let text = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+    let mut incomplete = StreamTranslator::new(route);
+    incomplete.feed(text).unwrap();
+    assert!(incomplete.finish().is_err());
+
+    let mut complete = StreamTranslator::new(route);
+    complete.feed(text).unwrap();
+    complete
+        .feed(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+        .unwrap();
+    assert!(complete.feed(text).is_err());
+}
+
+#[test]
+fn anthropic_translation_preserves_initial_usage_and_finalizes_on_message_stop() {
+    let route = GatewayRoute {
+        profile_rewrite: true,
+        ..GatewayRoute::direct(Dialect::Anthropic, Dialect::Anthropic)
+    };
+    let wire = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude\",\"content\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":0,\"cache_read_input_tokens\":5}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":7}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mut stream = StreamTranslator::new(route);
+    let mut out = Vec::new();
+    for byte in wire.as_bytes().chunks(1) {
+        out.extend_from_slice(&stream.feed(byte).unwrap());
+    }
+    let frames = decode_sse_bytewise_with_empty(&out).unwrap();
+    assert_eq!(
+        frames.last().unwrap().event.as_deref(),
+        Some("message_stop")
+    );
+    assert!(stream.feed(b"data: ignored\n\n").unwrap().is_empty());
+    assert!(stream.finish().unwrap().is_empty());
+    let messages: Vec<_> = frames
+        .iter()
+        .filter(|f| f.event.as_deref() == Some("message_delta"))
+        .collect();
+    assert_eq!(messages.len(), 1);
+    assert!(frames[0].data.contains(r#""input_tokens":12"#));
+    assert!(frames[0].data.contains(r#""cache_read_input_tokens":5"#));
+    assert!(messages[0].data.contains(r#""input_tokens":12"#));
+    assert!(messages[0].data.contains(r#""output_tokens":7"#));
+    assert!(messages[0].data.contains(r#""stop_reason":"end_turn""#));
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| f.event.as_deref() == Some("message_stop"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn openai_terminal_follows_late_usage_once_and_seals_the_stream() {
+    let mut stream =
+        StreamTranslator::new(GatewayRoute::direct(Dialect::Anthropic, Dialect::OpenAi));
+    let wire = concat!(
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"input_tokens\":2,\"output_tokens\":4}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mut out = Vec::new();
+    for byte in wire.as_bytes().chunks(1) {
+        out.extend_from_slice(&stream.feed(byte).unwrap());
+    }
+    out.extend(stream.finish().unwrap());
+    let frames = decode_sse_bytewise_with_empty(&out).unwrap();
+    assert_eq!(frames.len(), 3);
+    assert!(frames[0].data.contains(r#""finish_reason":"stop""#));
+    assert!(frames[1].data.contains(r#""total_tokens":6"#));
+    assert_eq!(frames[2].data, "[DONE]");
+    assert!(stream.finish().unwrap().is_empty());
+    assert!(stream.feed(wire.as_bytes()).unwrap().is_empty());
+}
+
+#[test]
+fn anthropic_translation_emits_message_stop_before_eof_and_seals() {
+    let mut stream =
+        StreamTranslator::new(GatewayRoute::direct(Dialect::OpenAi, Dialect::Anthropic));
+    let wire = concat!(
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"id\":\"m\",\"model\":\"test\"}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let mut out = Vec::new();
+    for byte in wire.as_bytes().chunks(1) {
+        out.extend_from_slice(&stream.feed(byte).unwrap());
+    }
+    let frames = decode_sse_bytewise_with_empty(&out).unwrap();
+    assert_eq!(
+        frames.last().unwrap().event.as_deref(),
+        Some("message_stop")
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| f.event.as_deref() == Some("message_stop"))
+            .count(),
+        1
+    );
+    assert!(stream.finish().unwrap().is_empty());
+    assert!(
+        stream
+            .feed(b"data: garbage after terminal\n\n")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn openai_translation_never_fakes_success_after_interruption() {
+    let mut stream =
+        StreamTranslator::new(GatewayRoute::direct(Dialect::Anthropic, Dialect::OpenAi));
+    let delta = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
+    let out = stream.feed(delta).unwrap();
+    assert!(!String::from_utf8_lossy(&out).contains("[DONE]"));
+    assert!(stream.finish().is_err());
+}
+
+#[test]
+fn anthropic_to_non_anthropic_merges_cumulative_usage_and_emits_single_openai_usage_before_done() {
+    let wire = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sdk_1\",\"type\":\"message\",",
+        "\"role\":\"assistant\",\"model\":\"claude-sdk\",\"content\":[],",
+        "\"usage\":{\"input_tokens\":9,\"output_tokens\":0,\"cache_read_input_tokens\":4}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"SDK 🌊\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    // Anthropic -> OpenAI: single merged usage chunk right before one [DONE], no intermediate (9, 0, 9).
+    let mut oai_stream =
+        StreamTranslator::new(GatewayRoute::direct(Dialect::Anthropic, Dialect::OpenAi));
+    let mut oai_out = Vec::new();
+    for byte in wire.as_bytes().chunks(1) {
+        oai_out.extend_from_slice(&oai_stream.feed(byte).unwrap());
+    }
+    assert!(oai_stream.finish().unwrap().is_empty());
+
+    let oai_frames = decode_sse_bytewise_with_empty(&oai_out).unwrap();
+    assert_eq!(oai_frames.iter().filter(|f| f.data == "[DONE]").count(), 1);
+    assert_eq!(oai_frames.last().unwrap().data, "[DONE]");
+
+    let usage_indices: Vec<usize> = oai_frames
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, f)| f.data.contains("\"usage\"").then_some(idx))
+        .collect();
+    assert_eq!(
+        usage_indices,
+        vec![oai_frames.len() - 2],
+        "expected exactly one merged usage chunk immediately before [DONE]"
+    );
+    let usage_frame = &oai_frames[oai_frames.len() - 2];
+    assert!(usage_frame.data.contains(r#""choices":[]"#));
+    assert!(usage_frame.data.contains(r#""prompt_tokens":9"#));
+    assert!(usage_frame.data.contains(r#""completion_tokens":2"#));
+    assert!(usage_frame.data.contains(r#""total_tokens":11"#));
+    assert!(usage_frame.data.contains(r#""cached_tokens":4"#));
+
+    let finish_idx = oai_frames
+        .iter()
+        .position(|f| f.data.contains(r#""finish_reason":"stop""#))
+        .expect("finish_reason frame");
+    assert!(finish_idx < oai_frames.len() - 2);
+
+    let oai_codec = codec_for(Dialect::OpenAi);
+    let mut text = String::new();
+    let mut usages = Vec::new();
+    for frame in &oai_frames {
+        for ev in oai_codec
+            .decode_stream_event(frame.event.as_deref(), frame.data.as_bytes())
+            .unwrap()
+        {
+            match ev {
+                StreamEvent::TextDelta { text: delta } => text.push_str(&delta),
+                StreamEvent::Usage { usage } => usages.push(usage),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(text, "Hello SDK 🌊");
+    assert_eq!(
+        usages,
+        vec![Usage {
+            prompt_tokens: 9,
+            completion_tokens: 2,
+            total_tokens: 11,
+            reasoning_tokens: None,
+            cache_read_tokens: Some(4),
+        }]
+    );
+
+    // Anthropic -> Gemini & Ollama: final usage preserves cumulative prompt/cache tokens.
+    for (egress, expected_cache) in [(Dialect::Gemini, Some(4)), (Dialect::Ollama, None)] {
+        let mut stream = StreamTranslator::new(GatewayRoute::direct(Dialect::Anthropic, egress));
+        let mut out = Vec::new();
+        for byte in wire.as_bytes().chunks(1) {
+            out.extend_from_slice(&stream.feed(byte).unwrap());
+        }
+        out.extend(stream.finish().unwrap());
+        let frames = decode_sse_bytewise_with_empty(&out).unwrap();
+        let codec = codec_for(egress);
+        let mut last_usage = None;
+        for frame in &frames {
+            for ev in codec
+                .decode_stream_event(frame.event.as_deref(), frame.data.as_bytes())
+                .unwrap()
+            {
+                if let StreamEvent::Usage { usage } = ev {
+                    last_usage = Some(usage);
+                }
+            }
+        }
+        assert_eq!(
+            last_usage,
+            Some(Usage {
+                prompt_tokens: 9,
+                completion_tokens: 2,
+                total_tokens: 11,
+                reasoning_tokens: None,
+                cache_read_tokens: expected_cache,
+            }),
+            "cumulative usage mismatch on Anthropic -> {egress:?}"
         );
     }
 }

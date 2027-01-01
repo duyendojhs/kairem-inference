@@ -8,6 +8,9 @@ use kairem_ir::{
 };
 use serde::{Deserialize, Serialize};
 
+mod stream;
+pub use stream::MessageStream;
+
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 /// Bidirectional codec translating Anthropic Messages JSON/SSE to and from Canonical IR v1.
@@ -287,6 +290,34 @@ impl ProtocolCodec for AnthropicCodec {
         &self,
         event: &StreamEvent,
     ) -> Result<Vec<(Option<&'static str>, String)>, CodecError> {
+        Self::encode_at(event, None, None)
+    }
+}
+
+impl AnthropicCodec {
+    /// Returns `true` when an SSE frame is the terminal Anthropic `message_stop` event.
+    #[must_use]
+    pub fn is_terminal_frame(event_name: Option<&str>, data: &[u8]) -> bool {
+        if event_name == Some("message_stop") {
+            return true;
+        }
+        if event_name.is_some() {
+            return false;
+        }
+        let Ok(text) = std::str::from_utf8(data) else {
+            return false;
+        };
+        serde_json::from_str::<AnthStreamTypeProbe>(text.trim())
+            .ok()
+            .and_then(|probe| probe.kind)
+            .is_some_and(|kind| kind == "message_stop")
+    }
+
+    fn encode_at(
+        event: &StreamEvent,
+        block_index: Option<usize>,
+        start_usage: Option<Usage>,
+    ) -> Result<Vec<(Option<&'static str>, String)>, CodecError> {
         match event {
             StreamEvent::MessageStart { id, model } => {
                 let payload = AnthMessageStartSer {
@@ -297,6 +328,7 @@ impl ProtocolCodec for AnthropicCodec {
                         role: "assistant",
                         model,
                         content: [],
+                        usage: start_usage.map(AnthUsage::from_canonical),
                     },
                 };
                 Ok(vec![(
@@ -307,7 +339,7 @@ impl ProtocolCodec for AnthropicCodec {
             StreamEvent::TextDelta { text } => {
                 let payload = AnthContentBlockDeltaSer {
                     kind: "content_block_delta",
-                    index: 0,
+                    index: block_index.unwrap_or_default(),
                     delta: AnthStreamDeltaSer::Text { text },
                 };
                 Ok(vec![(
@@ -320,7 +352,7 @@ impl ProtocolCodec for AnthropicCodec {
                 if !text.is_empty() || signature.is_none() {
                     let payload = AnthContentBlockDeltaSer {
                         kind: "content_block_delta",
-                        index: 0,
+                        index: block_index.unwrap_or_default(),
                         delta: AnthStreamDeltaSer::Thinking { thinking: text },
                     };
                     out.push((
@@ -331,7 +363,7 @@ impl ProtocolCodec for AnthropicCodec {
                 if let Some(sig) = signature {
                     let payload = AnthContentBlockDeltaSer {
                         kind: "content_block_delta",
-                        index: 0,
+                        index: block_index.unwrap_or_default(),
                         delta: AnthStreamDeltaSer::Signature { signature: sig },
                     };
                     out.push((
@@ -344,7 +376,7 @@ impl ProtocolCodec for AnthropicCodec {
             StreamEvent::ToolCallStart { index, id, name } => {
                 let payload = AnthContentBlockStartSer {
                     kind: "content_block_start",
-                    index: *index,
+                    index: block_index.unwrap_or(*index),
                     content_block: AnthStreamStartToolUseSer {
                         kind: "tool_use",
                         id,
@@ -363,7 +395,7 @@ impl ProtocolCodec for AnthropicCodec {
             } => {
                 let payload = AnthContentBlockDeltaSer {
                     kind: "content_block_delta",
-                    index: *index,
+                    index: block_index.unwrap_or(*index),
                     delta: AnthStreamDeltaSer::InputJson {
                         partial_json: arguments_delta,
                     },
@@ -836,6 +868,8 @@ struct AnthMessageStartBodySer<'a> {
     role: &'static str,
     model: &'a str,
     content: [(); 0],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<AnthUsage>,
 }
 
 #[derive(Serialize)]
