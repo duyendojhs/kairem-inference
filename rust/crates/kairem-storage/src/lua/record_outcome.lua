@@ -4,20 +4,25 @@
 --   KEYS[1] = kairem:v1:{<tid>}:budget
 --   KEYS[2] = kairem:v1:{<tid>}:key:<provider>:<key_id>:state
 --   KEYS[3] = kairem:v1:{<tid>}:key:<provider>:<key_id>:tpm:<min_bucket>
+--   KEYS[4] = kairem:v1:{<tid>}:budget_leases
+--   KEYS[5] = kairem:v1:{<tid>}:key:<provider>:<key_id>:probe_leases
+--   KEYS[6] = kairem:v1:{<tid>}:settled:<lease_id>
 --
 -- ARGV:
---   ARGV[1] = tenant_prefix ("kairem:v1:{<32-hex>}:")
---   ARGV[2] = now_ms
---   ARGV[3] = reserved_micro_usd
---   ARGV[4] = actual_micro_usd
---   ARGV[5] = estimated_tokens
---   ARGV[6] = actual_tokens
---   ARGV[7] = outcome_code (0 = Success, 1 = TransientError, 2 = PermanentAuthError)
---   ARGV[8] = failure_threshold
---   ARGV[9] = cooldown_ms
+--   ARGV[1]  = tenant_prefix ("kairem:v1:{<32-hex>}:")
+--   ARGV[2]  = now_ms
+--   ARGV[3]  = reserved_micro_usd
+--   ARGV[4]  = actual_micro_usd
+--   ARGV[5]  = estimated_tokens
+--   ARGV[6]  = actual_tokens
+--   ARGV[7]  = outcome_code (0 = Success, 1 = TransientError, 2 = PermanentAuthError)
+--   ARGV[8]  = failure_threshold
+--   ARGV[9]  = cooldown_ms
+--   ARGV[10] = lease_id (non-empty segment, no ':')
+--   ARGV[11] = budget_cap_micro_usd (<=0 means unset)
 
 local prefix = ARGV[1]
-if #KEYS ~= 3
+if #KEYS ~= 6
   or type(prefix) ~= "string"
   or #prefix ~= 45
   or not string.match(prefix, "^kairem:v1:{[0-9a-f]+}:$")
@@ -41,6 +46,8 @@ local actual_tokens = tonumber(ARGV[6]) or 0
 local outcome_code = tonumber(ARGV[7])
 local failure_threshold = tonumber(ARGV[8]) or 1
 local cooldown_ms = tonumber(ARGV[9]) or 0
+local lease_id = ARGV[10]
+local budget_cap = tonumber(ARGV[11]) or 0
 
 if now_ms < 0
   or reserved_micro_usd < 0
@@ -49,6 +56,10 @@ if now_ms < 0
   or actual_tokens < 0
   or failure_threshold < 1
   or cooldown_ms < 0
+  or budget_cap < 0
+  or type(lease_id) ~= "string"
+  or #lease_id == 0
+  or string.find(lease_id, ":", 1, true) ~= nil
 then
   return redis.error_reply("ERR_INVALID_ARG")
 end
@@ -57,21 +68,47 @@ if outcome_code ~= 0 and outcome_code ~= 1 and outcome_code ~= 2 then
   return redis.error_reply("ERR_INVALID_OUTCOME")
 end
 
--- 1. Reconcile micro-USD reservation atomically (never underflows reserved below 0).
+-- 0. Idempotency claim: if this lease_id was already settled or released, return immediately.
+local claimed = redis.call("SET", KEYS[6], "1", "NX", "EX", 3600)
+if not claimed then
+  local current_spent = tonumber(redis.call("HGET", KEYS[1], "spent_micro_usd")) or 0
+  return {0, 0, 0, 1, 0, current_spent}
+end
+
+-- 1. Reconcile exact per-lease micro-USD reservation atomically (never underflows or steals other leases).
 -- Format large integers with "%.0f" so Lua 5.1 never emits "%.14g" scientific notation (>= 1e14).
-local refunded = 0
-if reserved_micro_usd > 0 or actual_micro_usd > 0 then
+local lease_val = redis.call("HGET", KEYS[4], lease_id)
+local lease_reserved = 0
+if lease_val then
+  redis.call("HDEL", KEYS[4], lease_id)
+  local res_str = string.match(lease_val, "^(%d+):")
+  lease_reserved = tonumber(res_str) or 0
+end
+
+local release = 0
+if lease_reserved > 0 then
   local current_reserved = tonumber(redis.call("HGET", KEYS[1], "reserved_micro_usd")) or 0
-  local release = math.min(current_reserved, reserved_micro_usd)
+  release = math.min(current_reserved, lease_reserved)
   if release > 0 then
     redis.call("HINCRBY", KEYS[1], "reserved_micro_usd", string.format("%.0f", -release))
   end
-  if actual_micro_usd > 0 then
+end
+
+local new_spent = tonumber(redis.call("HGET", KEYS[1], "spent_micro_usd")) or 0
+if actual_micro_usd > 0 then
+  new_spent = tonumber(
     redis.call("HINCRBY", KEYS[1], "spent_micro_usd", string.format("%.0f", actual_micro_usd))
-  end
-  if reserved_micro_usd > actual_micro_usd then
-    refunded = reserved_micro_usd - actual_micro_usd
-  end
+  ) or (new_spent + actual_micro_usd)
+end
+
+local refunded = 0
+if release > actual_micro_usd then
+  refunded = release - actual_micro_usd
+end
+
+local budget_cap_exceeded = 0
+if budget_cap > 0 and new_spent > budget_cap then
+  budget_cap_exceeded = 1
 end
 
 -- 2. Reconcile TPM delta if actual token usage exceeded estimate.
@@ -81,20 +118,27 @@ if actual_tokens > estimated_tokens then
   redis.call("EXPIRE", KEYS[3], 120)
 end
 
--- 3. Update key health / circuit-breaker state.
+-- 3. Remove probe lease (if any) and update key health / circuit-breaker state.
+local removed_probe = redis.call("HDEL", KEYS[5], lease_id)
+local remaining_probes = tonumber(redis.call("HLEN", KEYS[5])) or 0
+
 local breaker_opened = 0
 local key_disabled_alert = 0
 
 if outcome_code == 0 then
+  if remaining_probes > 0 then
+    redis.call("DEL", KEYS[5])
+  end
   redis.call("HSET", KEYS[2], "failures", 0, "cooldown_until_ms", 0, "half_open_inflight", 0)
 elseif outcome_code == 1 then
-  local state = redis.call("HMGET", KEYS[2], "cooldown_until_ms", "half_open_inflight")
-  local prev_cooldown = tonumber(state[1]) or 0
-  local prev_inflight = tonumber(state[2]) or 0
-  local was_half_open = (prev_inflight > 0) or (prev_cooldown > 0 and prev_cooldown <= now_ms)
+  local prev_cooldown = tonumber(redis.call("HGET", KEYS[2], "cooldown_until_ms")) or 0
+  local was_half_open = (removed_probe > 0) or (prev_cooldown > 0 and prev_cooldown <= now_ms)
 
   local failures = redis.call("HINCRBY", KEYS[2], "failures", 1)
   if failures >= failure_threshold or was_half_open then
+    if remaining_probes > 0 then
+      redis.call("DEL", KEYS[5])
+    end
     redis.call(
       "HSET",
       KEYS[2],
@@ -104,10 +148,15 @@ elseif outcome_code == 1 then
       0
     )
     breaker_opened = 1
+  elseif removed_probe > 0 then
+    redis.call("HSET", KEYS[2], "half_open_inflight", remaining_probes)
   end
 elseif outcome_code == 2 then
+  if remaining_probes > 0 then
+    redis.call("DEL", KEYS[5])
+  end
   redis.call("HSET", KEYS[2], "disabled", 1, "half_open_inflight", 0)
   key_disabled_alert = 1
 end
 
-return {refunded, breaker_opened, key_disabled_alert}
+return {refunded, breaker_opened, key_disabled_alert, 0, budget_cap_exceeded, new_spent}
