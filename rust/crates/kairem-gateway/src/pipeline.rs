@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use crate::framing::{Decoder, WireTap};
 use kairem_ir::{
     CanonicalRequest, CanonicalResponse, CodecError, Dialect, ProtocolCodec, Route, StreamEvent,
 };
@@ -10,7 +11,7 @@ use kairem_proto_anthropic::AnthropicCodec;
 use kairem_proto_gemini::GeminiCodec;
 use kairem_proto_ollama::OllamaCodec;
 use kairem_proto_openai::OpenAiCodec;
-use kairem_sse::{FrameTap, SseDecoder, SseError, SseEvent, encode_sse_event};
+use kairem_sse::{SseError, SseEvent, encode_sse_event};
 
 /// Zero-allocation static dispatch wrapper over all supported wire protocol codecs.
 #[derive(Clone, Copy, Debug)]
@@ -239,15 +240,15 @@ pub fn translate_response<'a>(
 }
 
 enum StreamMode {
-    FastPath(FrameTap),
+    FastPath(WireTap),
     Translate {
-        decoder: SseDecoder,
+        decoder: Decoder,
         ingress: Codec,
         egress: Codec,
     },
 }
 
-/// Stateful SSE stream translator supporting zero-copy fast-path observation and cross-dialect translation (`I-05`, `I-06`, `I-07`).
+/// Stateful SSE and NDJSON stream translator supporting zero-copy fast-path observation and cross-dialect translation (`I-05`, `I-06`, `I-07`).
 pub struct StreamTranslator {
     mode: StreamMode,
     observed_frames: usize,
@@ -267,10 +268,10 @@ impl StreamTranslator {
     #[must_use]
     pub fn new(route: GatewayRoute) -> Self {
         let mode = if route.is_fast_path() {
-            StreamMode::FastPath(FrameTap::new())
+            StreamMode::FastPath(WireTap::new(route.ingress))
         } else {
             StreamMode::Translate {
-                decoder: SseDecoder::new(),
+                decoder: Decoder::new(route.ingress),
                 ingress: codec_for(route.ingress),
                 egress: codec_for(route.egress),
             }
@@ -281,19 +282,19 @@ impl StreamTranslator {
         }
     }
 
-    /// Returns `true` when operating in zero-copy [`FrameTap`] passthrough mode.
+    /// Returns `true` when operating in zero-copy wire passthrough mode.
     #[must_use]
     pub fn is_fast_path(&self) -> bool {
         matches!(self.mode, StreamMode::FastPath(_))
     }
 
-    /// Returns the number of SSE frames observed on fast-path or canonical events decoded on translate path.
+    /// Returns the number of wire frames observed on fast-path or canonical events decoded on translate path.
     #[must_use]
     pub fn observed_frames(&self) -> usize {
         self.observed_frames
     }
 
-    /// Processes an arbitrary byte chunk, returning a borrowed slice on fast-path or translated SSE wire bytes.
+    /// Processes an arbitrary byte chunk, returning a borrowed slice on fast-path or translated wire bytes.
     pub fn feed<'a>(&mut self, chunk: &'a [u8]) -> Result<Cow<'a, [u8]>, ProtocolError> {
         match &mut self.mode {
             StreamMode::FastPath(tap) => {
@@ -315,7 +316,7 @@ impl StreamTranslator {
         }
     }
 
-    /// Flushes any pending trailing SSE frame at stream EOF (no-op empty `Vec` on fast-path).
+    /// Flushes any pending trailing frame at stream EOF (no-op empty `Vec` on fast-path).
     pub fn finish(&mut self) -> Result<Vec<u8>, ProtocolError> {
         match &mut self.mode {
             StreamMode::FastPath(_) => Ok(Vec::new()),
@@ -343,8 +344,12 @@ fn translate_sse_event(
     let events = ingress.decode_stream_event(sse.event.as_deref(), sse.data.as_bytes())?;
     for ev in &events {
         for (event_name, data) in egress.encode_stream_event(ev)? {
-            let wire = encode_sse_event(event_name, &data)?;
-            out.extend_from_slice(&wire);
+            if matches!(egress, Codec::Ollama(_)) {
+                out.extend_from_slice(data.as_bytes());
+                out.push(b'\n');
+            } else {
+                out.extend(encode_sse_event(event_name, &data)?);
+            }
         }
     }
     Ok(events.len())
@@ -552,11 +557,22 @@ mod tests {
             let in_codec = codec_for(ingress);
             for ev in &expected {
                 for (name, data) in in_codec.encode_stream_event(ev).expect("encode in") {
-                    ingress_wire.extend_from_slice(&encode_sse_event(name, &data).expect("sse"));
+                    if ingress == Dialect::Ollama {
+                        ingress_wire.extend(data.as_bytes());
+                        ingress_wire.push(b'\n');
+                    } else {
+                        ingress_wire
+                            .extend_from_slice(&encode_sse_event(name, &data).expect("sse"));
+                    }
                 }
             }
             // Strip the final blank line on the last event to exercise finish() flush too.
-            let trimmed_wire = ingress_wire.strip_suffix(b"\n\n").expect("trailing eof");
+            let ending: &[u8] = if ingress == Dialect::Ollama {
+                b"\n"
+            } else {
+                b"\n\n"
+            };
+            let trimmed_wire = ingress_wire.strip_suffix(ending).expect("trailing eof");
 
             let mut translator = StreamTranslator::new(GatewayRoute::direct(ingress, egress));
             assert!(!translator.is_fast_path());
@@ -570,9 +586,9 @@ mod tests {
             egress_wire.extend_from_slice(&translator.finish().expect("finish"));
             assert_eq!(translator.observed_frames(), expected.len());
 
-            // Decode egress SSE bytes with the egress codec and verify canonical equality.
+            // Decode egress wire bytes with the egress codec and verify canonical equality.
             let out_codec = codec_for(egress);
-            let mut dec = SseDecoder::new();
+            let mut dec = Decoder::new(egress);
             let mut decoded = Vec::new();
             for frame in dec.feed(&egress_wire).expect("egress sse") {
                 decoded.extend(

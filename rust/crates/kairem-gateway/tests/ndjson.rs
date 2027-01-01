@@ -48,3 +48,39 @@ fn native_passthrough_preserves_wire_bytes() {
     );
     assert_eq!(translator.observed_frames(), 2);
 }
+
+#[test]
+fn invalid_utf8_and_oversize_ndjson_fail_closed() {
+    let route = GatewayRoute::direct(Ollama, Gemini);
+    let mut translator = StreamTranslator::new(route);
+    assert!(translator.feed(b"\xff\n").is_err());
+    let mut translator = StreamTranslator::new(route);
+    let line = vec![b'x'; kairem_sse::SseDecoder::DEFAULT_MAX_FRAME_BYTES];
+    assert!(translator.feed(&line).unwrap().is_empty());
+    assert!(translator.feed(b"x").is_err());
+}
+
+#[test]
+fn unterminated_invalid_utf8_fails_closed_at_eof() {
+    let mut translator = StreamTranslator::new(GatewayRoute::direct(Ollama, Gemini));
+    translator.feed(b"{\"done\":false}\n\xff").unwrap();
+    assert!(translator.finish().is_err());
+}
+
+#[test]
+fn native_passthrough_counts_only_complete_nonempty_records_across_chunks() {
+    let chunks: [&[u8]; 4] = [
+        b"{\"message\":{\"content\":\"Ch",
+        "ào 🌊\"}}\r".as_bytes(),
+        b"\n \n",
+        b"{\"done\":true}",
+    ];
+    let mut translator = StreamTranslator::new(GatewayRoute::direct(Ollama, Ollama));
+    for chunk in chunks {
+        assert!(
+            matches!(translator.feed(chunk), Ok(Cow::Borrowed(bytes)) if std::ptr::eq(bytes, chunk))
+        );
+    }
+    assert_eq!(translator.observed_frames(), 1);
+    assert!(translator.finish().unwrap().is_empty());
+}
