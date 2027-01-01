@@ -20,6 +20,6 @@
     {"id": "I-16", "title": "Boundary, 40-char Action SHA Pin & Single-Owner duyendojhs Lock", "status": "active", "coverage": "full", "verifier": ["scripts/ci/check_action_shas.py", "scripts/ci/check_single_owner.py", "scripts/ci/check_path_ownership.py", "scripts/ci/check_rust_boundaries.py"], "self_test": true},
     {"id": "I-17", "title": "Zero Unintended Spend", "status": "active", "coverage": "full", "verifier": "rust/tests/invariants/i17_zero_unintended_spend.rs", "self_test": true},
     {"id": "I-18", "title": "Tenant Key Pool Isolation & Capability Parity", "status": "active", "coverage": "full", "verifier": "rust/tests/invariants/i18_key_pool_parity.rs", "self_test": true},
-    {"id": "I-19", "title": "Rust vs Python Reference Oracle Differential & Performance Floor", "status": "planned", "target_sprint": "S5", "verifier": "ml/oracle/verify_parity.py", "self_test": false}
+    {"id": "I-19", "title": "Rust vs Python Reference Oracle Differential & Performance Floor", "status": "active", "coverage": "full", "verifier": "ml/oracle/verify_parity.py", "self_test": true}
   ]
 }
