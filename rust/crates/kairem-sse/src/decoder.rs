@@ -267,7 +267,10 @@ pub fn encode_sse_event_into(
         out.extend_from_slice(line);
         out.push(b'\n');
         match next {
-            Some(rem) => rest = rem,
+            Some(rem) => {
+                debug_assert!(rem.len() < rest.len());
+                rest = rem;
+            }
             None => break,
         }
     }
