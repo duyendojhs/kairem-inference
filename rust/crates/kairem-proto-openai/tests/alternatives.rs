@@ -35,3 +35,27 @@ fn reject_stream_nonzero_index() {
         Err(CodecError::UnsupportedFeature(_))
     ));
 }
+
+#[test]
+fn accept_single_output_boundaries() {
+    assert!(
+        OpenAiCodec
+            .decode_request(br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"n":1}"#)
+            .is_ok()
+    );
+    assert!(
+        OpenAiCodec
+            .decode_response(
+                br#"{"id":"x","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}]}"#
+            )
+            .is_ok()
+    );
+    assert!(
+        OpenAiCodec
+            .decode_stream_event(
+                None,
+                br#"{"id":"x","model":"m","choices":[{"index":0,"delta":{"content":"ok"}}]}"#
+            )
+            .is_ok()
+    );
+}
