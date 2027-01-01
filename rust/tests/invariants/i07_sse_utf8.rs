@@ -162,13 +162,22 @@ fn stream_translator_one_byte_chunks_preserve_utf8_and_rich_events_across_dialec
         let mut ingress_wire = Vec::new();
         for ev in &expected {
             for (name, data) in in_codec.encode_stream_event(ev).expect("encode ingress") {
+                if ingress == Dialect::Ollama {
+                    ingress_wire.extend(data.as_bytes());
+                    ingress_wire.extend(line_ending.as_bytes());
+                    continue;
+                }
                 let raw = encode_sse_event(name, &data).expect("encode sse");
                 let text = std::str::from_utf8(&raw).expect("valid utf8 wire");
                 ingress_wire.extend_from_slice(text.replace('\n', line_ending).as_bytes());
             }
         }
         // Strip final blank-line terminator to exercise EOF flush in StreamTranslator::finish().
-        let double_sep = format!("{line_ending}{line_ending}");
+        let double_sep = if ingress == Dialect::Ollama {
+            line_ending.to_owned()
+        } else {
+            format!("{line_ending}{line_ending}")
+        };
         let trimmed = ingress_wire
             .strip_suffix(double_sep.as_bytes())
             .expect("wire ends with blank line");
@@ -188,7 +197,20 @@ fn stream_translator_one_byte_chunks_preserve_utf8_and_rich_events_across_dialec
         assert_eq!(translator.observed_frames(), expected.len());
 
         let out_codec = codec_for(egress);
-        let frames = decode_sse_bytewise_with_empty(&egress_wire).expect("decode egress 1-byte");
+        let frames = if egress == Dialect::Ollama {
+            std::str::from_utf8(&egress_wire)
+                .unwrap()
+                .lines()
+                .map(|line| SseEvent {
+                    data: line.to_owned(),
+                    event: None,
+                    id: None,
+                    retry: None,
+                })
+                .collect()
+        } else {
+            decode_sse_bytewise_with_empty(&egress_wire).expect("decode egress 1-byte")
+        };
         let mut decoded = Vec::new();
         for frame in &frames {
             decoded.extend(
@@ -569,7 +591,23 @@ fn anthropic_to_non_anthropic_merges_cumulative_usage_and_emits_single_openai_us
             out.extend_from_slice(&stream.feed(byte).unwrap());
         }
         out.extend(stream.finish().unwrap());
-        let frames = decode_sse_bytewise_with_empty(&out).unwrap();
+        let frames = if egress == Dialect::Ollama {
+            std::str::from_utf8(&out)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    assert!(line.starts_with('{') && line.ends_with('}'));
+                    SseEvent {
+                        data: line.to_owned(),
+                        event: None,
+                        id: None,
+                        retry: None,
+                    }
+                })
+                .collect()
+        } else {
+            decode_sse_bytewise_with_empty(&out).unwrap()
+        };
         let codec = codec_for(egress);
         let mut last_usage = None;
         for frame in &frames {

@@ -4,6 +4,7 @@
 
 pub mod abort;
 pub mod dispatch;
+mod framing;
 pub mod pipeline;
 pub mod transport;
 
