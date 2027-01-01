@@ -352,3 +352,92 @@ fn anthropic_translation_rejects_truncation_and_content_after_stop() {
         .unwrap();
     assert!(complete.feed(text).is_err());
 }
+
+#[test]
+fn anthropic_translation_preserves_initial_usage_and_finalizes_on_message_stop() {
+    let route = GatewayRoute {
+        profile_rewrite: true,
+        ..GatewayRoute::direct(Dialect::Anthropic, Dialect::Anthropic)
+    };
+    let wire = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude\",\"content\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":0,\"cache_read_input_tokens\":5}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":7}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mut stream = StreamTranslator::new(route);
+    let mut out = Vec::new();
+    for byte in wire.as_bytes().chunks(1) {
+        out.extend_from_slice(&stream.feed(byte).unwrap());
+    }
+    let frames = decode_sse_bytewise_with_empty(&out).unwrap();
+    assert_eq!(frames.last().unwrap().event.as_deref(), Some("message_stop"));
+    assert!(stream.feed(b"data: ignored\n\n").unwrap().is_empty());
+    assert!(stream.finish().unwrap().is_empty());
+    let messages: Vec<_> = frames.iter().filter(|f| f.event.as_deref() == Some("message_delta")).collect();
+    assert_eq!(messages.len(), 1);
+    assert!(frames[0].data.contains(r#""input_tokens":12"#));
+    assert!(frames[0].data.contains(r#""cache_read_input_tokens":5"#));
+    assert!(messages[0].data.contains(r#""input_tokens":12"#));
+    assert!(messages[0].data.contains(r#""output_tokens":7"#));
+    assert!(messages[0].data.contains(r#""stop_reason":"end_turn""#));
+    assert_eq!(frames.iter().filter(|f| f.event.as_deref() == Some("message_stop")).count(), 1);
+}
+
+#[test]
+fn openai_terminal_follows_late_usage_once_and_seals_the_stream() {
+    let mut stream =
+        StreamTranslator::new(GatewayRoute::direct(Dialect::Anthropic, Dialect::OpenAi));
+    let wire = concat!(
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"input_tokens\":2,\"output_tokens\":4}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mut out = Vec::new();
+    for byte in wire.as_bytes().chunks(1) {
+        out.extend_from_slice(&stream.feed(byte).unwrap());
+    }
+    out.extend(stream.finish().unwrap());
+    let frames = decode_sse_bytewise_with_empty(&out).unwrap();
+    assert_eq!(frames.len(), 3);
+    assert!(frames[0].data.contains(r#""finish_reason":"stop""#));
+    assert!(frames[1].data.contains(r#""total_tokens":6"#));
+    assert_eq!(frames[2].data, "[DONE]");
+    assert!(stream.finish().unwrap().is_empty());
+    assert!(stream.feed(wire.as_bytes()).unwrap().is_empty());
+}
+
+#[test]
+fn anthropic_translation_emits_message_stop_before_eof_and_seals() {
+    let mut stream =
+        StreamTranslator::new(GatewayRoute::direct(Dialect::OpenAi, Dialect::Anthropic));
+    let wire = concat!(
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"id\":\"m\",\"model\":\"test\"}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let mut out = Vec::new();
+    for byte in wire.as_bytes().chunks(1) {
+        out.extend_from_slice(&stream.feed(byte).unwrap());
+    }
+    let frames = decode_sse_bytewise_with_empty(&out).unwrap();
+    assert_eq!(frames.last().unwrap().event.as_deref(), Some("message_stop"));
+    assert_eq!(frames.iter().filter(|f| f.event.as_deref() == Some("message_stop")).count(), 1);
+    assert!(stream.finish().unwrap().is_empty());
+    assert!(stream.feed(b"data: garbage after terminal\n\n").unwrap().is_empty());
+}
+
+#[test]
+fn openai_translation_never_fakes_success_after_interruption() {
+    let mut stream =
+        StreamTranslator::new(GatewayRoute::direct(Dialect::Anthropic, Dialect::OpenAi));
+    let delta = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
+    let out = stream.feed(delta).unwrap();
+    assert!(!String::from_utf8_lossy(&out).contains("[DONE]"));
+    assert!(stream.finish().is_err());
+}
