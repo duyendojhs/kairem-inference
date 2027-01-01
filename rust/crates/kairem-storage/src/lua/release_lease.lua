@@ -6,13 +6,15 @@
 --   KEYS[3] = kairem:v1:{<tid>}:budget_leases
 --   KEYS[4] = kairem:v1:{<tid>}:key:<provider>:<key_id>:probe_leases
 --   KEYS[5] = kairem:v1:{<tid>}:settled:<lease_id>
+--   KEYS[6] = kairem:v1:{<tid>}:budget_lease_exp
+--   KEYS[7] = kairem:v1:{<tid>}:key:<provider>:<key_id>:probe_lease_exp
 --
 -- ARGV:
 --   ARGV[1] = tenant_prefix ("kairem:v1:{<32-hex>}:")
 --   ARGV[2] = lease_id (non-empty segment, no ':')
 
 local prefix = ARGV[1]
-if #KEYS ~= 5
+if #KEYS ~= 7
   or type(prefix) ~= "string"
   or #prefix ~= 45
   or not string.match(prefix, "^kairem:v1:{[0-9a-f]+}:$")
@@ -47,6 +49,7 @@ local lease_val = redis.call("HGET", KEYS[3], lease_id)
 local lease_reserved = 0
 if lease_val then
   redis.call("HDEL", KEYS[3], lease_id)
+  redis.call("ZREM", KEYS[6], lease_id)
   local res_str = string.match(lease_val, "^(%d+):")
   lease_reserved = tonumber(res_str) or 0
 end
@@ -63,6 +66,7 @@ end
 -- 2. Release half-open probe slot (if any) without incrementing failures or opening breaker.
 local removed_probe = redis.call("HDEL", KEYS[4], lease_id)
 if removed_probe > 0 then
+  redis.call("ZREM", KEYS[7], lease_id)
   local remaining_probes = tonumber(redis.call("HLEN", KEYS[4])) or 0
   redis.call("HSET", KEYS[2], "half_open_inflight", remaining_probes)
 end

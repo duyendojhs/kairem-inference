@@ -2,14 +2,14 @@
 
 use std::fmt;
 use std::future::Future;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kairem_profiles::{DEFAULT_PREEMPTIVE_PCT, RetryPolicy, SpendMode};
 use kairem_registry::{CostTier, ModelEndpoint, RequiredCapabilities};
 use kairem_storage::lua::{
-    DEFAULT_LEASE_TTL_MS, LeaseOutcome, LeaseRequest, OutcomeRequest, QuotaStore, QuotaStoreError,
+    LeaseOutcome, LeaseRequest, OutcomeRequest, OutcomeResult, QuotaStore, QuotaStoreError,
     ReleaseRequest, UpstreamOutcomeKind,
 };
 use kairem_storage::redis::TenantNamespace;
@@ -43,7 +43,10 @@ fn next_lease_id(attempt: u8) -> String {
     format!("rt-{nonce:016x}-{seq}-a{attempt}")
 }
 
-use crate::selector::{can_retry, ordered_candidates};
+use crate::selector::{
+    DEFAULT_LEASE_TTL_MARGIN_MS, DEFAULT_MAX_REQUEST_TIMEOUT_MS, can_retry,
+    lease_ttl_for_timeout_ms, ordered_candidates,
+};
 use crate::snapshot::RouterHandle;
 
 /// Input parameters for a single routing dispatch.
@@ -76,6 +79,14 @@ pub enum OperatorAlert {
         spent_micro_usd: u64,
         cap_micro_usd: u64,
     },
+    /// Post-dispatch paid settlement failed after bounded retry; reservation remains locked fail-closed (`I-17`).
+    SettlementPending {
+        tenant: TenantNamespace,
+        provider_id: String,
+        key_id: String,
+        lease_id: String,
+        actual_micro_usd: u64,
+    },
 }
 
 impl fmt::Display for OperatorAlert {
@@ -100,17 +111,59 @@ impl fmt::Display for OperatorAlert {
                 "tenant {} actual spend ({spent_micro_usd} micro-USD) exceeded hard budget cap ({cap_micro_usd} micro-USD)",
                 tenant.prefix()
             ),
+            Self::SettlementPending {
+                tenant,
+                provider_id,
+                key_id,
+                lease_id,
+                actual_micro_usd,
+            } => write!(
+                f,
+                "paid settlement pending reconciliation for tenant {} (provider={provider_id}, key_id={key_id}, lease_id={lease_id}, actual_micro_usd={actual_micro_usd})",
+                tenant.prefix()
+            ),
         }
     }
 }
 
 /// Selected upstream endpoint leased for an individual dispatch attempt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct SelectedTarget<'a> {
     pub endpoint: &'a ModelEndpoint,
     pub attempt: u8,
     pub reserved_micro_usd: u64,
+    first_byte_emitted: Arc<AtomicBool>,
 }
+
+impl SelectedTarget<'_> {
+    /// Marks that at least one response byte has been emitted to the downstream client (`I-09`, `I-17`).
+    pub fn mark_first_byte_emitted(&self) {
+        self.first_byte_emitted.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if [`SelectedTarget::mark_first_byte_emitted`] has been called on this attempt.
+    #[must_use]
+    pub fn was_first_byte_emitted(&self) -> bool {
+        self.first_byte_emitted.load(Ordering::Acquire)
+    }
+
+    /// Returns a shared handle to this attempt's first-byte latch flag.
+    #[must_use]
+    pub fn first_byte_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.first_byte_emitted)
+    }
+}
+
+impl PartialEq for SelectedTarget<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.endpoint == other.endpoint
+            && self.attempt == other.attempt
+            && self.reserved_micro_usd == other.reserved_micro_usd
+            && self.was_first_byte_emitted() == other.was_first_byte_emitted()
+    }
+}
+
+impl Eq for SelectedTarget<'_> {}
 
 /// Outcome returned by the caller's upstream transport invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +217,9 @@ pub enum RouteError {
         attempts: u8,
         alerts: Vec<OperatorAlert>,
     },
+    SettlementFailed {
+        alerts: Vec<OperatorAlert>,
+    },
     InvalidRequest,
     InvalidQuotaKey,
 }
@@ -207,6 +263,9 @@ impl fmt::Display for RouteError {
                 f,
                 "upstream retries exhausted after {attempts} attempt(s) (last status {last_status})"
             ),
+            Self::SettlementFailed { .. } => f.write_str(
+                "post-dispatch paid settlement failed; reservation kept fail-closed (I-17)",
+            ),
             Self::InvalidRequest => f.write_str("invalid routing request parameters"),
             Self::InvalidQuotaKey => {
                 f.write_str("invalid tenant namespace or quota key parameters (I-03)")
@@ -243,16 +302,28 @@ fn classify_failure_outcome(status: u16) -> UpstreamOutcomeKind {
 
 /// Cancel/drop-safe RAII guard ensuring an acquired lease's budget reservation and half-open probe
 /// slot are released if dispatch is cancelled, panics, or fails prior to normal settlement.
+///
+/// For paid streams where at least one response byte was already emitted (`is_paid && first_byte_emitted`),
+/// `Drop` intentionally does NOT refund the reservation to 0 (fail-closed per `I-17`).
 struct LeaseGuard<S: QuotaStore + Clone + Send + Sync + 'static> {
     store: S,
     release_req: Option<ReleaseRequest>,
+    is_paid: bool,
+    first_byte_emitted: Arc<AtomicBool>,
 }
 
 impl<S: QuotaStore + Clone + Send + Sync + 'static> LeaseGuard<S> {
-    fn new(store: S, release_req: ReleaseRequest) -> Self {
+    fn new(
+        store: S,
+        release_req: ReleaseRequest,
+        is_paid: bool,
+        first_byte_emitted: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             store,
             release_req: Some(release_req),
+            is_paid,
+            first_byte_emitted,
         }
     }
 
@@ -269,6 +340,12 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> LeaseGuard<S> {
 
 impl<S: QuotaStore + Clone + Send + Sync + 'static> Drop for LeaseGuard<S> {
     fn drop(&mut self) {
+        if self.is_paid && self.first_byte_emitted.load(Ordering::Acquire) {
+            // Post-first-byte paid cancel protection (I-17): keep paid reservation locked
+            // conservatively until reconciliation/TTL so clients cannot bypass billing by dropping.
+            self.release_req = None;
+            return;
+        }
         if let Some(release_req) = self.release_req.take()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
@@ -280,6 +357,15 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Drop for LeaseGuard<S> {
     }
 }
 
+struct LeasedTarget<'a, S: QuotaStore + Clone + Send + Sync + 'static> {
+    idx: usize,
+    endpoint: &'a ModelEndpoint,
+    reserved_micro_usd: u64,
+    lease_id: String,
+    first_byte_flag: Arc<AtomicBool>,
+    guard: LeaseGuard<S>,
+}
+
 /// Quota-aware, fail-closed, deterministic LLM router backed by a wait-free [`RouterHandle`]
 /// and an atomic [`QuotaStore`].
 #[derive(Clone)]
@@ -287,6 +373,7 @@ pub struct Router<S: QuotaStore + Clone + Send + Sync + 'static> {
     handle: RouterHandle,
     store: S,
     preemptive_pct: u8,
+    max_request_timeout_ms: u64,
     use_system_clock: bool,
     apply_backoff_sleep: bool,
 }
@@ -294,13 +381,14 @@ pub struct Router<S: QuotaStore + Clone + Send + Sync + 'static> {
 impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
     /// Creates a production [`Router`] using the real wall-clock (`SystemTime::now()`) and
     /// real retry backoff sleeping (`apply_backoff_sleep = true`), with the default 85%
-    /// pre-emptive rotation threshold.
+    /// pre-emptive rotation threshold and [`DEFAULT_MAX_REQUEST_TIMEOUT_MS`].
     #[must_use]
     pub fn new(handle: RouterHandle, store: S) -> Self {
         Self {
             handle,
             store,
             preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
+            max_request_timeout_ms: DEFAULT_MAX_REQUEST_TIMEOUT_MS,
             use_system_clock: true,
             apply_backoff_sleep: true,
         }
@@ -314,6 +402,7 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
             handle,
             store,
             preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
+            max_request_timeout_ms: DEFAULT_MAX_REQUEST_TIMEOUT_MS,
             use_system_clock: false,
             apply_backoff_sleep: false,
         }
@@ -333,6 +422,19 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
         self
     }
 
+    /// Configures the maximum per-attempt upstream request timeout in milliseconds (clamped `>= 1`).
+    #[must_use]
+    pub const fn with_max_request_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.max_request_timeout_ms = if timeout_ms == 0 { 1 } else { timeout_ms };
+        self
+    }
+
+    /// Returns the configured maximum per-attempt upstream request timeout in milliseconds.
+    #[must_use]
+    pub const fn max_request_timeout_ms(&self) -> u64 {
+        self.max_request_timeout_ms
+    }
+
     /// Returns a reference to the wait-free [`RouterHandle`].
     #[must_use]
     pub fn handle(&self) -> &RouterHandle {
@@ -343,6 +445,49 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
     #[must_use]
     pub fn store(&self) -> &S {
         &self.store
+    }
+
+    async fn settle_outcome(
+        &self,
+        outcome_req: &OutcomeRequest,
+        guard: &mut LeaseGuard<S>,
+        alerts: &mut Vec<OperatorAlert>,
+        is_paid: bool,
+        first_byte_emitted: bool,
+    ) -> Result<OutcomeResult, RouteError> {
+        match self.store.record_outcome(outcome_req).await {
+            Ok(res) => {
+                guard.disarm();
+                Ok(res)
+            }
+            Err(err) => {
+                let fail_closed_paid =
+                    outcome_req.actual_micro_usd > 0 || (is_paid && first_byte_emitted);
+                if !fail_closed_paid {
+                    guard.release_now().await;
+                    return Err(map_store_error(err));
+                }
+                // Paid spend (or post-first-byte paid dispatch) already occurred: perform 1 bounded
+                // idempotent retry by lease_id before failing closed.
+                if let Ok(res) = self.store.record_outcome(outcome_req).await {
+                    guard.disarm();
+                    return Ok(res);
+                }
+                // Fail-closed (I-17): keep reservation locked until reconciliation/TTL so budget
+                // cannot be double-spent by concurrent requests.
+                guard.disarm();
+                alerts.push(OperatorAlert::SettlementPending {
+                    tenant: outcome_req.tenant,
+                    provider_id: outcome_req.provider_id.clone(),
+                    key_id: outcome_req.key_id.clone(),
+                    lease_id: outcome_req.lease_id.clone(),
+                    actual_micro_usd: outcome_req.actual_micro_usd,
+                });
+                Err(RouteError::SettlementFailed {
+                    alerts: std::mem::take(alerts),
+                })
+            }
+        }
     }
 
     /// Routes `req` through pre-flight atomic leasing/reservation, upstream invocation,
@@ -396,6 +541,9 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
             .checked_add(req.max_output_tokens)
             .ok_or(RouteError::InvalidRequest)?;
         let budget_cap_micro_usd = rule.hard_budget_cap.map(|c| c.micro_usd());
+        let lease_ttl_ms =
+            lease_ttl_for_timeout_ms(self.max_request_timeout_ms, DEFAULT_LEASE_TTL_MARGIN_MS)
+                .ok_or(RouteError::InvalidRequest)?;
 
         let mut now_ms = req.now_ms;
         let mut attempt: u8 = 0;
@@ -408,8 +556,7 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                 now_ms = current_unix_ms();
             }
 
-            let mut leased_target: Option<(usize, &ModelEndpoint, u64, String, LeaseGuard<S>)> =
-                None;
+            let mut leased_target: Option<LeasedTarget<'_, S>> = None;
             let mut saw_budget_exceeded = false;
 
             for offset in 0..candidates.len() {
@@ -431,7 +578,7 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                     provider_id: ep.provider_id.clone(),
                     key_id: ep.key_id.clone(),
                     lease_id: lease_id.clone(),
-                    lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+                    lease_ttl_ms,
                     now_ms,
                     rpm_limit: Some(ep.quota.rpm),
                     tpm_limit: Some(ep.quota.tpm),
@@ -451,6 +598,7 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
 
                 match lease_outcome {
                     LeaseOutcome::Leased { reserved_micro_usd } => {
+                        let first_byte_flag = Arc::new(AtomicBool::new(false));
                         let guard = LeaseGuard::new(
                             self.store.clone(),
                             ReleaseRequest {
@@ -459,8 +607,17 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                                 key_id: ep.key_id.clone(),
                                 lease_id: lease_id.clone(),
                             },
+                            is_paid,
+                            Arc::clone(&first_byte_flag),
                         );
-                        leased_target = Some((idx, ep, reserved_micro_usd, lease_id, guard));
+                        leased_target = Some(LeasedTarget {
+                            idx,
+                            endpoint: ep,
+                            reserved_micro_usd,
+                            lease_id,
+                            first_byte_flag,
+                            guard,
+                        });
                         break;
                     }
                     LeaseOutcome::Preempted85Pct
@@ -479,7 +636,14 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                 }
             }
 
-            let Some((chosen_idx, ep, reserved_micro_usd, lease_id, mut guard)) = leased_target
+            let Some(LeasedTarget {
+                idx: chosen_idx,
+                endpoint: ep,
+                reserved_micro_usd,
+                lease_id,
+                first_byte_flag,
+                mut guard,
+            }) = leased_target
             else {
                 if !alerts.is_empty()
                     && let Some(status) = last_status
@@ -511,9 +675,23 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                 endpoint: ep,
                 attempt,
                 reserved_micro_usd,
+                first_byte_emitted: Arc::clone(&first_byte_flag),
             };
 
-            let upstream_outcome = call_upstream(target).await;
+            let upstream_outcome = match tokio::time::timeout(
+                Duration::from_millis(self.max_request_timeout_ms),
+                call_upstream(target),
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => UpstreamOutcome::Failed {
+                    status: 504,
+                    first_byte_emitted: first_byte_flag.load(Ordering::Acquire),
+                    actual_prompt_tokens: 0,
+                    actual_output_tokens: 0,
+                },
+            };
 
             match upstream_outcome {
                 UpstreamOutcome::Success {
@@ -521,7 +699,8 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                     actual_prompt_tokens,
                     actual_output_tokens,
                 } => {
-                    let actual_micro_usd = if ep.cost_tier == CostTier::Tier2Paid {
+                    let is_paid = ep.cost_tier == CostTier::Tier2Paid;
+                    let actual_micro_usd = if is_paid {
                         match ep
                             .pricing
                             .worst_case_micro_usd(actual_prompt_tokens, actual_output_tokens)
@@ -551,16 +730,15 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                         failure_threshold: rule.breaker.failure_threshold,
                         cooldown_ms: rule.breaker.cooldown_ms,
                     };
-                    let outcome_res = match self.store.record_outcome(&outcome_req).await {
-                        Ok(res) => {
-                            guard.disarm();
-                            res
-                        }
-                        Err(err) => {
-                            guard.release_now().await;
-                            return Err(map_store_error(err));
-                        }
-                    };
+                    let outcome_res = self
+                        .settle_outcome(
+                            &outcome_req,
+                            &mut guard,
+                            &mut alerts,
+                            is_paid,
+                            first_byte_flag.load(Ordering::Acquire),
+                        )
+                        .await?;
 
                     if outcome_res.budget_cap_exceeded
                         && let Some(cap_micro_usd) = budget_cap_micro_usd
@@ -590,16 +768,31 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                     actual_prompt_tokens,
                     actual_output_tokens,
                 } => {
-                    let actual_micro_usd = if ep.cost_tier == CostTier::Tier2Paid {
-                        match ep
+                    let first_byte_emitted =
+                        first_byte_emitted || first_byte_flag.load(Ordering::Acquire);
+                    let is_paid = ep.cost_tier == CostTier::Tier2Paid;
+                    let actual_micro_usd = if is_paid {
+                        let computed = match ep
                             .pricing
                             .worst_case_micro_usd(actual_prompt_tokens, actual_output_tokens)
                         {
                             Some(cost) => cost,
                             None => {
-                                guard.release_now().await;
+                                if first_byte_emitted {
+                                    guard.disarm();
+                                } else {
+                                    guard.release_now().await;
+                                }
                                 return Err(RouteError::PricingOverflow);
                             }
+                        };
+                        if first_byte_emitted && computed == 0 {
+                            // Fail-closed post-first-byte paid billing (I-17): never refund a paid
+                            // reservation to $0 after bytes were emitted (e.g. post-byte-1 504
+                            // timeout or mid-stream reset without usage metadata).
+                            reserved_micro_usd
+                        } else {
+                            computed
                         }
                     } else {
                         0
@@ -621,16 +814,15 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                         failure_threshold: rule.breaker.failure_threshold,
                         cooldown_ms: rule.breaker.cooldown_ms,
                     };
-                    let outcome_res = match self.store.record_outcome(&outcome_req).await {
-                        Ok(res) => {
-                            guard.disarm();
-                            res
-                        }
-                        Err(err) => {
-                            guard.release_now().await;
-                            return Err(map_store_error(err));
-                        }
-                    };
+                    let outcome_res = self
+                        .settle_outcome(
+                            &outcome_req,
+                            &mut guard,
+                            &mut alerts,
+                            is_paid,
+                            first_byte_emitted,
+                        )
+                        .await?;
 
                     if outcome_res.key_disabled_alert {
                         alerts.push(OperatorAlert::KeyDisabled {
@@ -689,6 +881,7 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> fmt::Debug for Router<S> {
         f.debug_struct("Router")
             .field("handle", &self.handle)
             .field("preemptive_pct", &self.preemptive_pct)
+            .field("max_request_timeout_ms", &self.max_request_timeout_ms)
             .field("use_system_clock", &self.use_system_clock)
             .field("apply_backoff_sleep", &self.apply_backoff_sleep)
             .finish()

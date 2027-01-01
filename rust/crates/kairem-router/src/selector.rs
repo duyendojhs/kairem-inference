@@ -7,6 +7,25 @@ use kairem_registry::{CostTier, ModelEndpoint, ModelRegistry, RequiredCapabiliti
 use crate::affinity::affinity_score;
 use crate::executor::RouteError;
 
+/// Default maximum upstream request timeout in milliseconds (`4m`).
+pub const DEFAULT_MAX_REQUEST_TIMEOUT_MS: u64 = 240_000;
+
+/// Default safety margin added to `max_request_timeout_ms` when computing `lease_ttl_ms` (`1m`).
+///
+/// Together with [`DEFAULT_MAX_REQUEST_TIMEOUT_MS`], this yields the default `300_000` ms (`5m`) lease TTL.
+pub const DEFAULT_LEASE_TTL_MARGIN_MS: u64 = 60_000;
+
+/// Computes a fail-closed lease TTL strictly greater than `max_request_timeout_ms` (`I-17`).
+///
+/// Returns `None` if either argument is zero or if `max_request_timeout_ms + margin_ms` overflows `u64`.
+#[must_use]
+pub const fn lease_ttl_for_timeout_ms(max_request_timeout_ms: u64, margin_ms: u64) -> Option<u64> {
+    if max_request_timeout_ms == 0 || margin_ms == 0 {
+        return None;
+    }
+    max_request_timeout_ms.checked_add(margin_ms)
+}
+
 /// Returns `true` iff an endpoint in `tier` is permitted under `(mode, cap)` (`I-17`).
 ///
 /// - [`SpendMode::StrictFree`]: strictly [`CostTier::Tier1Free`] only.
@@ -86,7 +105,7 @@ fn preferred_rank(rule: &RoutingRule, provider_id: &str) -> usize {
 /// 1. Cost tier: [`CostTier::Tier1Free`] before [`CostTier::Tier2Paid`].
 /// 2. Preferred provider rank in `rule.preferred_providers`.
 /// 3. Descending [`affinity_score`] when `prefix_fingerprint` is present, else descending `weight`.
-/// 4. Ascending `(provider_id, key_id)` lexicographical tie-breaker.
+/// 4. Ascending `(provider_id, key_id, tenant_owner, canonical_model)` lexicographical tie-breaker.
 pub fn ordered_candidates<'a>(
     rule: &RoutingRule,
     registry: &'a ModelRegistry,
@@ -120,6 +139,8 @@ pub fn ordered_candidates<'a>(
             })
             .then_with(|| a.provider_id.cmp(&b.provider_id))
             .then_with(|| a.key_id.cmp(&b.key_id))
+            .then_with(|| a.tenant_owner.cmp(&b.tenant_owner))
+            .then_with(|| a.canonical_model.cmp(&b.canonical_model))
     });
 
     Ok(candidates)
