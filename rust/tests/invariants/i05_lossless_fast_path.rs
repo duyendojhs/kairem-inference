@@ -72,10 +72,36 @@ fn sample_stream_wire(dialect: Dialect) -> Vec<u8> {
     ];
     for event in &events {
         for (name, data) in codec.encode_stream_event(event).expect("encode stream") {
-            wire.extend_from_slice(&encode_sse_event(name, &data).expect("encode sse"));
+            if dialect == Dialect::Ollama {
+                wire.extend_from_slice(data.as_bytes());
+                wire.push(b'\n');
+            } else {
+                wire.extend_from_slice(&encode_sse_event(name, &data).expect("encode sse"));
+            }
         }
     }
     wire
+}
+
+#[derive(Default)]
+struct NdjsonTap {
+    nonempty: bool,
+}
+
+impl NdjsonTap {
+    fn observe(&mut self, bytes: &[u8]) -> usize {
+        let mut records = 0;
+        for &byte in bytes {
+            if byte == b'\n' {
+                if std::mem::take(&mut self.nonempty) {
+                    records += 1;
+                }
+            } else if !byte.is_ascii_whitespace() {
+                self.nonempty = true;
+            }
+        }
+        records
+    }
 }
 
 #[test]
@@ -126,8 +152,8 @@ fn unary_fast_path_preserves_vendor_fields_and_raw_bytes_zero_copy_for_all_diale
 }
 
 #[test]
-fn streaming_fast_path_counts_frames_via_frame_tap_zero_copy_for_all_dialects() {
-    let chunks: &[&[u8]] = &[
+fn streaming_fast_path_counts_native_frames_zero_copy_for_all_dialects() {
+    let sse_chunks: &[&[u8]] = &[
         b"event: x_vendor_meta\ndata: {\"x_vendor_cache_control\":{\"hit\":true}}\n\n",
         b"data: \xff{raw-non-json-frame}\r\n",
         b"",
@@ -136,21 +162,44 @@ fn streaming_fast_path_counts_frames_via_frame_tap_zero_copy_for_all_dialects() 
         "Tiếng Việt 🌊\r\r".as_bytes(),
         b"data: trailing-incomplete-frame",
     ];
+    let ndjson_chunks: &[&[u8]] = &[
+        b"{\"message\":{\"role\":\"assistant\",\"content\":\"Ch",
+        "ào 🌊\"}}\r\n".as_bytes(),
+        b"",
+        b"\r\n",
+        b" \n",
+        b"{\"done\":true}\n",
+        b"{\"done\":false}",
+    ];
 
     let mut oracle_tap = FrameTap::new();
-    let expected_frames: usize = chunks.iter().map(|c| oracle_tap.observe(c)).sum();
-    assert_eq!(expected_frames, 3);
+    let sse_frames: usize = sse_chunks.iter().map(|c| oracle_tap.observe(c)).sum();
+    assert_eq!(sse_frames, 3);
+    let mut oracle_ndjson = NdjsonTap::default();
+    let ndjson_records: usize = ndjson_chunks.iter().map(|c| oracle_ndjson.observe(c)).sum();
+    assert_eq!(ndjson_records, 2);
 
     for dialect in ALL_DIALECTS {
+        let is_ollama = dialect == Dialect::Ollama;
+        let (chunks, expected_frames) = if is_ollama {
+            (ndjson_chunks, ndjson_records)
+        } else {
+            (sse_chunks, sse_frames)
+        };
         let route = GatewayRoute::direct(dialect, dialect);
         let mut translator = StreamTranslator::new(route);
         assert!(translator.is_fast_path());
 
-        let mut running_tap = FrameTap::new();
+        let mut running_sse = FrameTap::new();
+        let mut running_ndjson = NdjsonTap::default();
         let mut expected_so_far = 0usize;
 
         for &chunk in chunks {
-            expected_so_far += running_tap.observe(chunk);
+            expected_so_far += if is_ollama {
+                running_ndjson.observe(chunk)
+            } else {
+                running_sse.observe(chunk)
+            };
             let out = translator
                 .feed(chunk)
                 .expect("fast-path stream feed must never parse JSON or UTF-8");
