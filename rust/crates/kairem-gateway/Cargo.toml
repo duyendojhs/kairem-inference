@@ -15,6 +15,7 @@ kairem-proto-ollama = { path = "../kairem-proto-ollama" }
 kairem-proto-openai = { path = "../kairem-proto-openai" }
 kairem-security = { path = "../kairem-security" }
 kairem-sse = { path = "../kairem-sse" }
+memchr = "2"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 

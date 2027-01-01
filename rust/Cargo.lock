@@ -379,6 +379,7 @@ dependencies = [
  "kairem-proto-openai",
  "kairem-security",
  "kairem-sse",
+ "memchr",
  "tokio",
  "tracing",
 ]
