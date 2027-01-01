@@ -108,3 +108,46 @@ mod tests {
         assert!(empty_dialect.passthrough(b"{}").is_none());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::Route;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_route_passthrough_biconditional_and_zero_copy() {
+        const DIALECTS: [&str; 5] = ["", "openai", "anthropic", "gemini", "ollama"];
+        let ingress_idx: usize = kani::any();
+        let egress_idx: usize = kani::any();
+        kani::assume(ingress_idx < DIALECTS.len());
+        kani::assume(egress_idx < DIALECTS.len());
+
+        let route = Route {
+            ingress: DIALECTS[ingress_idx],
+            egress: DIALECTS[egress_idx],
+            profile_rewrite: kani::any(),
+            content_middleware: kani::any(),
+            stream_rewrite: kani::any(),
+        };
+
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let payload = &buf[..len];
+
+        let expected = ingress_idx != 0
+            && ingress_idx == egress_idx
+            && !route.profile_rewrite
+            && !route.content_middleware
+            && !route.stream_rewrite;
+
+        match route.passthrough(payload) {
+            Some(out) => {
+                assert!(expected);
+                assert!(std::ptr::eq(out, payload));
+                assert_eq!(out.len(), payload.len());
+            }
+            None => assert!(!expected),
+        }
+    }
+}

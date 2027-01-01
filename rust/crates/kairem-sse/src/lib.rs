@@ -6,6 +6,45 @@ mod decoder;
 
 pub use decoder::{SseDecoder, SseError, SseEvent, encode_sse_event, encode_sse_event_into};
 
+#[inline]
+pub(crate) fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
+    #[cfg(not(kani))]
+    {
+        memchr::memchr(needle, haystack)
+    }
+    #[cfg(kani)]
+    {
+        let mut i = 0;
+        while i < haystack.len() {
+            if haystack[i] == needle {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn find_byte2(needle1: u8, needle2: u8, haystack: &[u8]) -> Option<usize> {
+    #[cfg(not(kani))]
+    {
+        memchr::memchr2(needle1, needle2, haystack)
+    }
+    #[cfg(kani)]
+    {
+        let mut i = 0;
+        while i < haystack.len() {
+            let b = haystack[i];
+            if b == needle1 || b == needle2 {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
 /// Zero-retention, allocation-free SSE wire-frame boundary observer (ADR-002, I-01, I-07).
 ///
 /// Counts nonempty SSE wire frames terminated by a blank line (`\n`, `\r`, or
@@ -38,7 +77,7 @@ impl FrameTap {
 
         let mut frames = 0;
 
-        while let Some(pos) = memchr::memchr2(b'\r', b'\n', chunk) {
+        while let Some(pos) = find_byte2(b'\r', b'\n', chunk) {
             let (prefix, rest) = chunk.split_at(pos);
             let Some((&delim, tail)) = rest.split_first() else {
                 break;
@@ -240,5 +279,71 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::FrameTap;
+
+    fn naive_observe(
+        in_frame: &mut bool,
+        line_has_bytes: &mut bool,
+        after_cr: &mut bool,
+        chunk: &[u8],
+    ) -> usize {
+        let mut frames = 0;
+        for &byte in chunk {
+            if byte == b'\n' && *after_cr {
+                *after_cr = false;
+            } else if byte == b'\n' || byte == b'\r' {
+                if *line_has_bytes {
+                    *line_has_bytes = false;
+                } else if *in_frame {
+                    frames += 1;
+                    *in_frame = false;
+                }
+                *after_cr = byte == b'\r';
+            } else {
+                *in_frame = true;
+                *line_has_bytes = true;
+                *after_cr = false;
+            }
+        }
+        frames
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn prove_frame_tap_matches_naive_across_arbitrary_split() {
+        let buf: [u8; 5] = kani::any();
+        let len: usize = kani::any();
+        let split: usize = kani::any();
+        kani::assume(len <= buf.len());
+        kani::assume(split <= len);
+        // Restrict to the 4 equivalence classes of bytes observed by FrameTap
+        // (`\r`, `\n`, and any non-delimiter byte) so CBMC proves all state
+        // transitions exhaustively in seconds.
+        for byte in &buf[..len] {
+            kani::assume(*byte == b'\r' || *byte == b'\n' || *byte == b'a');
+        }
+
+        let mut fast = FrameTap::new();
+        let (mut in_frame, mut line_has_bytes, mut after_cr) = (false, false, false);
+
+        let first = &buf[..split];
+        let second = &buf[split..len];
+
+        assert_eq!(
+            fast.observe(first),
+            naive_observe(&mut in_frame, &mut line_has_bytes, &mut after_cr, first)
+        );
+        assert_eq!(
+            fast.observe(second),
+            naive_observe(&mut in_frame, &mut line_has_bytes, &mut after_cr, second)
+        );
+        assert_eq!(fast.in_frame, in_frame);
+        assert_eq!(fast.line_has_bytes, line_has_bytes);
+        assert_eq!(fast.after_cr, after_cr);
     }
 }

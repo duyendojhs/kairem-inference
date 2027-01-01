@@ -19,6 +19,9 @@ license = "Apache-2.0"
 rust-version = "1.101"
 version = "0.1.0"
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [package]
 name = "kairem-invariant-tests"
 edition.workspace = true
@@ -84,3 +87,6 @@ path = "tests/invariants/i10_audit_chain.rs"
 [[test]]
 name = "i12_offline_deterministic"
 path = "tests/invariants/i12_offline_deterministic.rs"
+
+[lints]
+workspace = true

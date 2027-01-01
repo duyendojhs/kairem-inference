@@ -2,6 +2,25 @@
 use kairem_ir::Dialect;
 use kairem_sse::{FrameTap, SseDecoder, SseError, SseEvent};
 
+#[inline]
+fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
+    #[cfg(not(kani))]
+    {
+        memchr::memchr(needle, haystack)
+    }
+    #[cfg(kani)]
+    {
+        let mut i = 0;
+        while i < haystack.len() {
+            if haystack[i] == needle {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
 pub(crate) enum WireTap {
     Sse(FrameTap),
     Ndjson { nonempty: bool },
@@ -21,7 +40,7 @@ impl WireTap {
             Self::Ndjson { nonempty } => {
                 let mut lines = 0;
                 let mut rest = bytes;
-                while let Some(pos) = memchr::memchr(b'\n', rest) {
+                while let Some(pos) = find_byte(b'\n', rest) {
                     let (line, tail) = rest.split_at(pos);
                     let Some((_, after_nl)) = tail.split_first() else {
                         break;
@@ -138,5 +157,54 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::WireTap;
+
+    fn naive_ndjson(nonempty: &mut bool, bytes: &[u8]) -> usize {
+        let mut lines = 0;
+        for &byte in bytes {
+            if byte == b'\n' {
+                lines += usize::from(std::mem::take(nonempty));
+            } else if !byte.is_ascii_whitespace() {
+                *nonempty = true;
+            }
+        }
+        lines
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_ndjson_tap_matches_naive_across_arbitrary_split() {
+        let buf: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        let split: usize = kani::any();
+        let init_nonempty: bool = kani::any();
+        kani::assume(len <= buf.len());
+        kani::assume(split <= len);
+        // Representative bytes covering all NDJSON tap equivalence classes:
+        // LF delimiter, ASCII whitespace (space, tab, CR), non-whitespace ASCII,
+        // and non-ASCII UTF-8 byte.
+        for byte in &buf[..len] {
+            kani::assume(matches!(*byte, b'\n' | b' ' | b'\t' | b'\r' | b'{' | 0x80));
+        }
+
+        let mut tap = WireTap::Ndjson {
+            nonempty: init_nonempty,
+        };
+        let mut naive_nonempty = init_nonempty;
+
+        let first = &buf[..split];
+        let second = &buf[split..len];
+
+        assert_eq!(tap.observe(first), naive_ndjson(&mut naive_nonempty, first));
+        assert_eq!(
+            tap.observe(second),
+            naive_ndjson(&mut naive_nonempty, second)
+        );
+        assert!(matches!(tap, WireTap::Ndjson { nonempty } if nonempty == naive_nonempty));
     }
 }

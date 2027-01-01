@@ -8,3 +8,6 @@ publish = false
 
 [dependencies]
 memchr = "2"
+
+[lints]
+workspace = true

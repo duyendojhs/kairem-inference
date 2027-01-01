@@ -96,9 +96,39 @@ jobs:
           CRATE: ${{ matrix.crate }}
         run: python3 ../benchmarks/rust-vs-python/mutation_gate.py "$CRATE" --min-kill-rate 80
 
+  rust-kani:
+    name: Rust Formal Proofs (Kani)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore Rust workspace cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          save-if: false
+      - name: Install pinned Kani verifier
+        run: |
+          set -euo pipefail
+          RUSTUP_TOOLCHAIN=stable cargo install --version 0.69.0 --locked kani-verifier
+          cargo-kani setup
+          cargo-kani --version
+      - name: Run bounded model-checking proofs
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          cargo kani --output-format terse \
+            -p kairem-ir \
+            -p kairem-security \
+            -p kairem-sse \
+            -p kairem-gateway
+
   notify-failure:
     name: Report Nightly Failure
-    needs: [nightly-verify, rust-mutation]
+    needs: [nightly-verify, rust-mutation, rust-kani]
     if: ${{ failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
