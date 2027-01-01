@@ -127,7 +127,8 @@ jobs:
             -p kairem-gateway \
             -p kairem-profiles \
             -p kairem-registry \
-            -p kairem-router
+            -p kairem-router \
+            -p kairem-node
 
   notify-failure:
     name: Report Nightly Failure

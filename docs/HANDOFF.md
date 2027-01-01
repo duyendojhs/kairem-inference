@@ -1,11 +1,11 @@
-# Sprint S3 / S3.1 Engineering Handoff Baseline
+# Sprint S4 Engineering Handoff Baseline
 
 - **Repository:** `duyendojhs/kairem-inference` (Single Owner: `@duyendojhs`)
 - **Contract Baseline:** [`docs/BUILD-CONTRACT.md`](BUILD-CONTRACT.md) **v1.0 (Frozen for S0–S6)**
 - **Snapshot Date:** `2027-01-01`
-- **Verified `main` SHA (Pre-Handoff):** `91abffe`
+- **Verified `main` SHA (Pre-Handoff):** `1676273`
 
-## 1. Completed Milestones (`S0`, `S0.1`, `S0.2`, `S1`, `S2`, `S2.1`, `S3`, `S3.1`)
+## 1. Completed Milestones (`S0`, `S0.1`, `S0.2`, `S1`, `S2`, `S2.1`, `S3`, `S3.1`, `S4`)
 
 ### Sprint S0 / S0.1 / S0.2 — Governance, Architecture & Big-Tech CI/CD Baseline
 - Frozen Build Contract (`I-01..I-19`, `D-01..D-12`, `S0–S6`), Apache-2.0 `LICENSE`, `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md`, 13-crate DAG architecture, `ADR-001..ADR-012`, `docs/traceability.md`, extensible `.ai/` agent ownership & 10 Big-Tech playbooks, Docker Compose dev/prod skeletons (`compose.yml`, `compose.prod.yml`), Node 24 SHA-pinned CI/Security/Nightly/Scorecard workflows, zero-dep Python AST mutation engine (`94.8%` kill score), Big-Tech Dependabot policy, OpenSSF Best Practices **Passing** badge (`#19123`), and `main` branch + tag protection rulesets.
@@ -23,11 +23,20 @@
 | Routing Profiles & Model Registry (`I-09`, `I-17`, `I-18`) | Pure `#![forbid(unsafe_code)]` crates `kairem-profiles` (`SpendMode`, `HardBudgetCap`, `QuotaLimits` 85% preemption, `RetryPolicy` bounded backoff+jitter, `CircuitBreakerPolicy`, deterministic `CompiledPolicy`) and `kairem-registry` (`Capabilities`, `CostTier`, ceiling `ModelPricing`, tenant-scoped BYOK uniqueness & isolation) with 4 Kani formal proofs | #167, #176 |
 | Redis 7 Per-Lease Lua `EVALSHA` & ACL Tenant Isolation (`I-03`, `I-09`, `I-17`) | Per-lease atomic Lua scripts (`lease_and_reserve.lua`, `record_outcome.lua`, `release_lease.lua`) with `budget_leases`/`probe_leases`/`settled:<lease_id>` idempotency, lazy TTL orphan reaping, over-cap detection, embedded SHA-1 `EVALSHA`/`NOSCRIPT`, mandatory tenant-prefix & ACL `NOPERM` guards, `RedisQuotaStore`, and deterministic offline `InMemoryQuotaStore` in `kairem-storage::lua` | #166, #177 |
 | Deterministic Quota-Aware Router (`I-01`, `I-03`, `I-09`, `I-17`, `I-18`) | `kairem-router` (`Router` defaulting to real wall-clock + real backoff sleep, explicit `with_virtual_clock` for tests, RAII cancel-safe `LeaseGuard`, wait-free `ArcSwap` `RouterHandle`, tenant-keyed HMAC prefix affinity, fail-closed `strict-free`/`free-then-paid`/`paid-only`, 85% RPM/TPM/RPD rotation, `BudgetCapExceeded` & `KeyDisabled` alerts, `503`/`400`/`401` error taxonomy) with 4 Kani formal proofs & `88.3%+` mutation kill rate | #168, #171, #178 |
-| Gateway Library Integration, Strict EOF, HTTP E2E & S3 Exit Gate (`I-03`, `I-07`, `I-09`, `I-15`, `I-17`, `I-18`) | `kairem-gateway::routing` (`GatewayRouter`, `FirstByteLatch`, redacted `GatewayRouteError`), strict OpenAI `[DONE]` / Anthropic `message_stop` EOF checks, real loopback TCP/HTTP E2E (`http_routing_e2e.rs`), offline suites `i09_retry_breaker.rs`, `i17_zero_unintended_spend.rs`, `i18_key_pool_parity.rs`, `invariant-matrix.json` promotion (`17/19` active), and Nightly `rust-mutation` + `rust-kani` (16/16 proofs across 7 crates). *(Note: `kairem-gateway` is currently at the library boundary; the deployable HTTP server binary is wired in S4/S6 per `BUILD-CONTRACT.md`.)* | #169, #176, #178 |
+| Gateway Library Integration, Strict EOF, HTTP E2E & S3 Exit Gate (`I-03`, `I-07`, `I-09`, `I-15`, `I-17`, `I-18`) | `kairem-gateway::routing` (`GatewayRouter`, `FirstByteLatch`, redacted `GatewayRouteError`), strict OpenAI `[DONE]` / Anthropic `message_stop` EOF checks, real loopback TCP/HTTP E2E (`http_routing_e2e.rs`), offline suites `i09_retry_breaker.rs`, `i17_zero_unintended_spend.rs`, `i18_key_pool_parity.rs`, `invariant-matrix.json` promotion (`17/19` active), and Nightly `rust-mutation` + `rust-kani` (16/16 proofs across 7 crates). | #169, #176, #178 |
 
-## 2. Verified Sprint S3 / S3.1 Exit Gate Evidence (Pre-Handoff `main` @ `91abffe`)
+### Sprint S4 — Local Node Agent & Outbound-Only mTLS Mesh (`I-11` Full)
 
-### Active Invariant Verifiers (`docs/04-quality/invariant-matrix.json`, `17/19` Active, Zero Skips)
+| Area | Key Deliverables | PRs |
+| :--- | :--- | :--- |
+| Tunnel Wire Protocol & mTLS Node Auth (`I-01`, `I-02`, `I-03`, `I-11`) | Versioned binary/JSON `TunnelFrame` codec (`RegisterModels`, `Ack`, `Heartbeat`, `HeartbeatAck`, `StreamOpen`, `StreamChunk`, `StreamEnd`, `StreamCancel`, `StreamError`, `Revoke`) in `kairem-ir::tunnel`, plus constant-time `NodeAuthenticator` binding SHA-256 `ClientCertFingerprint` + short-lived `node_token` digest + `NodeScope` + instant revocation (`check_node_access_policy`) in `kairem-security::node_auth` with 2 Kani formal proofs | #186 |
+| Gateway mTLS WSS Tunnel Hub (`I-01`, `I-02`, `I-03`, `I-05`, `I-08`, `I-11`) | `kairem-gateway::tunnel` (`NodeTunnelHub`, `build_mtls_server_config`, `NodeStreamHandle`) enforcing mandatory mTLS client cert verification, single-bearer upgrade auth, tenant-isolated dispatch (`dispatch_http_stream`), deterministic prefix affinity across tenant nodes, zero-DOM fast-path & cross-dialect streaming translation, prioritized `< 50ms` `StreamCancel`, and instant `revoke_node` disconnection | #187 |
+| Outbound-Only `kairem-node` Agent & Local Engine Bridge (`I-01`, `I-02`, `I-08`, `I-11`) | `#![forbid(unsafe_code)]` crate `kairem-node` (`config`, `local_bridge`, `tunnel_client`, CLI `main.rs`) with zero inbound listening sockets, strict `wss://` gateway validation, strict `http://` loopback-only Ollama/vLLM bridge (`127.0.0.1`/`localhost`/`::1`), redacted `Zeroizing` credentials, saturating exponential reconnect backoff (`compute_reconnect_delay_ms` Kani proof), and immediate `< 50ms` abort/revocation local GPU halt | #188 |
+| Sprint S4 Exit Gate (`I-11` Full & Nightly Kani Expansion) | Real end-to-end offline mTLS + WSS + mock Ollama/vLLM invariant suite `rust/tests/invariants/i11_node_outbound.rs` (7 tests covering cross-dialect Anthropic->Ollama, OpenAI fast-path vLLM, cross-tenant & T-04 auth rejection matrix, `< 50ms` revocation & abort local GPU halts, `< 2s` transient reconnect recovery, 2-node prefix affinity, and static zero-listener guard), `invariant-matrix.json` promotion (`18/19` active), and Nightly `rust-kani` expansion (`19/19` proofs across 8 crates) | #185 |
+
+## 2. Verified Sprint S4 Exit Gate Evidence (Pre-Handoff `main` @ `1676273`)
+
+### Active Invariant Verifiers (`docs/04-quality/invariant-matrix.json`, `18/19` Active, Zero Skips)
 - **`I-01` (Active / Full):** `rust/tests/invariants/i01_zpr.rs`, `rust/crates/kairem-gateway/tests/zpr_dispatch.rs`
 - **`I-02` (Active / Full):** `rust/tests/invariants/i02_secret_redaction.rs`, `rust/tests/invariants/i01_zpr.rs`
 - **`I-03` (Active / Full):** `rust/tests/invariants/i03_tenant_isolation.rs`, `rust/crates/kairem-gateway/tests/auth_boundary.rs`, `rust/crates/kairem-storage/tests/tenant_schema.sql`, `rust/crates/kairem-storage/examples/redis_smoke.rs`, `rust/crates/kairem-storage/src/lua.rs`
@@ -38,6 +47,7 @@
 - **`I-08` (Active / Full):** `rust/tests/invariants/i08_abort_propagation.rs`, `rust/crates/kairem-gateway/tests/http_abort.rs`
 - **`I-09` (Active / Full):** `rust/tests/invariants/i09_retry_breaker.rs`
 - **`I-10` (Active / Full):** `rust/tests/invariants/i10_audit_chain.rs`, `rust/crates/kairem-storage/tests/tenant_schema.sql`
+- **`I-11` (Active / Full):** `rust/tests/invariants/i11_node_outbound.rs`
 - **`I-12` (Active / Full):** `rust/tests/invariants/i12_offline_deterministic.rs`
 - **`I-13` (Active / Partial — S5 Python/FE JUnit pending):** `scripts/ci/check_no_skips.py`, `rust/tests/invariants/i12_offline_deterministic.rs`
 - **`I-14` (Active / Full):** `scripts/ci/check_invariants.py`
@@ -47,13 +57,13 @@
 - **`I-18` (Active / Full):** `rust/tests/invariants/i18_key_pool_parity.rs`
 
 ### Formal Verification & Nightly Quality Gates
-- **Kani Bounded Model Checking (`16/16` proofs verified across 7 crates):** `kairem-ir`, `kairem-security`, `kairem-sse`, `kairem-gateway`, `kairem-profiles`, `kairem-registry`, `kairem-router`.
+- **Kani Bounded Model Checking (`19/19` proofs verified across 8 crates):** `kairem-ir`, `kairem-security`, `kairem-sse`, `kairem-gateway`, `kairem-profiles`, `kairem-registry`, `kairem-router`, `kairem-node`.
 - **Nightly `cargo-mutants` Coverage (`floor = 80%`):** `kairem-ir`, `kairem-sse`, `kairem-security`, `kairem-profiles`, `kairem-registry`, `kairem-router`.
 - **Governance & Crate Boundaries (`I-14`, `I-16`):** `scripts/ci/run_checks.py --self-test`, `scripts/ci/run_checks.py --mode governance`, and `scripts/ci/check_rust_boundaries.py`.
 
-## 3. Next Execution Gate: Sprint S4 Kickoff Pointers
+## 3. Next Execution Gate: Sprint S5 Kickoff Pointers
 
-- **Milestone S4 (`Local Node Agent & Outbound-Only Mesh` — `I-11`):**
-  - Implement `kairem-node` (`#![forbid(unsafe_code)]`, strictly limited to `kairem-ir`, `kairem-sse`, `kairem-security`, `kairem-proto-openai`, `kairem-proto-ollama` per `check_rust_boundaries.py`).
-  - Enforce outbound-only TLS/WebSocket control & inference tunnel from local node to gateway (zero inbound listening ports, zero elevated privileges, least-privilege local Ollama/vLLM loopback bridge).
-  - Deliver offline deterministic invariant suite `rust/tests/invariants/i11_node_outbound.rs` and promote `I-11` to `active` / `full` in `docs/04-quality/invariant-matrix.json`.
+- **Milestone S5 (`Python Reference Oracle, Differential Parity, Perf Benchmarks & Mutation Expansion` — `I-15`, `I-19`):**
+  - Implement offline Python Reference Oracle (`ml/oracle/verify_parity.py`) and differential corpus verifying 100% parity between Rust (`kairem-ir`, `kairem-sse`, codecs, `kairem-router`) and Python reference semantics across streaming, tool calls, usage, and routing decisions.
+  - Enforce `I-19` performance floors (Rust vs Python B1/B3 throughput & latency budgets) and expand `I-13` zero-skip JUnit XML enforcement to Python Oracle and Frontend test suites.
+  - Expand `I-15` `cargo-mutants` release gate coverage to `kairem-storage` and promote `I-19` to `active` / `full` in `docs/04-quality/invariant-matrix.json`.

@@ -12,7 +12,7 @@
     {"id": "I-08", "title": "Immediate Abort Propagation", "status": "active", "coverage": "full", "verifier": ["rust/tests/invariants/i08_abort_propagation.rs", "rust/crates/kairem-gateway/tests/http_abort.rs"], "self_test": true},
     {"id": "I-09", "title": "Bounded Retry & Circuit Breaker", "status": "active", "coverage": "full", "verifier": "rust/tests/invariants/i09_retry_breaker.rs", "self_test": true},
     {"id": "I-10", "title": "Idempotent & Tamper-Evident Usage/Audit Hash Chain", "status": "active", "coverage": "full", "verifier": ["rust/tests/invariants/i10_audit_chain.rs", "rust/crates/kairem-storage/tests/tenant_schema.sql"], "self_test": true},
-    {"id": "I-11", "title": "Local Node Outbound-Only & Least Privilege", "status": "planned", "target_sprint": "S4", "verifier": "rust/tests/invariants/i11_node_outbound.rs", "self_test": false},
+    {"id": "I-11", "title": "Local Node Outbound-Only & Least Privilege", "status": "active", "coverage": "full", "verifier": "rust/tests/invariants/i11_node_outbound.rs", "self_test": true},
     {"id": "I-12", "title": "Offline Deterministic PR Tests", "status": "active", "coverage": "full", "verifier": "rust/tests/invariants/i12_offline_deterministic.rs", "self_test": true},
     {"id": "I-13", "title": "Zero Silent Skips", "status": "active", "coverage": "partial", "pending_parts": ["S5: enforce JUnit XML zero-skip check on Python Oracle and Frontend test suites (Rust nextest JUnit already enforced in CI)"], "verifier": ["scripts/ci/check_no_skips.py", "rust/tests/invariants/i12_offline_deterministic.rs"], "self_test": true},
     {"id": "I-14", "title": "Invariant-to-Test Bijection", "status": "active", "coverage": "full", "verifier": "scripts/ci/check_invariants.py", "self_test": true},
