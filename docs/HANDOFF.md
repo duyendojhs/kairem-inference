@@ -1,11 +1,11 @@
-# Sprint S4 Engineering Handoff Baseline
+# Sprint S4 / S4.1 Engineering Handoff Baseline
 
 - **Repository:** `duyendojhs/kairem-inference` (Single Owner: `@duyendojhs`)
 - **Contract Baseline:** [`docs/BUILD-CONTRACT.md`](BUILD-CONTRACT.md) **v1.0 (Frozen for S0–S6)**
-- **Snapshot Date:** `2027-01-01`
-- **Verified `main` SHA (Pre-Handoff):** `1676273`
+- **Snapshot Date:** `2027-01-02`
+- **Verified `main` SHA (Pre-Handoff):** `f8b07d6`
 
-## 1. Completed Milestones (`S0`, `S0.1`, `S0.2`, `S1`, `S2`, `S2.1`, `S3`, `S3.1`, `S4`)
+## 1. Completed Milestones (`S0`, `S0.1`, `S0.2`, `S1`, `S2`, `S2.1`, `S3`, `S3.1`, `S4`, `S4.1`)
 
 ### Sprint S0 / S0.1 / S0.2 — Governance, Architecture & Big-Tech CI/CD Baseline
 - Frozen Build Contract (`I-01..I-19`, `D-01..D-12`, `S0–S6`), Apache-2.0 `LICENSE`, `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md`, 13-crate DAG architecture, `ADR-001..ADR-012`, `docs/traceability.md`, extensible `.ai/` agent ownership & 10 Big-Tech playbooks, Docker Compose dev/prod skeletons (`compose.yml`, `compose.prod.yml`), Node 24 SHA-pinned CI/Security/Nightly/Scorecard workflows, zero-dep Python AST mutation engine (`94.8%` kill score), Big-Tech Dependabot policy, OpenSSF Best Practices **Passing** badge (`#19123`), and `main` branch + tag protection rulesets.
@@ -32,9 +32,12 @@
 | Tunnel Wire Protocol & mTLS Node Auth (`I-01`, `I-02`, `I-03`, `I-11`) | Versioned binary/JSON `TunnelFrame` codec (`RegisterModels`, `Ack`, `Heartbeat`, `HeartbeatAck`, `StreamOpen`, `StreamChunk`, `StreamEnd`, `StreamCancel`, `StreamError`, `Revoke`) in `kairem-ir::tunnel`, plus constant-time `NodeAuthenticator` binding SHA-256 `ClientCertFingerprint` + short-lived `node_token` digest + `NodeScope` + instant revocation (`check_node_access_policy`) in `kairem-security::node_auth` with 2 Kani formal proofs | #186 |
 | Gateway mTLS WSS Tunnel Hub (`I-01`, `I-02`, `I-03`, `I-05`, `I-08`, `I-11`) | `kairem-gateway::tunnel` (`NodeTunnelHub`, `build_mtls_server_config`, `NodeStreamHandle`) enforcing mandatory mTLS client cert verification, single-bearer upgrade auth, tenant-isolated dispatch (`dispatch_http_stream`), deterministic prefix affinity across tenant nodes, zero-DOM fast-path & cross-dialect streaming translation, prioritized `< 50ms` `StreamCancel`, and instant `revoke_node` disconnection | #187 |
 | Outbound-Only `kairem-node` Agent & Local Engine Bridge (`I-01`, `I-02`, `I-08`, `I-11`) | `#![forbid(unsafe_code)]` crate `kairem-node` (`config`, `local_bridge`, `tunnel_client`, CLI `main.rs`) with zero inbound listening sockets, strict `wss://` gateway validation, strict `http://` loopback-only Ollama/vLLM bridge (`127.0.0.1`/`localhost`/`::1`), redacted `Zeroizing` credentials, saturating exponential reconnect backoff (`compute_reconnect_delay_ms` Kani proof), and immediate `< 50ms` abort/revocation local GPU halt | #188 |
-| Sprint S4 Exit Gate (`I-11` Full & Nightly Kani Expansion) | Real end-to-end offline mTLS + WSS + mock Ollama/vLLM invariant suite `rust/tests/invariants/i11_node_outbound.rs` (7 tests covering cross-dialect Anthropic->Ollama, OpenAI fast-path vLLM, cross-tenant & T-04 auth rejection matrix, `< 50ms` revocation & abort local GPU halts, `< 2s` transient reconnect recovery, 2-node prefix affinity, and static zero-listener guard), `invariant-matrix.json` promotion (`18/19` active), and Nightly `rust-kani` expansion (`19/19` proofs across 8 crates) | #185 |
+| Sprint S4 Exit Gate (`I-11` Full & Nightly Kani Expansion) | Real end-to-end offline mTLS + WSS + mock Ollama/vLLM invariant suite `rust/tests/invariants/i11_node_outbound.rs` (covering cross-dialect Anthropic->Ollama, OpenAI fast-path vLLM, cross-tenant & T-04 auth rejection matrix, `< 50ms` revocation & abort local GPU halts, `< 2s` transient reconnect recovery, 2-node prefix affinity, and static zero-listener guard), `invariant-matrix.json` promotion (`18/19` active), and Nightly `rust-kani` expansion (`19/19` proofs across 8 crates) | #189 |
+| Sprint S4.1 Hardening — Tunnel Liveness, Storage/Router Fail-Closed & Payload Authz (`I-08`, `I-09`, `I-11`, `I-17`) | Bidirectional Hub `Heartbeat`/`HeartbeatAck`, inbound idle eviction & active credential expiry (`#194`); O(log N) ZSET lease reaping, fail-closed post-dispatch settlement (`SettlementPending`) & conservative post-first-byte paid billing, `lease_ttl_ms > max_request_timeout_ms` Kani proof (`20/20`), and Tier-1 over-cap alert suppression (`#195`); zero-DOM payload model authorization (`verify_payload_model`), local bridge & hub stream deadlines, and UTF-8 URL validation safety (`#196`); plus E2E regression expansion (`i11_node_outbound.rs`, `i17_zero_unintended_spend.rs`) & Handoff/Changelog alignment (`#193`) | #194, #195, #196, #197 |
 
-## 2. Verified Sprint S4 Exit Gate Evidence (Pre-Handoff `main` @ `1676273`)
+> **Deployment Boundary Note:** `kairem-gateway` (HTTP routing + mTLS WSS tunnel hub) is currently verified at the library + real-socket E2E boundary (`http_routing_e2e.rs`, `i11_node_outbound.rs`); the deployable HTTP/WSS server binary (`TcpListener`/Axum serve) is wired in Sprint S6 per [`docs/BUILD-CONTRACT.md`](BUILD-CONTRACT.md).
+
+## 2. Verified Sprint S4 / S4.1 Exit Gate Evidence (Pre-Handoff `main` @ `f8b07d6`)
 
 ### Active Invariant Verifiers (`docs/04-quality/invariant-matrix.json`, `18/19` Active, Zero Skips)
 - **`I-01` (Active / Full):** `rust/tests/invariants/i01_zpr.rs`, `rust/crates/kairem-gateway/tests/zpr_dispatch.rs`
@@ -57,7 +60,7 @@
 - **`I-18` (Active / Full):** `rust/tests/invariants/i18_key_pool_parity.rs`
 
 ### Formal Verification & Nightly Quality Gates
-- **Kani Bounded Model Checking (`19/19` proofs verified across 8 crates):** `kairem-ir`, `kairem-security`, `kairem-sse`, `kairem-gateway`, `kairem-profiles`, `kairem-registry`, `kairem-router`, `kairem-node`.
+- **Kani Bounded Model Checking (`20/20` proofs verified across 8 crates):** `kairem-ir`, `kairem-security`, `kairem-sse`, `kairem-gateway`, `kairem-profiles`, `kairem-registry`, `kairem-router`, `kairem-node`.
 - **Nightly `cargo-mutants` Coverage (`floor = 80%`):** `kairem-ir`, `kairem-sse`, `kairem-security`, `kairem-profiles`, `kairem-registry`, `kairem-router`.
 - **Governance & Crate Boundaries (`I-14`, `I-16`):** `scripts/ci/run_checks.py --self-test`, `scripts/ci/run_checks.py --mode governance`, and `scripts/ci/check_rust_boundaries.py`.
 
