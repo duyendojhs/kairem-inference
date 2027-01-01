@@ -522,10 +522,10 @@ mod tests {
         let svc_dbg = format!("{service:?}");
         assert!(svc_dbg.contains("ByokKeyService"));
         assert_eq!(detector.scan_text("service_debug", &svc_dbg), Ok(()));
-        assert_eq!(
-            detector.scan_text("store_debug", &format!("{:?}", service.store())),
-            Ok(())
-        );
+        let store_dbg = format!("{:?}", service.store());
+        assert!(store_dbg.contains("InMemoryByokStore"));
+        assert!(store_dbg.contains("rows: 1"));
+        assert_eq!(detector.scan_text("store_debug", &store_dbg), Ok(()));
 
         // Revocation blocks subsequent decryption and hides key from active listing.
         service.revoke_key(&ctx_a, key_id).unwrap();

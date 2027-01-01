@@ -1611,10 +1611,11 @@ mod tests {
     use crate::redis::{RedisPassword, client_for_tcp};
     use kairem_security::privacy::LeakDetector;
     use std::collections::HashSet;
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
     use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread;
+    use std::time::Instant;
     use tokio::net::TcpListener;
 
     static TEST_LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1686,31 +1687,79 @@ mod tests {
         Some(args)
     }
 
-    fn spawn_mock_redis(
-        accept_count: usize,
-        handler: impl Fn(&[String]) -> &'static [u8] + Send + 'static,
-    ) -> (u16, thread::JoinHandle<()>) {
-        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = thread::spawn(move || {
-            for _ in 0..accept_count {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                let Ok(reader_stream) = stream.try_clone() else {
-                    return;
-                };
-                let mut reader = BufReader::new(reader_stream);
-                while let Some(args) = read_resp_command(&mut reader) {
-                    let reply = handler(&args);
-                    if stream.write_all(reply).is_err() || stream.flush().is_err() {
-                        break;
+    struct MockRedisServer {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<usize>>,
+    }
+
+    impl MockRedisServer {
+        fn spawn(
+            accept_count: usize,
+            handler: impl Fn(&[String]) -> &'static [u8] + Send + 'static,
+        ) -> Self {
+            let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut handled = 0;
+                for _ in 0..accept_count {
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                                if thread_stop.load(Ordering::SeqCst) || Instant::now() >= deadline
+                                {
+                                    return handled;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => return handled,
+                        }
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let Ok(reader_stream) = stream.try_clone() else {
+                        return handled;
+                    };
+                    let mut reader = BufReader::new(reader_stream);
+                    while let Some(args) = read_resp_command(&mut reader) {
+                        let reply = handler(&args);
+                        if stream.write_all(reply).is_err() || stream.flush().is_err() {
+                            break;
+                        }
                     }
+                    handled += 1;
                 }
+                handled
+            });
+            Self {
+                port,
+                stop,
+                handle: Some(handle),
             }
-        });
-        (port, handle)
+        }
+
+        fn port(&self) -> u16 {
+            self.port
+        }
+
+        fn finish(mut self) -> usize {
+            self.stop.store(true, Ordering::SeqCst);
+            self.handle.take().map_or(0, |h| h.join().unwrap())
+        }
+    }
+
+    impl Drop for MockRedisServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
     }
 
     #[tokio::test]
@@ -1747,13 +1796,26 @@ mod tests {
             Ok(LeaseOutcome::RateLimited)
         );
 
-        // TPM limit = 1000: 850 tokens leased -> next call hits Preempted85Pct; delta pushing over limit hits RateLimited.
+        // TPM limit = 1000: 100 tokens leased -> second 100-token request is still below 85% (10_000 < 85_000).
         let mut tpm_req = base_lease(1);
         tpm_req.key_id = "key-tpm".to_owned();
         tpm_req.rpm_limit = None;
         tpm_req.tpm_limit = Some(1000);
         tpm_req.rpd_limit = None;
-        tpm_req.estimated_tokens = 850;
+        tpm_req.estimated_tokens = 100;
+        assert_eq!(
+            store.lease_and_reserve(&tpm_req).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+        assert_eq!(
+            store.lease_and_reserve(&tpm_req).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+        tpm_req.estimated_tokens = 650;
         assert_eq!(
             store.lease_and_reserve(&tpm_req).await,
             Ok(LeaseOutcome::Leased {
@@ -1771,6 +1833,20 @@ mod tests {
         assert_eq!(
             store.lease_and_reserve(&tpm_req).await,
             Ok(LeaseOutcome::Preempted85Pct)
+        );
+        // With preemptive disabled (100%), exact remaining boundary (850 + 150 == 1000) succeeds and next hits hard RateLimited.
+        tpm_req.preemptive_pct = 100;
+        tpm_req.estimated_tokens = 150;
+        assert_eq!(
+            store.lease_and_reserve(&tpm_req).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+        tpm_req.estimated_tokens = 1;
+        assert_eq!(
+            store.lease_and_reserve(&tpm_req).await,
+            Ok(LeaseOutcome::RateLimited)
         );
 
         // RPD limit = 20: 17 requests succeed (used=16 -> 1600 < 1700), 18th (used=17 -> 1700 >= 1700) preempts.
@@ -1790,6 +1866,20 @@ mod tests {
         assert_eq!(
             store.lease_and_reserve(&rpd_req).await,
             Ok(LeaseOutcome::Preempted85Pct)
+        );
+        // With preemptive disabled (100%), requests 18..=20 succeed and the 21st hits hard RateLimited.
+        rpd_req.preemptive_pct = 100;
+        for _ in 0..3 {
+            assert_eq!(
+                store.lease_and_reserve(&rpd_req).await,
+                Ok(LeaseOutcome::Leased {
+                    reserved_micro_usd: 0
+                })
+            );
+        }
+        assert_eq!(
+            store.lease_and_reserve(&rpd_req).await,
+            Ok(LeaseOutcome::RateLimited)
         );
 
         // Explicit Some(0) quota limit rejects immediately with RateLimited.
@@ -2220,6 +2310,69 @@ mod tests {
 
     #[test]
     fn validates_keys_inputs_and_cross_tenant_prefixes() {
+        assert_eq!(MAX_LUA_SAFE_INT, 9_007_199_254_740_991);
+        assert_eq!(UpstreamOutcomeKind::Success.as_code(), 0);
+        assert_eq!(UpstreamOutcomeKind::TransientError.as_code(), 1);
+        assert_eq!(UpstreamOutcomeKind::PermanentAuthError.as_code(), 2);
+
+        assert_eq!(minute_bucket(0), 0);
+        assert_eq!(minute_bucket(59_999), 0);
+        assert_eq!(minute_bucket(60_000), 1);
+        assert_eq!(minute_bucket(125_000), 2);
+        assert_eq!(day_bucket(0), 0);
+        assert_eq!(day_bucket(86_399_999), 0);
+        assert_eq!(day_bucket(86_400_000), 1);
+        assert_eq!(day_bucket(172_800_001), 2);
+
+        assert_eq!(limit_to_lua_arg(None), -1);
+        assert_eq!(limit_to_lua_arg(Some(0)), 0);
+        assert_eq!(limit_to_lua_arg(Some(42)), 42);
+
+        assert_eq!(
+            parse_lease_reply("LEASED", 75),
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 75
+            })
+        );
+        assert_eq!(
+            parse_lease_reply("KEY_DISABLED", 0),
+            Ok(LeaseOutcome::KeyDisabled)
+        );
+        assert_eq!(
+            parse_lease_reply("COOLDOWN", 12_345),
+            Ok(LeaseOutcome::Cooldown { until_ms: 12_345 })
+        );
+        assert_eq!(
+            parse_lease_reply("RATE_LIMITED", 0),
+            Ok(LeaseOutcome::RateLimited)
+        );
+        assert_eq!(
+            parse_lease_reply("PREEMPTED_85PCT", 0),
+            Ok(LeaseOutcome::Preempted85Pct)
+        );
+        assert_eq!(
+            parse_lease_reply("CAP_UNSET", 0),
+            Ok(LeaseOutcome::CapUnset)
+        );
+        assert_eq!(
+            parse_lease_reply("BUDGET_EXCEEDED", 900),
+            Ok(LeaseOutcome::BudgetExceeded {
+                committed_micro_usd: 900
+            })
+        );
+        assert_eq!(
+            parse_lease_reply("UNKNOWN", 0),
+            Err(QuotaStoreError::ProtocolError)
+        );
+        assert_eq!(
+            parse_lease_reply("LEASED", -1),
+            Err(QuotaStoreError::ProtocolError)
+        );
+        assert_eq!(parse_lua_flag(0), Ok(false));
+        assert_eq!(parse_lua_flag(1), Ok(true));
+        assert_eq!(parse_lua_flag(2), Err(QuotaStoreError::ProtocolError));
+        assert_eq!(parse_lua_flag(-1), Err(QuotaStoreError::ProtocolError));
+
         let a = tenant(0xAA);
         let b = tenant(0xBB);
         let prefix_a = a.prefix();
@@ -2233,6 +2386,24 @@ mod tests {
         );
         assert_eq!(
             verify_keys_belong_to_prefix("", &[&key_a]),
+            Err(QuotaStoreError::CrossTenantKey)
+        );
+        let bad_start = "xairem:v1:{00000000000000000000000000000001}:";
+        assert_eq!(bad_start.len(), TENANT_PREFIX_LEN);
+        assert_eq!(
+            verify_keys_belong_to_prefix(bad_start, &[&format!("{bad_start}budget")]),
+            Err(QuotaStoreError::CrossTenantKey)
+        );
+        let bad_end = "kairem:v1:{00000000000000000000000000000001xx";
+        assert_eq!(bad_end.len(), TENANT_PREFIX_LEN);
+        assert_eq!(
+            verify_keys_belong_to_prefix(bad_end, &[&format!("{bad_end}budget")]),
+            Err(QuotaStoreError::CrossTenantKey)
+        );
+        let bad_hex = "kairem:v1:{0000000000000000000000000000000A}:";
+        assert_eq!(bad_hex.len(), TENANT_PREFIX_LEN);
+        assert_eq!(
+            verify_keys_belong_to_prefix(bad_hex, &[&format!("{bad_hex}budget")]),
             Err(QuotaStoreError::CrossTenantKey)
         );
         assert_eq!(
@@ -2280,38 +2451,172 @@ mod tests {
             Err(QuotaStoreError::InvalidKey(KeyError::EmptyResource))
         );
 
-        // Input validation boundaries.
+        // Input validation boundaries for validate_lease_request.
+        let mut exact_ttl = base_lease(1);
+        exact_ttl.now_ms = 0;
+        exact_ttl.lease_ttl_ms = MAX_LUA_SAFE_INT;
+        assert_eq!(validate_lease_request(&exact_ttl), Ok(()));
+        exact_ttl.lease_ttl_ms = MAX_LUA_SAFE_INT + 1;
+        assert_eq!(
+            validate_lease_request(&exact_ttl),
+            Err(QuotaStoreError::InvalidInput(
+                "lease_ttl_ms must be within 1..=MAX_LUA_SAFE_INT"
+            ))
+        );
         let mut bad_ttl = base_lease(1);
         bad_ttl.lease_ttl_ms = 0;
-        assert!(matches!(
+        assert_eq!(
             validate_lease_request(&bad_ttl),
-            Err(QuotaStoreError::InvalidInput(_))
-        ));
+            Err(QuotaStoreError::InvalidInput(
+                "lease_ttl_ms must be within 1..=MAX_LUA_SAFE_INT"
+            ))
+        );
+
         let mut bad_pct = base_lease(1);
         bad_pct.preemptive_pct = 0;
-        assert!(matches!(
+        assert_eq!(
             validate_lease_request(&bad_pct),
-            Err(QuotaStoreError::InvalidInput(_))
-        ));
+            Err(QuotaStoreError::InvalidInput(
+                "preemptive_pct must be within 1..=100"
+            ))
+        );
         bad_pct.preemptive_pct = 101;
-        assert!(matches!(
+        assert_eq!(
             validate_lease_request(&bad_pct),
-            Err(QuotaStoreError::InvalidInput(_))
-        ));
+            Err(QuotaStoreError::InvalidInput(
+                "preemptive_pct must be within 1..=100"
+            ))
+        );
 
-        let mut bad_lim = base_lease(1);
-        bad_lim.rpm_limit = Some(MAX_LUA_QUOTA_VALUE + 1);
-        assert!(matches!(
-            validate_lease_request(&bad_lim),
-            Err(QuotaStoreError::InvalidInput(_))
-        ));
+        let mut lease_bounds = base_lease(1);
+        lease_bounds.now_ms = MAX_LUA_SAFE_INT - 1;
+        lease_bounds.lease_ttl_ms = 1;
+        assert_eq!(validate_lease_request(&lease_bounds), Ok(()));
+        lease_bounds.now_ms = MAX_LUA_SAFE_INT;
+        assert_eq!(
+            validate_lease_request(&lease_bounds),
+            Err(QuotaStoreError::InvalidInput(
+                "now_ms + lease_ttl_ms exceeds Lua 5.1 exact integer range"
+            ))
+        );
+        lease_bounds.now_ms = MAX_LUA_SAFE_INT + 1;
+        assert_eq!(
+            validate_lease_request(&lease_bounds),
+            Err(QuotaStoreError::InvalidInput(
+                "numeric lease parameter exceeds Lua 5.1 exact integer range"
+            ))
+        );
 
+        let mut exact_est = base_lease(1);
+        exact_est.estimated_tokens = MAX_LUA_SAFE_INT;
+        assert_eq!(validate_lease_request(&exact_est), Ok(()));
+        exact_est.estimated_tokens = MAX_LUA_SAFE_INT + 1;
+        assert_eq!(
+            validate_lease_request(&exact_est),
+            Err(QuotaStoreError::InvalidInput(
+                "numeric lease parameter exceeds Lua 5.1 exact integer range"
+            ))
+        );
+
+        let mut exact_res = base_lease(1);
+        exact_res.reserve_micro_usd = MAX_LUA_SAFE_INT;
+        assert_eq!(validate_lease_request(&exact_res), Ok(()));
+        exact_res.reserve_micro_usd = MAX_LUA_SAFE_INT + 1;
+        assert_eq!(
+            validate_lease_request(&exact_res),
+            Err(QuotaStoreError::InvalidInput(
+                "numeric lease parameter exceeds Lua 5.1 exact integer range"
+            ))
+        );
+
+        let mut exact_cap = base_lease(1);
+        exact_cap.budget_cap_micro_usd = Some(MAX_LUA_SAFE_INT);
+        assert_eq!(validate_lease_request(&exact_cap), Ok(()));
+        exact_cap.budget_cap_micro_usd = Some(MAX_LUA_SAFE_INT + 1);
+        assert_eq!(
+            validate_lease_request(&exact_cap),
+            Err(QuotaStoreError::InvalidInput(
+                "numeric lease parameter exceeds Lua 5.1 exact integer range"
+            ))
+        );
+
+        let mut lim_req = base_lease(1);
+        lim_req.rpm_limit = Some(MAX_LUA_QUOTA_VALUE);
+        assert_eq!(validate_lease_request(&lim_req), Ok(()));
+        lim_req.rpm_limit = Some(MAX_LUA_QUOTA_VALUE + 1);
+        assert_eq!(
+            validate_lease_request(&lim_req),
+            Err(QuotaStoreError::InvalidInput(
+                "quota limit exceeds Lua 5.1 exact percentage range"
+            ))
+        );
+
+        // Input validation boundaries for validate_outcome_request.
         let mut bad_outcome = base_outcome(1, UpstreamOutcomeKind::Success);
         bad_outcome.failure_threshold = 0;
-        assert!(matches!(
+        assert_eq!(
             validate_outcome_request(&bad_outcome),
-            Err(QuotaStoreError::InvalidInput(_))
-        ));
+            Err(QuotaStoreError::InvalidInput(
+                "failure_threshold must be >= 1"
+            ))
+        );
+
+        let mut out_now = base_outcome(1, UpstreamOutcomeKind::Success);
+        out_now.now_ms = MAX_LUA_SAFE_INT;
+        out_now.cooldown_ms = 0;
+        assert_eq!(validate_outcome_request(&out_now), Ok(()));
+        out_now.cooldown_ms = 1;
+        assert_eq!(
+            validate_outcome_request(&out_now),
+            Err(QuotaStoreError::InvalidInput(
+                "now_ms + cooldown_ms exceeds Lua 5.1 exact integer range"
+            ))
+        );
+        out_now.now_ms = MAX_LUA_SAFE_INT + 1;
+        out_now.cooldown_ms = 0;
+        assert_eq!(
+            validate_outcome_request(&out_now),
+            Err(QuotaStoreError::InvalidInput(
+                "numeric outcome parameter exceeds Lua 5.1 exact integer range"
+            ))
+        );
+
+        let mut out_cool = base_outcome(1, UpstreamOutcomeKind::Success);
+        out_cool.now_ms = 0;
+        out_cool.cooldown_ms = MAX_LUA_SAFE_INT;
+        assert_eq!(validate_outcome_request(&out_cool), Ok(()));
+        out_cool.cooldown_ms = MAX_LUA_SAFE_INT + 1;
+        assert_eq!(
+            validate_outcome_request(&out_cool),
+            Err(QuotaStoreError::InvalidInput(
+                "numeric outcome parameter exceeds Lua 5.1 exact integer range"
+            ))
+        );
+
+        for field in 0..5 {
+            let mut req = base_outcome(1, UpstreamOutcomeKind::Success);
+            match field {
+                0 => req.reserved_micro_usd = MAX_LUA_SAFE_INT,
+                1 => req.actual_micro_usd = MAX_LUA_SAFE_INT,
+                2 => req.budget_cap_micro_usd = Some(MAX_LUA_SAFE_INT),
+                3 => req.estimated_tokens = MAX_LUA_SAFE_INT,
+                _ => req.actual_tokens = MAX_LUA_SAFE_INT,
+            }
+            assert_eq!(validate_outcome_request(&req), Ok(()));
+            match field {
+                0 => req.reserved_micro_usd = MAX_LUA_SAFE_INT + 1,
+                1 => req.actual_micro_usd = MAX_LUA_SAFE_INT + 1,
+                2 => req.budget_cap_micro_usd = Some(MAX_LUA_SAFE_INT + 1),
+                3 => req.estimated_tokens = MAX_LUA_SAFE_INT + 1,
+                _ => req.actual_tokens = MAX_LUA_SAFE_INT + 1,
+            }
+            assert_eq!(
+                validate_outcome_request(&req),
+                Err(QuotaStoreError::InvalidInput(
+                    "numeric outcome parameter exceeds Lua 5.1 exact integer range"
+                ))
+            );
+        }
     }
 
     #[test]
@@ -2324,7 +2629,32 @@ mod tests {
 
         let dbg = format!("{store:?}");
         assert!(dbg.contains("RedisQuotaStore"));
+        assert_eq!(store.deadline(), Duration::from_millis(250));
+        assert_eq!(
+            store.lease_script_sha1(),
+            sha1_hex(LEASE_AND_RESERVE_LUA.as_bytes())
+        );
+        assert_eq!(
+            store.outcome_script_sha1(),
+            sha1_hex(RECORD_OUTCOME_LUA.as_bytes())
+        );
+        assert_eq!(
+            store.release_script_sha1(),
+            sha1_hex(RELEASE_LEASE_LUA.as_bytes())
+        );
+        let script = LuaScript::new("return 1");
+        assert_eq!(script.sha1(), sha1_hex(b"return 1"));
+        let script_dbg = format!("{script:?}");
+        assert!(script_dbg.contains("LuaScript"));
+        assert!(script_dbg.contains(script.sha1()));
         assert_eq!(detector.scan_text("redis_quota_store_debug", &dbg), Ok(()));
+
+        let mem_store = InMemoryQuotaStore::new();
+        let mem_dbg = format!("{mem_store:?}");
+        assert!(mem_dbg.contains("InMemoryQuotaStore"));
+        assert!(mem_dbg.contains("unavailable: false"));
+        assert!(mem_dbg.contains("tenants: 0"));
+        assert!(mem_dbg.contains("tracked_keys: 0"));
 
         let errors = [
             QuotaStoreError::InvalidKey(KeyError::EmptyResource),
@@ -2337,8 +2667,12 @@ mod tests {
         ];
         let rendered: HashSet<String> = errors.iter().map(ToString::to_string).collect();
         assert_eq!(rendered.len(), errors.len());
+        let debug_rendered: HashSet<String> = errors.iter().map(|e| format!("{e:?}")).collect();
+        assert_eq!(debug_rendered.len(), errors.len());
         for err in errors {
-            assert_eq!(detector.scan_text("err_dbg", &format!("{err:?}")), Ok(()));
+            let err_dbg = format!("{err:?}");
+            assert!(!err_dbg.is_empty());
+            assert_eq!(detector.scan_text("err_dbg", &err_dbg), Ok(()));
             assert_eq!(detector.scan_text("err_disp", &format!("{err}")), Ok(()));
         }
     }
@@ -2373,10 +2707,9 @@ mod tests {
         );
 
         // 3. NOAUTH reply -> StoreUnavailable.
-        let (noauth_port, handle) =
-            spawn_mock_redis(1, |_| b"-NOAUTH Authentication required.\r\n");
+        let noauth_server = MockRedisServer::spawn(1, |_| b"-NOAUTH Authentication required.\r\n");
         let noauth_store = RedisQuotaStore::new(
-            client_for_tcp("127.0.0.1", noauth_port, None).unwrap(),
+            client_for_tcp("127.0.0.1", noauth_server.port(), None).unwrap(),
             Duration::from_secs(1),
         );
         assert_eq!(
@@ -2384,14 +2717,19 @@ mod tests {
             Err(QuotaStoreError::StoreUnavailable)
         );
         drop(noauth_store);
-        handle.join().unwrap();
+        assert_eq!(noauth_server.finish(), 1);
 
-        // 4. NOPERM reply -> PermissionDenied (I-03 ACL enforcement).
-        let (noperm_port, handle) = spawn_mock_redis(1, |_| {
-            b"-NOPERM this user has no permissions to access keys\r\n"
+        // 4. NOPERM reply -> PermissionDenied without retrying EVAL (I-03 ACL enforcement).
+        let noperm_server = MockRedisServer::spawn(1, |args| {
+            let cmd = args.first().map_or("", String::as_str);
+            if cmd.eq_ignore_ascii_case("EVAL") {
+                b"*2\r\n$6\r\nLEASED\r\n:0\r\n"
+            } else {
+                b"-NOPERM this user has no permissions to access keys\r\n"
+            }
         });
         let noperm_store = RedisQuotaStore::new(
-            client_for_tcp("127.0.0.1", noperm_port, None).unwrap(),
+            client_for_tcp("127.0.0.1", noperm_server.port(), None).unwrap(),
             Duration::from_secs(1),
         );
         assert_eq!(
@@ -2399,10 +2737,10 @@ mod tests {
             Err(QuotaStoreError::PermissionDenied)
         );
         drop(noperm_store);
-        handle.join().unwrap();
+        assert_eq!(noperm_server.finish(), 1);
 
         // 5. ERR_CROSS_TENANT_KEY reply (both bare code and Redis 7 `-ERR ERR_CROSS_TENANT_KEY`) -> CrossTenantKey.
-        let (cross_port, handle) = spawn_mock_redis(2, |args| {
+        let cross_server = MockRedisServer::spawn(2, |args| {
             let cmd = args.first().map_or("", String::as_str);
             if cmd.eq_ignore_ascii_case("EVALSHA") {
                 b"-ERR ERR_CROSS_TENANT_KEY\r\n"
@@ -2411,7 +2749,7 @@ mod tests {
             }
         });
         let cross_store = RedisQuotaStore::new(
-            client_for_tcp("127.0.0.1", cross_port, None).unwrap(),
+            client_for_tcp("127.0.0.1", cross_server.port(), None).unwrap(),
             Duration::from_secs(1),
         );
         assert_eq!(
@@ -2425,12 +2763,12 @@ mod tests {
             Err(QuotaStoreError::CrossTenantKey)
         );
         drop(cross_store);
-        handle.join().unwrap();
+        assert_eq!(cross_server.finish(), 2);
 
         // 6. ERR_DUPLICATE_LEASE reply -> DuplicateLease.
-        let (dup_port, handle) = spawn_mock_redis(1, |_| b"-ERR ERR_DUPLICATE_LEASE\r\n");
+        let dup_server = MockRedisServer::spawn(1, |_| b"-ERR ERR_DUPLICATE_LEASE\r\n");
         let dup_store = RedisQuotaStore::new(
-            client_for_tcp("127.0.0.1", dup_port, None).unwrap(),
+            client_for_tcp("127.0.0.1", dup_server.port(), None).unwrap(),
             Duration::from_secs(1),
         );
         assert_eq!(
@@ -2438,10 +2776,10 @@ mod tests {
             Err(QuotaStoreError::DuplicateLease)
         );
         drop(dup_store);
-        handle.join().unwrap();
+        assert_eq!(dup_server.finish(), 1);
 
         // 7. Valid EVALSHA (including NOSCRIPT -> EVAL reload), release_lease & HMGET replies parse cleanly.
-        let (ok_port, handle) = spawn_mock_redis(4, |args| {
+        let ok_server = MockRedisServer::spawn(4, |args| {
             let cmd = args.first().map_or("", String::as_str);
             if cmd.eq_ignore_ascii_case("HMGET") {
                 b"*2\r\n$3\r\n125\r\n$3\r\n375\r\n"
@@ -2456,7 +2794,7 @@ mod tests {
             }
         });
         let ok_store = RedisQuotaStore::new(
-            client_for_tcp("127.0.0.1", ok_port, None).unwrap(),
+            client_for_tcp("127.0.0.1", ok_server.port(), None).unwrap(),
             Duration::from_secs(1),
         );
         assert_eq!(
@@ -2501,7 +2839,7 @@ mod tests {
             })
         );
         drop(ok_store);
-        handle.join().unwrap();
+        assert_eq!(ok_server.finish(), 4);
     }
 
     #[tokio::test]
@@ -3070,5 +3408,252 @@ mod tests {
                 reserved_micro_usd: 500,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn release_lease_uses_recorded_virtual_clock_and_real_clock_is_nonzero() {
+        assert!(current_unix_ms() > 1_000_000_000_000);
+
+        let store = InMemoryQuotaStore::new();
+        let mut req = base_lease(70);
+        req.lease_id = "vclock-rel".to_owned();
+        req.now_ms = 1_000;
+        assert_eq!(
+            store.lease_and_reserve(&req).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+        assert_eq!(
+            store
+                .release_lease(&ReleaseRequest {
+                    tenant: tenant(70),
+                    provider_id: "openai".to_owned(),
+                    key_id: "key-1".to_owned(),
+                    lease_id: "vclock-rel".to_owned(),
+                })
+                .await,
+            Ok(ReleaseResult {
+                released_micro_usd: 0,
+                released_probe: false,
+                already_settled: false,
+            })
+        );
+
+        // Reuse succeeds at exact virtual-clock TTL expiry (proving record_tenant_now was used).
+        req.now_ms = 1_000 + SETTLED_MARKER_TTL_SECS * 1_000;
+        assert_eq!(
+            store.lease_and_reserve(&req).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_settled_pruning_probe_reaping_and_zero_entry_hygiene() {
+        // 1. Bounded settled-marker pruning (MAX_REAP_PER_CALL per trigger) + exact claim_settled boundary.
+        let store = InMemoryQuotaStore::new();
+        let t0 = 1_700_000_000_000_u64;
+        let t_exp = t0 + SETTLED_MARKER_TTL_SECS * 1_000;
+        let tenant_p = tenant(71);
+
+        for idx in 0..(MAX_REAP_PER_CALL + 8) {
+            let mut out = base_outcome(71, UpstreamOutcomeKind::Success);
+            out.lease_id = format!("settled-batch-{idx:02}");
+            out.now_ms = t0;
+            assert!(!store.record_outcome(&out).await.unwrap().already_settled);
+        }
+        // Seed one target settled at t0 + 1 (behind the 40 entries in settled_lease_exp) and one newer at t0 + 100.
+        let mut boundary_out = base_outcome(71, UpstreamOutcomeKind::Success);
+        boundary_out.lease_id = "settled-boundary".to_owned();
+        boundary_out.now_ms = t0 + 1;
+        assert!(
+            !store
+                .record_outcome(&boundary_out)
+                .await
+                .unwrap()
+                .already_settled
+        );
+        let mut newer_out = base_outcome(71, UpstreamOutcomeKind::Success);
+        newer_out.lease_id = "settled-newer".to_owned();
+        newer_out.now_ms = t0 + 100;
+        assert!(
+            !store
+                .record_outcome(&newer_out)
+                .await
+                .unwrap()
+                .already_settled
+        );
+
+        let mut probe_trigger = base_lease(71);
+        probe_trigger.rpm_limit = None;
+        probe_trigger.tpm_limit = None;
+        probe_trigger.rpd_limit = None;
+        probe_trigger.now_ms = t_exp - 1;
+        probe_trigger.lease_id = "before-exp".to_owned();
+        assert!(store.lease_and_reserve(&probe_trigger).await.is_ok());
+        {
+            let guard = store.state.lock().unwrap();
+            assert_eq!(
+                guard.settled_leases[&tenant_p].len(),
+                MAX_REAP_PER_CALL + 10
+            );
+            assert_eq!(
+                guard.settled_lease_exp[&tenant_p].len(),
+                MAX_REAP_PER_CALL + 10
+            );
+        }
+
+        // At exact t_exp, first call prunes exactly MAX_REAP_PER_CALL (32) markers, leaving 10.
+        probe_trigger.now_ms = t_exp;
+        probe_trigger.lease_id = "prune-1".to_owned();
+        assert!(store.lease_and_reserve(&probe_trigger).await.is_ok());
+        {
+            let guard = store.state.lock().unwrap();
+            assert_eq!(guard.settled_leases[&tenant_p].len(), 10);
+            assert_eq!(guard.settled_lease_exp[&tenant_p].len(), 10);
+        }
+
+        // Re-claiming `settled-boundary` at its exact expiry while 8 older expired entries sit ahead
+        // exercises `claim_settled`'s `exp_ms > now_ms` boundary directly.
+        let mut reclaim = base_outcome(71, UpstreamOutcomeKind::Success);
+        reclaim.lease_id = "settled-boundary".to_owned();
+        reclaim.now_ms = t_exp + 1;
+        // First seed 32 more expired markers at t0 - 1 so `settled-boundary` isn't pruned before lookup.
+        for idx in 0..MAX_REAP_PER_CALL {
+            let mut pad = base_outcome(71, UpstreamOutcomeKind::Success);
+            pad.lease_id = format!("pad-{idx:02}");
+            pad.now_ms = t0 - 1;
+            assert!(!store.record_outcome(&pad).await.unwrap().already_settled);
+        }
+        assert!(
+            !store
+                .record_outcome(&reclaim)
+                .await
+                .unwrap()
+                .already_settled
+        );
+
+        // Drain remaining expired entries; `settled-newer` (exp = t_exp + 100) survives.
+        probe_trigger.now_ms = t_exp + 1;
+        probe_trigger.lease_id = "prune-2".to_owned();
+        assert!(store.lease_and_reserve(&probe_trigger).await.is_ok());
+        {
+            let guard = store.state.lock().unwrap();
+            assert_eq!(guard.settled_leases[&tenant_p].len(), 2);
+            assert_eq!(guard.settled_lease_exp[&tenant_p].len(), 2);
+        }
+
+        // 2. Bounded half-open probe reaping: 36 expired probes -> 1st call reaps exactly MAX_REAP_PER_CALL (32).
+        let probe_store = InMemoryQuotaStore::new();
+        let mut trip = base_outcome(72, UpstreamOutcomeKind::TransientError);
+        trip.lease_id = "probe-trip".to_owned();
+        trip.now_ms = t0;
+        trip.failure_threshold = 1;
+        trip.cooldown_ms = 1_000;
+        assert!(
+            probe_store
+                .record_outcome(&trip)
+                .await
+                .unwrap()
+                .breaker_opened
+        );
+
+        let mut p_req = base_lease(72);
+        p_req.now_ms = t0 + 1_000;
+        p_req.lease_ttl_ms = 500;
+        p_req.rpm_limit = None;
+        p_req.tpm_limit = None;
+        p_req.rpd_limit = None;
+        p_req.half_open_probes = 40;
+        for idx in 0..(MAX_REAP_PER_CALL + 4) {
+            p_req.lease_id = format!("ho-probe-{idx:02}");
+            assert!(probe_store.lease_and_reserve(&p_req).await.is_ok());
+        }
+        p_req.now_ms = t0 + 1_500;
+        p_req.lease_id = "ho-reap-trigger".to_owned();
+        assert!(probe_store.lease_and_reserve(&p_req).await.is_ok());
+        {
+            let scope: KeyScope = (tenant(72), "openai".to_owned(), "key-1".to_owned());
+            let guard = probe_store.state.lock().unwrap();
+            // 36 - 32 reaped + 1 new = 5 active probes (would be 4 if `<` mutated to `<=`).
+            assert_eq!(guard.probe_leases[&scope].len(), 5);
+        }
+
+        // 3. Zero-entry hygiene: free / zero-amount operations do not insert spurious map entries.
+        let clean = InMemoryQuotaStore::new();
+        let mut free_zero = base_lease(73);
+        free_zero.estimated_tokens = 0;
+        assert_eq!(
+            clean.lease_and_reserve(&free_zero).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+        let mut paid_zero = base_lease(73);
+        paid_zero.is_paid = true;
+        paid_zero.budget_cap_micro_usd = Some(1_000);
+        paid_zero.reserve_micro_usd = 0;
+        paid_zero.estimated_tokens = 0;
+        assert_eq!(
+            clean.lease_and_reserve(&paid_zero).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+        let mut out_zero = base_outcome(73, UpstreamOutcomeKind::Success);
+        out_zero.actual_micro_usd = 0;
+        out_zero.estimated_tokens = 50;
+        out_zero.actual_tokens = 50;
+        assert!(clean.record_outcome(&out_zero).await.is_ok());
+        assert!(
+            clean
+                .release_lease(&ReleaseRequest {
+                    tenant: tenant(73),
+                    provider_id: "openai".to_owned(),
+                    key_id: "key-1".to_owned(),
+                    lease_id: "zero-rel".to_owned(),
+                })
+                .await
+                .is_ok()
+        );
+        {
+            let guard = clean.state.lock().unwrap();
+            assert!(guard.budgets.is_empty());
+            assert!(guard.budget_leases.is_empty());
+            assert!(guard.tpm.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_error_half_open_cooldown_boundary_reopens_only_after_expiry() {
+        let store = InMemoryQuotaStore::new();
+        let t0 = 1_700_000_000_000_u64;
+
+        let mut trip = base_outcome(74, UpstreamOutcomeKind::TransientError);
+        trip.lease_id = "cb-b-trip".to_owned();
+        trip.now_ms = t0;
+        trip.failure_threshold = 1;
+        trip.cooldown_ms = 10_000;
+        assert!(store.record_outcome(&trip).await.unwrap().breaker_opened);
+
+        // Before cooldown expires (prev_cooldown > now_ms), a late non-probe transient error with high
+        // failure_threshold does NOT treat the key as half-open or re-open the breaker.
+        let mut mid = base_outcome(74, UpstreamOutcomeKind::TransientError);
+        mid.lease_id = "cb-b-mid".to_owned();
+        mid.now_ms = t0 + 5_000;
+        mid.failure_threshold = 100;
+        mid.cooldown_ms = 10_000;
+        assert!(!store.record_outcome(&mid).await.unwrap().breaker_opened);
+
+        // At exact cooldown expiry (prev_cooldown <= now_ms), even without a probe lease (`removed_probe == false`),
+        // a transient error treats the key as half-open and immediately re-opens the breaker.
+        let mut after = base_outcome(74, UpstreamOutcomeKind::TransientError);
+        after.lease_id = "cb-b-after".to_owned();
+        after.now_ms = t0 + 10_000;
+        after.failure_threshold = 100;
+        after.cooldown_ms = 10_000;
+        assert!(store.record_outcome(&after).await.unwrap().breaker_opened);
     }
 }
