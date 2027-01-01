@@ -13,7 +13,7 @@ use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{Response, StatusCode};
 use kairem_ir::Dialect;
 use kairem_ir::tunnel::{
-    LocalModelSpec, MAX_ERROR_MESSAGE_LEN, MAX_TUNNEL_FRAME_BYTES, TunnelFrame,
+    LocalModelSpec, MAX_ERROR_MESSAGE_LEN, MAX_TUNNEL_FRAME_BYTES, TunnelFrame, TunnelFrameError,
 };
 use kairem_router::{PrefixAffinityKey, affinity_score, prefix_fingerprint};
 use kairem_security::Uuid;
@@ -37,6 +37,7 @@ use crate::abort::{AbortHandle, AbortSignal, abort_channel};
 use crate::pipeline::{GatewayRoute, ProtocolError, StreamTranslator, translate_request};
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
+const EXPIRY_CHECK_CAP_MS: u64 = 50;
 const OUTBOUND_DATA_QUEUE_CAPACITY: usize = 64;
 const PRIORITY_CONTROL_QUEUE_CAPACITY: usize = 256;
 const INBOUND_STREAM_QUEUE_CAPACITY: usize = 256;
@@ -55,6 +56,7 @@ pub enum TunnelHubError {
     NodeDisconnected,
     StreamFailed { status: u16, message: String },
     Protocol(ProtocolError),
+    PayloadTooLarge,
     BackpressureFull,
     Io,
 }
@@ -73,6 +75,7 @@ impl fmt::Debug for TunnelHubError {
                 .field("message", &"[redacted]")
                 .finish(),
             Self::Protocol(err) => f.debug_tuple("Protocol").field(err).finish(),
+            Self::PayloadTooLarge => f.write_str("PayloadTooLarge"),
             Self::BackpressureFull => f.write_str("BackpressureFull"),
             Self::Io => f.write_str("Io"),
         }
@@ -91,6 +94,7 @@ impl fmt::Display for TunnelHubError {
                 write!(f, "local node stream failed with status {status}")
             }
             Self::Protocol(err) => err.fmt(f),
+            Self::PayloadTooLarge => f.write_str("tunnel frame payload exceeds maximum wire size"),
             Self::BackpressureFull => f.write_str("local node tunnel backpressure queue is full"),
             Self::Io => f.write_str("tunnel transport I/O error"),
         }
@@ -188,6 +192,7 @@ struct NodeSession {
     node_id: Uuid,
     tenant_id: Uuid,
     scope: NodeScope,
+    expires_at_ms: u64,
     models: RwLock<Vec<LocalModelSpec>>,
     active_streams: Mutex<HashMap<String, ActiveStreamEntry>>,
     priority_tx: mpsc::Sender<PriorityFrame>,
@@ -199,6 +204,10 @@ struct NodeSession {
 }
 
 impl NodeSession {
+    const fn is_expired(&self, now_ms: u64) -> bool {
+        now_ms >= self.expires_at_ms
+    }
+
     fn models_snapshot(&self) -> Vec<LocalModelSpec> {
         match self.models.read() {
             Ok(guard) => guard.clone(),
@@ -412,6 +421,7 @@ pub struct NodeTunnelHub {
     sessions: Arc<RwLock<HashMap<Uuid, Arc<NodeSession>>>>,
     affinity_key: PrefixAffinityKey,
     heartbeat_interval_ms: u64,
+    idle_timeout_ms: Option<u64>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     next_generation: Arc<AtomicU64>,
     next_request_id: Arc<AtomicU64>,
@@ -423,6 +433,7 @@ impl fmt::Debug for NodeTunnelHub {
         f.debug_struct("NodeTunnelHub")
             .field("active_sessions", &active_sessions)
             .field("heartbeat_interval_ms", &self.heartbeat_interval_ms)
+            .field("idle_timeout_ms", &self.effective_idle_timeout_ms())
             .field("affinity_key", &self.affinity_key)
             .finish()
     }
@@ -437,13 +448,15 @@ impl NodeTunnelHub {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             affinity_key,
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            idle_timeout_ms: None,
             clock: Arc::new(default_clock_ms),
             next_generation: Arc::new(AtomicU64::new(0)),
             next_request_id: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    /// Overrides the wall clock used during node handshake token validity checks.
+    /// Overrides the wall clock used during node handshake token validity checks and
+    /// active-session expiry enforcement.
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.clock = clock;
@@ -455,6 +468,21 @@ impl NodeTunnelHub {
     pub fn with_heartbeat_interval_ms(mut self, interval_ms: u64) -> Self {
         self.heartbeat_interval_ms = interval_ms.max(1);
         self
+    }
+
+    /// Overrides the inbound idle liveness timeout in milliseconds (clamped to `>= 1`).
+    ///
+    /// When unset, defaults to `heartbeat_interval_ms.saturating_mul(3).max(1)`.
+    #[must_use]
+    pub fn with_idle_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.idle_timeout_ms = Some(timeout_ms.max(1));
+        self
+    }
+
+    fn effective_idle_timeout_ms(&self) -> u64 {
+        self.idle_timeout_ms
+            .unwrap_or_else(|| self.heartbeat_interval_ms.saturating_mul(3))
+            .max(1)
     }
 
     /// Accepts an incoming mTLS stream, upgrades to WebSocket after verifying client certificate
@@ -542,6 +570,7 @@ impl NodeTunnelHub {
             node_id: identity.node_id(),
             tenant_id: identity.tenant_id(),
             scope: identity.scope().clone(),
+            expires_at_ms: identity.expires_at_ms(),
             models: RwLock::new(Vec::new()),
             active_streams: Mutex::new(HashMap::new()),
             priority_tx,
@@ -562,17 +591,24 @@ impl NodeTunnelHub {
                 .read()
                 .map(|guard| guard.is_revoked(identity.node_id()))
                 .unwrap_or(true);
-            if revoked_in_race {
+            let expired_in_race = session.is_expired((self.clock)());
+            if revoked_in_race || expired_in_race {
                 drop(sessions_guard);
                 let mut ws = ws_stream;
-                let revoke = TunnelFrame::Revoke {
-                    reason: String::from("revoked"),
+                let reason = if revoked_in_race {
+                    String::from("revoked")
+                } else {
+                    String::from("credential expired")
                 };
-                if let Ok(encoded) = revoke.encode_bytes() {
-                    let _ = ws.send(Message::Binary(encoded.into())).await;
-                }
-                let _ = ws.send(Message::Close(None)).await;
-                let _ = ws.flush().await;
+                let revoke = TunnelFrame::Revoke { reason };
+                let _ = tokio::time::timeout(Duration::from_millis(REVOKE_CLOSE_WAIT_MS), async {
+                    if let Ok(encoded) = revoke.encode_bytes() {
+                        let _ = ws.send(Message::Binary(encoded.into())).await;
+                    }
+                    let _ = ws.send(Message::Close(None)).await;
+                    let _ = ws.flush().await;
+                })
+                .await;
                 return Err(TunnelHubError::Unauthorized);
             }
             sessions_guard.insert(identity.node_id(), Arc::clone(&session))
@@ -584,6 +620,8 @@ impl NodeTunnelHub {
 
         let sessions_ref = Arc::clone(&self.sessions);
         let heartbeat_interval_ms = self.heartbeat_interval_ms;
+        let idle_timeout_ms = self.effective_idle_timeout_ms();
+        let clock_ref = Arc::clone(&self.clock);
         tokio::spawn(run_session_pump(
             ws_stream,
             session,
@@ -592,6 +630,8 @@ impl NodeTunnelHub {
             data_rx,
             shutdown_rx,
             heartbeat_interval_ms,
+            idle_timeout_ms,
+            clock_ref,
         ));
 
         Ok(identity)
@@ -632,10 +672,13 @@ impl NodeTunnelHub {
         let Ok(guard) = self.sessions.read() else {
             return Vec::new();
         };
+        let now_ms = (self.clock)();
         let mut nodes: Vec<(Uuid, Vec<LocalModelSpec>)> = guard
             .values()
             .filter(|session| {
-                session.tenant_id == tenant_id && !session.closed.load(Ordering::Acquire)
+                session.tenant_id == tenant_id
+                    && !session.closed.load(Ordering::Acquire)
+                    && !session.is_expired(now_ms)
             })
             .map(|session| (session.node_id, session.models_snapshot()))
             .collect();
@@ -687,7 +730,10 @@ impl NodeTunnelHub {
             target_dialect,
             payload: outbound_payload,
         };
-        let encoded_open = open_frame.encode_bytes().map_err(|_| TunnelHubError::Io)?;
+        let encoded_open = open_frame.encode_bytes().map_err(|err| match err {
+            TunnelFrameError::FrameTooLarge { .. } => TunnelHubError::PayloadTooLarge,
+            _ => TunnelHubError::Io,
+        })?;
 
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<Vec<u8>>(INBOUND_STREAM_QUEUE_CAPACITY);
         let (terminal_tx, terminal_rx) = oneshot::channel::<NodeTerminalEvent>();
@@ -710,6 +756,10 @@ impl NodeTunnelHub {
                 local_abort,
                 cancel_guard,
             });
+        }
+
+        if session.is_expired((self.clock)()) {
+            return Err(TunnelHubError::NodeDisconnected);
         }
 
         session.insert_active_stream(
@@ -902,11 +952,14 @@ impl NodeTunnelHub {
             .sessions
             .read()
             .map_err(|_| TunnelHubError::NodeDisconnected)?;
+        let now_ms = (self.clock)();
 
         let mut candidates: Vec<(Arc<NodeSession>, LocalModelSpec)> = guard
             .values()
             .filter(|session| {
-                session.tenant_id == tenant_id && !session.closed.load(Ordering::Acquire)
+                session.tenant_id == tenant_id
+                    && !session.closed.load(Ordering::Acquire)
+                    && !session.is_expired(now_ms)
             })
             .filter_map(|session| {
                 session
@@ -939,6 +992,7 @@ impl NodeTunnelHub {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session_pump<S>(
     ws_stream: tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<S>>,
     session: Arc<NodeSession>,
@@ -947,6 +1001,8 @@ async fn run_session_pump<S>(
     mut data_rx: mpsc::Receiver<Vec<u8>>,
     shutdown_rx: watch::Receiver<ShutdownSignal>,
     heartbeat_interval_ms: u64,
+    idle_timeout_ms: u64,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -955,15 +1011,43 @@ async fn run_session_pump<S>(
     let mut writer_shutdown = shutdown_rx;
 
     let reader_session = Arc::clone(&session);
+    let reader_clock = Arc::clone(&clock);
+    let idle_timeout = Duration::from_millis(idle_timeout_ms.max(1));
     let reader_task = async move {
+        let mut inactivity_deadline = tokio::time::Instant::now() + idle_timeout;
         loop {
             if reader_shutdown.borrow_and_update().is_stopped() {
                 break;
             }
+            let now_ms = reader_clock();
+            if reader_session.is_expired(now_ms) {
+                reader_session.trigger_revoke("credential expired");
+                break;
+            }
+            let remaining_ms = reader_session.expires_at_ms.saturating_sub(now_ms);
+            let expiry_check_ms = remaining_ms
+                .min(heartbeat_interval_ms.max(1))
+                .clamp(1, EXPIRY_CHECK_CAP_MS);
+            let inactivity_sleep = tokio::time::sleep_until(inactivity_deadline);
+            let expiry_sleep = tokio::time::sleep(Duration::from_millis(expiry_check_ms));
+            tokio::pin!(inactivity_sleep);
+            tokio::pin!(expiry_sleep);
+
             let next_msg = tokio::select! {
                 biased;
                 res = reader_shutdown.changed() => {
                     if res.is_err() || reader_shutdown.borrow_and_update().is_stopped() {
+                        break;
+                    }
+                    continue;
+                }
+                () = &mut inactivity_sleep => {
+                    reader_session.trigger_close_only();
+                    break;
+                }
+                () = &mut expiry_sleep => {
+                    if reader_session.is_expired(reader_clock()) {
+                        reader_session.trigger_revoke("credential expired");
                         break;
                     }
                     continue;
@@ -975,9 +1059,15 @@ async fn run_session_pump<S>(
                 break;
             };
 
+            if reader_session.is_expired(reader_clock()) {
+                reader_session.trigger_revoke("credential expired");
+                break;
+            }
+
             match msg_res {
                 Ok(Message::Binary(bytes)) => match TunnelFrame::decode_bytes(bytes.as_slice()) {
                     Ok(frame) => {
+                        inactivity_deadline = tokio::time::Instant::now() + idle_timeout;
                         if !handle_inbound_frame(&reader_session, frame, heartbeat_interval_ms) {
                             break;
                         }
@@ -988,6 +1078,7 @@ async fn run_session_pump<S>(
                     }
                 },
                 Ok(Message::Ping(payload)) => {
+                    inactivity_deadline = tokio::time::Instant::now() + idle_timeout;
                     if !reader_session
                         .try_send_priority(PriorityFrame::Pong(payload.as_slice().to_vec()))
                     {
@@ -995,7 +1086,9 @@ async fn run_session_pump<S>(
                         break;
                     }
                 }
-                Ok(Message::Pong(_)) => {}
+                Ok(Message::Pong(_)) => {
+                    inactivity_deadline = tokio::time::Instant::now() + idle_timeout;
+                }
                 Ok(Message::Close(_)) => break,
                 Ok(Message::Text(_)) | Ok(Message::Frame(_)) => {
                     reader_session.trigger_close_only();
@@ -1008,27 +1101,26 @@ async fn run_session_pump<S>(
     };
 
     let writer_session = Arc::clone(&session);
+    let writer_clock = clock;
     let writer_task = async move {
+        let mut heartbeat_seq: u64 = 0;
+        let mut heartbeat_interval =
+            tokio::time::interval(Duration::from_millis(heartbeat_interval_ms.max(1)));
+        heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick so the first heartbeat fires after one full interval.
+        heartbeat_interval.tick().await;
+
         loop {
             let current_shutdown = writer_shutdown.borrow_and_update().clone();
-            match current_shutdown {
-                ShutdownSignal::Revoke(bytes) => {
-                    let _ = ws_sink.send(Message::Binary(bytes.into())).await;
-                    let _ = ws_sink.send(Message::Close(None)).await;
-                    let _ = ws_sink.flush().await;
-                    break;
-                }
-                ShutdownSignal::CloseOnly => {
-                    let _ = ws_sink.send(Message::Close(None)).await;
-                    let _ = ws_sink.flush().await;
-                    break;
-                }
-                ShutdownSignal::Running => {}
+            if current_shutdown.is_stopped() {
+                flush_shutdown_signal(&mut ws_sink, current_shutdown).await;
+                break;
             }
 
             enum Outbound {
                 Shutdown(ShutdownSignal),
                 Priority(PriorityFrame),
+                Heartbeat,
                 Data(Vec<u8>),
             }
 
@@ -1041,35 +1133,69 @@ async fn run_session_pump<S>(
                     }
                 }
                 Some(prio) = priority_rx.recv() => Outbound::Priority(prio),
+                _ = heartbeat_interval.tick() => Outbound::Heartbeat,
                 Some(bytes) = data_rx.recv() => Outbound::Data(bytes),
                 else => Outbound::Shutdown(ShutdownSignal::CloseOnly),
             };
 
             match next {
-                Outbound::Shutdown(ShutdownSignal::Revoke(bytes)) => {
-                    let _ = ws_sink.send(Message::Binary(bytes.into())).await;
-                    let _ = ws_sink.send(Message::Close(None)).await;
-                    let _ = ws_sink.flush().await;
-                    break;
-                }
-                Outbound::Shutdown(ShutdownSignal::CloseOnly) => {
-                    let _ = ws_sink.send(Message::Close(None)).await;
-                    let _ = ws_sink.flush().await;
-                    break;
-                }
                 Outbound::Shutdown(ShutdownSignal::Running) => {}
+                Outbound::Shutdown(signal) => {
+                    flush_shutdown_signal(&mut ws_sink, signal).await;
+                    break;
+                }
                 Outbound::Priority(PriorityFrame::Encoded(bytes)) => {
-                    if ws_sink.send(Message::Binary(bytes.into())).await.is_err() {
+                    if !send_or_shutdown(
+                        &mut ws_sink,
+                        &mut writer_shutdown,
+                        Message::Binary(bytes.into()),
+                    )
+                    .await
+                    {
                         break;
                     }
                 }
                 Outbound::Priority(PriorityFrame::Pong(payload)) => {
-                    if ws_sink.send(Message::Pong(payload.into())).await.is_err() {
+                    if !send_or_shutdown(
+                        &mut ws_sink,
+                        &mut writer_shutdown,
+                        Message::Pong(payload.into()),
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                Outbound::Heartbeat => {
+                    let now_ms = writer_clock();
+                    if writer_session.is_expired(now_ms) {
+                        writer_session.trigger_revoke("credential expired");
+                        continue;
+                    }
+                    heartbeat_seq = heartbeat_seq.wrapping_add(1);
+                    let hb = TunnelFrame::Heartbeat {
+                        seq: heartbeat_seq,
+                        timestamp_ms: now_ms,
+                    };
+                    if let Ok(encoded) = hb.encode_bytes()
+                        && !send_or_shutdown(
+                            &mut ws_sink,
+                            &mut writer_shutdown,
+                            Message::Binary(encoded.into()),
+                        )
+                        .await
+                    {
                         break;
                     }
                 }
                 Outbound::Data(bytes) => {
-                    if ws_sink.send(Message::Binary(bytes.into())).await.is_err() {
+                    if !send_or_shutdown(
+                        &mut ws_sink,
+                        &mut writer_shutdown,
+                        Message::Binary(bytes.into()),
+                    )
+                    .await
+                    {
                         break;
                     }
                 }
@@ -1090,6 +1216,42 @@ async fn run_session_pump<S>(
     }
     session.pump_exited.store(true, Ordering::Release);
     session.closed_notify.notify_waiters();
+}
+
+async fn flush_shutdown_signal<W>(ws_sink: &mut W, signal: ShutdownSignal)
+where
+    W: futures_util::Sink<Message> + Unpin,
+{
+    let _ = tokio::time::timeout(Duration::from_millis(REVOKE_CLOSE_WAIT_MS), async {
+        if let ShutdownSignal::Revoke(bytes) = signal {
+            let _ = ws_sink.send(Message::Binary(bytes.into())).await;
+        }
+        let _ = ws_sink.send(Message::Close(None)).await;
+        let _ = ws_sink.flush().await;
+    })
+    .await;
+}
+
+async fn send_or_shutdown<W>(
+    ws_sink: &mut W,
+    writer_shutdown: &mut watch::Receiver<ShutdownSignal>,
+    msg: Message,
+) -> bool
+where
+    W: futures_util::Sink<Message> + Unpin,
+{
+    tokio::select! {
+        biased;
+        res = writer_shutdown.changed() => {
+            let signal = match res {
+                Ok(()) => writer_shutdown.borrow_and_update().clone(),
+                Err(_) => ShutdownSignal::CloseOnly,
+            };
+            flush_shutdown_signal(ws_sink, signal).await;
+            false
+        }
+        res = ws_sink.send(msg) => res.is_ok(),
+    }
 }
 
 /// Processes a validated inbound frame from the node. Returns `false` if the session must close.
@@ -1126,6 +1288,7 @@ fn handle_inbound_frame(
             }
             true
         }
+        TunnelFrame::HeartbeatAck { seq: _ } => true,
         TunnelFrame::StreamChunk { request_id, chunk } => {
             match session.route_chunk(&request_id, chunk) {
                 ChunkRoute::Delivered | ChunkRoute::Missing => true,
@@ -1168,7 +1331,6 @@ fn handle_inbound_frame(
             true
         }
         TunnelFrame::Ack { .. }
-        | TunnelFrame::HeartbeatAck { .. }
         | TunnelFrame::StreamOpen { .. }
         | TunnelFrame::StreamCancel { .. }
         | TunnelFrame::Revoke { .. } => {

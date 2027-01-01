@@ -293,6 +293,7 @@ pub struct VerifiedNodeIdentity {
     tenant_id: Uuid,
     node_id: Uuid,
     scope: NodeScope,
+    expires_at_ms: u64,
 }
 
 impl VerifiedNodeIdentity {
@@ -309,6 +310,11 @@ impl VerifiedNodeIdentity {
     #[must_use]
     pub fn scope(&self) -> &NodeScope {
         &self.scope
+    }
+
+    #[must_use]
+    pub const fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
     }
 }
 
@@ -437,6 +443,7 @@ impl NodeAuthenticator {
             tenant_id: record.tenant_id,
             node_id: record.node_id,
             scope: record.scope.clone(),
+            expires_at_ms: record.expires_at_ms,
         })
     }
 
@@ -918,6 +925,7 @@ mod tests {
         )
         .unwrap();
 
+        let rec_a_expires_at_ms = rec_a.expires_at_ms();
         auth.register(rec_a.clone()).unwrap();
         auth.register(rec_b).unwrap();
         auth.register(rec_empty_digest).unwrap();
@@ -1004,11 +1012,13 @@ mod tests {
         assert_eq!(id_start.tenant_id(), tenant_a);
         assert_eq!(id_start.node_id(), node_a);
         assert_eq!(id_start.scope(), &scope_a);
+        assert_eq!(id_start.expires_at_ms(), rec_a_expires_at_ms);
 
         let id_end = auth
             .verify_handshake(token_a, &fp_a, 19_999)
             .expect("expires_at_ms - 1 must succeed");
         assert_eq!(id_end, id_start);
+        assert_eq!(id_end.expires_at_ms(), rec_a_expires_at_ms);
 
         // Revocation lifecycle and isolation.
         assert!(!auth.is_revoked(uuid(404)));
