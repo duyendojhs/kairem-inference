@@ -33,7 +33,7 @@ impl fmt::Display for KeyError {
 impl std::error::Error for KeyError {}
 
 /// Construct only after authenticating the tenant at the gateway.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TenantNamespace(u128);
 
 impl TenantNamespace {
@@ -45,15 +45,45 @@ impl TenantNamespace {
         Ok(Self(raw))
     }
 
+    /// Canonical tenant key prefix sharing a single Redis Cluster hash slot.
+    #[must_use]
+    pub fn prefix(&self) -> String {
+        format!("kairem:v1:{{{:032x}}}:", self.0)
+    }
+
     pub fn key(&self, resource: &str) -> Result<String, KeyError> {
         validate_resource(resource)?;
         // A single tenant's Lua keys must share one Redis Cluster hash slot.
-        Ok(format!("kairem:v1:{{{:032x}}}:{resource}", self.0))
+        Ok(format!("{}{resource}", self.prefix()))
     }
 }
 
+fn is_allowed_segment_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+}
+
 fn is_allowed_resource_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':')
+    is_allowed_segment_byte(byte) || byte == b':'
+}
+
+/// Validates a single Redis key segment (such as `provider_id` or `key_id`).
+///
+/// Disallows `:`, glob metacharacters (`*`, `?`, `[`, `]`), whitespace, and control bytes
+/// to prevent key-structure or ACL-pattern injection in Lua scripts.
+pub fn validate_segment(segment: &str) -> Result<(), KeyError> {
+    if segment.is_empty() {
+        return Err(KeyError::EmptyResource);
+    }
+    if segment.len() > MAX_RESOURCE_LEN {
+        return Err(KeyError::ResourceTooLong);
+    }
+    if segment.contains(':') {
+        return Err(KeyError::InvalidResourceDelimiter);
+    }
+    if !segment.bytes().all(is_allowed_segment_byte) {
+        return Err(KeyError::InvalidResourceCharacter);
+    }
+    Ok(())
 }
 
 fn validate_resource(resource: &str) -> Result<(), KeyError> {
@@ -112,7 +142,20 @@ pub fn client_for_tcp(
     port: u16,
     password: Option<&RedisPassword>,
 ) -> RedisResult<Client> {
+    client_for_tcp_with_user(host, port, None, password)
+}
+
+/// Build a Redis client with optional ACL username and password without URL interpolation.
+pub fn client_for_tcp_with_user(
+    host: impl Into<String>,
+    port: u16,
+    username: Option<&str>,
+    password: Option<&RedisPassword>,
+) -> RedisResult<Client> {
     let mut settings = RedisConnectionInfo::default();
+    if let Some(username) = username {
+        settings = settings.set_username(username);
+    }
     if let Some(password) = password {
         settings = settings.set_password(password.expose());
     }
@@ -230,6 +273,36 @@ mod tests {
         }
         for invalid in [":quota", "quota:", ":", "a::b"] {
             assert_eq!(tenant.key(invalid), Err(KeyError::InvalidResourceDelimiter));
+        }
+    }
+
+    #[test]
+    fn prefix_and_validate_segment_enforce_safe_key_segments() {
+        let tenant = TenantNamespace::try_new(0x1a_u128.to_be_bytes()).unwrap();
+        assert_eq!(
+            tenant.prefix(),
+            "kairem:v1:{0000000000000000000000000000001a}:"
+        );
+        assert!(validate_segment("openai").is_ok());
+        assert!(validate_segment("key-1_a.b").is_ok());
+        assert!(validate_segment(&"a".repeat(MAX_RESOURCE_LEN)).is_ok());
+
+        assert_eq!(validate_segment(""), Err(KeyError::EmptyResource));
+        assert_eq!(
+            validate_segment(&"a".repeat(MAX_RESOURCE_LEN + 1)),
+            Err(KeyError::ResourceTooLong)
+        );
+        for invalid in ["a:b", ":a", "a:", ":"] {
+            assert_eq!(
+                validate_segment(invalid),
+                Err(KeyError::InvalidResourceDelimiter)
+            );
+        }
+        for invalid in ["a*", "a?", "a b", "a\nb", "a\0b", "{a}", "a\\b", "a/b"] {
+            assert_eq!(
+                validate_segment(invalid),
+                Err(KeyError::InvalidResourceCharacter)
+            );
         }
     }
 

@@ -1,0 +1,1806 @@
+//! Two-phase atomic Redis 7 Lua quota, budget reservation, and circuit-breaker store
+//! (ADR-004, ADR-006, I-03, I-09, I-17).
+
+use crate::redis::{KeyError, TenantNamespace, validate_segment};
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::timeout;
+
+/// Embedded Phase 1 Lua script: atomic pre-dispatch key lease & micro-USD reservation.
+pub const LEASE_AND_RESERVE_LUA: &str = include_str!("lua/lease_and_reserve.lua");
+
+/// Embedded Phase 2 Lua script: atomic post-outcome budget reconciliation & health update.
+pub const RECORD_OUTCOME_LUA: &str = include_str!("lua/record_outcome.lua");
+
+/// Default Tier-1 pre-emptive key rotation threshold (ADR-004: 85%).
+pub const DEFAULT_PREEMPTIVE_PCT: u8 = 85;
+/// Default concurrent probes permitted while a circuit breaker is half-open.
+pub const DEFAULT_HALF_OPEN_PROBES: u32 = 1;
+/// Default consecutive transient failures required to open a key's circuit breaker.
+pub const DEFAULT_FAILURE_THRESHOLD: u32 = 3;
+/// Default circuit-breaker cooldown duration in milliseconds.
+pub const DEFAULT_COOLDOWN_MS: u64 = 30_000;
+
+/// Maximum integer representable without precision loss in Redis Lua 5.1 IEEE-754 doubles (`2^53 - 1`).
+pub const MAX_LUA_SAFE_INT: u64 = (1_u64 << 53) - 1;
+/// Maximum quota limit with 100x headroom so `limit * 100` stays exact in Lua 5.1 (`9e13`).
+pub const MAX_LUA_QUOTA_VALUE: u64 = 90_000_000_000_000;
+
+const NIL_TENANT_PREFIX: &str = "kairem:v1:{00000000000000000000000000000000}:";
+const TENANT_PREFIX_LEN: usize = 45;
+const MS_PER_MINUTE: u64 = 60_000;
+const MS_PER_DAY: u64 = 86_400_000;
+
+/// Errors returned by the atomic quota and circuit-breaker store.
+///
+/// Intentionally omits Redis passwords, raw server replies, and request payloads (`I-02`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QuotaStoreError {
+    InvalidKey(KeyError),
+    InvalidInput(&'static str),
+    CrossTenantKey,
+    PermissionDenied,
+    StoreUnavailable,
+    ProtocolError,
+}
+
+impl From<KeyError> for QuotaStoreError {
+    fn from(error: KeyError) -> Self {
+        Self::InvalidKey(error)
+    }
+}
+
+impl fmt::Debug for QuotaStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidKey(err) => f.debug_tuple("InvalidKey").field(err).finish(),
+            Self::InvalidInput(reason) => f.debug_tuple("InvalidInput").field(reason).finish(),
+            Self::CrossTenantKey => f.write_str("CrossTenantKey"),
+            Self::PermissionDenied => f.write_str("PermissionDenied"),
+            Self::StoreUnavailable => f.write_str("StoreUnavailable"),
+            Self::ProtocolError => f.write_str("ProtocolError"),
+        }
+    }
+}
+
+impl fmt::Display for QuotaStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidKey(err) => write!(f, "invalid tenant quota key: {err}"),
+            Self::InvalidInput(reason) => write!(f, "invalid quota store input: {reason}"),
+            Self::CrossTenantKey => {
+                f.write_str("quota key does not match verified tenant prefix (I-03)")
+            }
+            Self::PermissionDenied => {
+                f.write_str("quota store denied access to key outside ACL tenant prefix (I-03)")
+            }
+            Self::StoreUnavailable => {
+                f.write_str("quota store is unavailable or timed out (fail-closed per I-17)")
+            }
+            Self::ProtocolError => f.write_str("unexpected response from quota store script"),
+        }
+    }
+}
+
+impl std::error::Error for QuotaStoreError {}
+
+/// Tenant-scoped micro-USD budget snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BudgetSnapshot {
+    pub spent_micro_usd: u64,
+    pub reserved_micro_usd: u64,
+}
+
+impl BudgetSnapshot {
+    #[must_use]
+    pub const fn committed_micro_usd(&self) -> u64 {
+        self.spent_micro_usd.saturating_add(self.reserved_micro_usd)
+    }
+}
+
+/// Phase 1 pre-dispatch lease and budget reservation request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseRequest {
+    pub tenant: TenantNamespace,
+    pub provider_id: String,
+    pub key_id: String,
+    pub now_ms: u64,
+    pub rpm_limit: Option<u64>,
+    pub tpm_limit: Option<u64>,
+    pub rpd_limit: Option<u64>,
+    pub estimated_tokens: u64,
+    pub preemptive_pct: u8,
+    pub half_open_probes: u32,
+    pub is_paid: bool,
+    pub budget_cap_micro_usd: Option<u64>,
+    pub reserve_micro_usd: u64,
+}
+
+/// Phase 1 atomic lease decision returned by `lease_and_reserve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseOutcome {
+    Leased { reserved_micro_usd: u64 },
+    KeyDisabled,
+    Cooldown { until_ms: u64 },
+    RateLimited,
+    Preempted85Pct,
+    CapUnset,
+    BudgetExceeded { committed_micro_usd: u64 },
+}
+
+/// Upstream call outcome classification for Phase 2 reconciliation (`I-09`, ADR-004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UpstreamOutcomeKind {
+    Success = 0,
+    TransientError = 1,
+    PermanentAuthError = 2,
+}
+
+impl UpstreamOutcomeKind {
+    #[must_use]
+    pub const fn as_code(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Phase 2 post-outcome budget reconciliation and key health update request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeRequest {
+    pub tenant: TenantNamespace,
+    pub provider_id: String,
+    pub key_id: String,
+    pub now_ms: u64,
+    pub reserved_micro_usd: u64,
+    pub actual_micro_usd: u64,
+    pub estimated_tokens: u64,
+    pub actual_tokens: u64,
+    pub outcome: UpstreamOutcomeKind,
+    pub failure_threshold: u32,
+    pub cooldown_ms: u64,
+}
+
+/// Phase 2 atomic reconciliation result returned by `record_outcome`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutcomeResult {
+    pub refunded_micro_usd: u64,
+    pub breaker_opened: bool,
+    pub key_disabled_alert: bool,
+}
+
+/// Resolved tenant-prefixed Redis keys for Phase 1 (`lease_and_reserve.lua`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseKeys {
+    pub budget: String,
+    pub state: String,
+    pub rpm: String,
+    pub tpm: String,
+    pub rpd: String,
+}
+
+impl LeaseKeys {
+    pub fn build(
+        tenant: TenantNamespace,
+        provider_id: &str,
+        key_id: &str,
+        now_ms: u64,
+    ) -> Result<Self, QuotaStoreError> {
+        validate_segment(provider_id)?;
+        validate_segment(key_id)?;
+        let min_bucket = minute_bucket(now_ms);
+        let day_bucket = day_bucket(now_ms);
+        let keys = Self {
+            budget: tenant.key("budget")?,
+            state: tenant.key(&format!("key:{provider_id}:{key_id}:state"))?,
+            rpm: tenant.key(&format!("key:{provider_id}:{key_id}:rpm:{min_bucket}"))?,
+            tpm: tenant.key(&format!("key:{provider_id}:{key_id}:tpm:{min_bucket}"))?,
+            rpd: tenant.key(&format!("key:{provider_id}:{key_id}:rpd:{day_bucket}"))?,
+        };
+        let prefix = tenant.prefix();
+        verify_keys_belong_to_prefix(
+            &prefix,
+            &[
+                keys.budget.as_str(),
+                keys.state.as_str(),
+                keys.rpm.as_str(),
+                keys.tpm.as_str(),
+                keys.rpd.as_str(),
+            ],
+        )?;
+        Ok(keys)
+    }
+}
+
+/// Resolved tenant-prefixed Redis keys for Phase 2 (`record_outcome.lua`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeKeys {
+    pub budget: String,
+    pub state: String,
+    pub tpm: String,
+}
+
+impl OutcomeKeys {
+    pub fn build(
+        tenant: TenantNamespace,
+        provider_id: &str,
+        key_id: &str,
+        now_ms: u64,
+    ) -> Result<Self, QuotaStoreError> {
+        validate_segment(provider_id)?;
+        validate_segment(key_id)?;
+        let min_bucket = minute_bucket(now_ms);
+        let keys = Self {
+            budget: tenant.key("budget")?,
+            state: tenant.key(&format!("key:{provider_id}:{key_id}:state"))?,
+            tpm: tenant.key(&format!("key:{provider_id}:{key_id}:tpm:{min_bucket}"))?,
+        };
+        let prefix = tenant.prefix();
+        verify_keys_belong_to_prefix(
+            &prefix,
+            &[keys.budget.as_str(), keys.state.as_str(), keys.tpm.as_str()],
+        )?;
+        Ok(keys)
+    }
+}
+
+/// Computes the 1-minute Unix bucket index for RPM/TPM quota windows.
+#[must_use]
+pub const fn minute_bucket(now_ms: u64) -> u64 {
+    now_ms / MS_PER_MINUTE
+}
+
+/// Computes the 1-day UTC bucket index for RPD quota windows.
+#[must_use]
+pub const fn day_bucket(now_ms: u64) -> u64 {
+    now_ms / MS_PER_DAY
+}
+
+/// Verifies that `prefix` is a valid non-nil `kairem:v1:{<32-hex>}:` prefix and that
+/// every key in `keys` starts with it (`I-03`).
+pub fn verify_keys_belong_to_prefix(prefix: &str, keys: &[&str]) -> Result<(), QuotaStoreError> {
+    if prefix.len() != TENANT_PREFIX_LEN
+        || !prefix.starts_with("kairem:v1:{")
+        || !prefix.ends_with("}:")
+        || prefix == NIL_TENANT_PREFIX
+    {
+        return Err(QuotaStoreError::CrossTenantKey);
+    }
+    let hex_part = &prefix[11..43];
+    if !hex_part
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err(QuotaStoreError::CrossTenantKey);
+    }
+    if keys.is_empty() || !keys.iter().all(|k| k.starts_with(prefix)) {
+        return Err(QuotaStoreError::CrossTenantKey);
+    }
+    Ok(())
+}
+
+fn validate_lease_request(req: &LeaseRequest) -> Result<(), QuotaStoreError> {
+    if req.preemptive_pct == 0 || req.preemptive_pct > 100 {
+        return Err(QuotaStoreError::InvalidInput(
+            "preemptive_pct must be within 1..=100",
+        ));
+    }
+    if req.now_ms > MAX_LUA_SAFE_INT
+        || req.estimated_tokens > MAX_LUA_SAFE_INT
+        || req.reserve_micro_usd > MAX_LUA_SAFE_INT
+        || req.budget_cap_micro_usd.unwrap_or(0) > MAX_LUA_SAFE_INT
+    {
+        return Err(QuotaStoreError::InvalidInput(
+            "numeric lease parameter exceeds Lua 5.1 exact integer range",
+        ));
+    }
+    for limit in [req.rpm_limit, req.tpm_limit, req.rpd_limit]
+        .into_iter()
+        .flatten()
+    {
+        if limit > MAX_LUA_QUOTA_VALUE {
+            return Err(QuotaStoreError::InvalidInput(
+                "quota limit exceeds Lua 5.1 exact percentage range",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_outcome_request(req: &OutcomeRequest) -> Result<(), QuotaStoreError> {
+    if req.failure_threshold == 0 {
+        return Err(QuotaStoreError::InvalidInput(
+            "failure_threshold must be >= 1",
+        ));
+    }
+    if req.now_ms > MAX_LUA_SAFE_INT
+        || req.reserved_micro_usd > MAX_LUA_SAFE_INT
+        || req.actual_micro_usd > MAX_LUA_SAFE_INT
+        || req.estimated_tokens > MAX_LUA_SAFE_INT
+        || req.actual_tokens > MAX_LUA_SAFE_INT
+        || req.cooldown_ms > MAX_LUA_SAFE_INT
+    {
+        return Err(QuotaStoreError::InvalidInput(
+            "numeric outcome parameter exceeds Lua 5.1 exact integer range",
+        ));
+    }
+    match req.now_ms.checked_add(req.cooldown_ms) {
+        Some(sum) if sum <= MAX_LUA_SAFE_INT => Ok(()),
+        _ => Err(QuotaStoreError::InvalidInput(
+            "now_ms + cooldown_ms exceeds Lua 5.1 exact integer range",
+        )),
+    }
+}
+
+fn limit_to_lua_arg(limit: Option<u64>) -> i64 {
+    match limit {
+        Some(v) => v as i64,
+        None => -1,
+    }
+}
+
+fn parse_lease_reply(tag: &str, value: i64) -> Result<LeaseOutcome, QuotaStoreError> {
+    let value_u64 = u64::try_from(value).map_err(|_| QuotaStoreError::ProtocolError)?;
+    match tag {
+        "LEASED" => Ok(LeaseOutcome::Leased {
+            reserved_micro_usd: value_u64,
+        }),
+        "KEY_DISABLED" => Ok(LeaseOutcome::KeyDisabled),
+        "COOLDOWN" => Ok(LeaseOutcome::Cooldown {
+            until_ms: value_u64,
+        }),
+        "RATE_LIMITED" => Ok(LeaseOutcome::RateLimited),
+        "PREEMPTED_85PCT" => Ok(LeaseOutcome::Preempted85Pct),
+        "CAP_UNSET" => Ok(LeaseOutcome::CapUnset),
+        "BUDGET_EXCEEDED" => Ok(LeaseOutcome::BudgetExceeded {
+            committed_micro_usd: value_u64,
+        }),
+        _ => Err(QuotaStoreError::ProtocolError),
+    }
+}
+
+fn parse_outcome_reply(
+    refunded: i64,
+    breaker_opened: i64,
+    key_disabled_alert: i64,
+) -> Result<OutcomeResult, QuotaStoreError> {
+    let refunded_micro_usd = u64::try_from(refunded).map_err(|_| QuotaStoreError::ProtocolError)?;
+    let breaker_opened = match breaker_opened {
+        0 => false,
+        1 => true,
+        _ => return Err(QuotaStoreError::ProtocolError),
+    };
+    let key_disabled_alert = match key_disabled_alert {
+        0 => false,
+        1 => true,
+        _ => return Err(QuotaStoreError::ProtocolError),
+    };
+    Ok(OutcomeResult {
+        refunded_micro_usd,
+        breaker_opened,
+        key_disabled_alert,
+    })
+}
+
+fn map_redis_error(err: &redis::RedisError) -> QuotaStoreError {
+    if let Some(code) = err.code() {
+        if code == "NOPERM" {
+            return QuotaStoreError::PermissionDenied;
+        }
+        if code == "ERR_CROSS_TENANT_KEY" {
+            return QuotaStoreError::CrossTenantKey;
+        }
+    }
+    if let Some(detail) = err.detail()
+        && detail.contains("ERR_CROSS_TENANT_KEY")
+    {
+        return QuotaStoreError::CrossTenantKey;
+    }
+    QuotaStoreError::StoreUnavailable
+}
+
+/// Async atomic quota, budget reservation, and circuit-breaker storage boundary.
+pub trait QuotaStore: Send + Sync {
+    fn lease_and_reserve(
+        &self,
+        req: &LeaseRequest,
+    ) -> impl Future<Output = Result<LeaseOutcome, QuotaStoreError>> + Send;
+
+    fn record_outcome(
+        &self,
+        req: &OutcomeRequest,
+    ) -> impl Future<Output = Result<OutcomeResult, QuotaStoreError>> + Send;
+
+    fn budget_snapshot(
+        &self,
+        tenant: TenantNamespace,
+    ) -> impl Future<Output = Result<BudgetSnapshot, QuotaStoreError>> + Send;
+}
+
+/// Compiled Redis Lua script using `EVALSHA` with automatic `NOSCRIPT` fallback.
+///
+/// Computes the standard Redis SHA-1 digest in pure Rust with zero additional dependencies.
+#[derive(Clone)]
+pub struct LuaScript {
+    source: &'static str,
+    sha1: String,
+}
+
+impl LuaScript {
+    #[must_use]
+    pub fn new(source: &'static str) -> Self {
+        Self {
+            source,
+            sha1: sha1_hex(source.as_bytes()),
+        }
+    }
+
+    #[must_use]
+    pub fn sha1(&self) -> &str {
+        &self.sha1
+    }
+
+    pub async fn invoke_async<T: redis::FromRedisValue>(
+        &self,
+        conn: &mut redis::aio::MultiplexedConnection,
+        keys: &[&str],
+        args: &[&str],
+    ) -> redis::RedisResult<T> {
+        let mut evalsha = redis::cmd("EVALSHA");
+        evalsha.arg(&self.sha1).arg(keys.len());
+        for key in keys {
+            evalsha.arg(*key);
+        }
+        for arg in args {
+            evalsha.arg(*arg);
+        }
+        match evalsha.query_async::<T>(conn).await {
+            Ok(reply) => Ok(reply),
+            Err(err) if err.code() == Some("NOSCRIPT") => {
+                let mut eval = redis::cmd("EVAL");
+                eval.arg(self.source).arg(keys.len());
+                for key in keys {
+                    eval.arg(*key);
+                }
+                for arg in args {
+                    eval.arg(*arg);
+                }
+                eval.query_async::<T>(conn).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl fmt::Debug for LuaScript {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LuaScript")
+            .field("sha1", &self.sha1)
+            .finish()
+    }
+}
+
+/// FIPS 180-4 SHA-1 hex digest used exclusively for Redis `EVALSHA` script addressing.
+fn sha1_hex(data: &[u8]) -> String {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xefcd_ab89;
+    let mut h2: u32 = 0x98ba_dcfe;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xc3d2_e1f0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0_u32; 80];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999_u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1_u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6_u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+}
+
+/// Redis 7 `EVALSHA`-backed atomic [`QuotaStore`] with bounded per-call deadlines.
+#[derive(Clone)]
+pub struct RedisQuotaStore {
+    client: redis::Client,
+    deadline: Duration,
+    lease_script: LuaScript,
+    outcome_script: LuaScript,
+}
+
+impl RedisQuotaStore {
+    #[must_use]
+    pub fn new(client: redis::Client, deadline: Duration) -> Self {
+        Self {
+            client,
+            deadline,
+            lease_script: LuaScript::new(LEASE_AND_RESERVE_LUA),
+            outcome_script: LuaScript::new(RECORD_OUTCOME_LUA),
+        }
+    }
+
+    #[must_use]
+    pub fn deadline(&self) -> Duration {
+        self.deadline
+    }
+
+    #[must_use]
+    pub fn lease_script_sha1(&self) -> &str {
+        self.lease_script.sha1()
+    }
+
+    #[must_use]
+    pub fn outcome_script_sha1(&self) -> &str {
+        self.outcome_script.sha1()
+    }
+}
+
+impl fmt::Debug for RedisQuotaStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Deliberately omits `self.client` so connection credentials can never leak (I-02).
+        f.debug_struct("RedisQuotaStore")
+            .field("deadline", &self.deadline)
+            .finish()
+    }
+}
+
+impl QuotaStore for RedisQuotaStore {
+    async fn lease_and_reserve(&self, req: &LeaseRequest) -> Result<LeaseOutcome, QuotaStoreError> {
+        validate_lease_request(req)?;
+        let keys = LeaseKeys::build(req.tenant, &req.provider_id, &req.key_id, req.now_ms)?;
+        let prefix = req.tenant.prefix();
+        let reserve_arg = if req.is_paid {
+            req.reserve_micro_usd
+        } else {
+            0
+        };
+        let cap_arg = req.budget_cap_micro_usd.unwrap_or(0);
+
+        let now_s = req.now_ms.to_string();
+        let rpm_s = limit_to_lua_arg(req.rpm_limit).to_string();
+        let tpm_s = limit_to_lua_arg(req.tpm_limit).to_string();
+        let rpd_s = limit_to_lua_arg(req.rpd_limit).to_string();
+        let est_s = req.estimated_tokens.to_string();
+        let pct_s = req.preemptive_pct.to_string();
+        let probes_s = req.half_open_probes.to_string();
+        let paid_s = u8::from(req.is_paid).to_string();
+        let cap_s = cap_arg.to_string();
+        let res_s = reserve_arg.to_string();
+
+        let key_refs = [
+            keys.budget.as_str(),
+            keys.state.as_str(),
+            keys.rpm.as_str(),
+            keys.tpm.as_str(),
+            keys.rpd.as_str(),
+        ];
+        let arg_refs = [
+            prefix.as_str(),
+            now_s.as_str(),
+            rpm_s.as_str(),
+            tpm_s.as_str(),
+            rpd_s.as_str(),
+            est_s.as_str(),
+            pct_s.as_str(),
+            probes_s.as_str(),
+            paid_s.as_str(),
+            cap_s.as_str(),
+            res_s.as_str(),
+        ];
+
+        let op = async {
+            let mut conn = self.client.get_multiplexed_async_connection().await?;
+            self.lease_script
+                .invoke_async::<(String, i64)>(&mut conn, &key_refs, &arg_refs)
+                .await
+        };
+
+        let (tag, value) = match timeout(self.deadline, op).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(err)) => return Err(map_redis_error(&err)),
+            Err(_) => return Err(QuotaStoreError::StoreUnavailable),
+        };
+        parse_lease_reply(&tag, value)
+    }
+
+    async fn record_outcome(&self, req: &OutcomeRequest) -> Result<OutcomeResult, QuotaStoreError> {
+        validate_outcome_request(req)?;
+        let keys = OutcomeKeys::build(req.tenant, &req.provider_id, &req.key_id, req.now_ms)?;
+        let prefix = req.tenant.prefix();
+
+        let now_s = req.now_ms.to_string();
+        let res_s = req.reserved_micro_usd.to_string();
+        let act_s = req.actual_micro_usd.to_string();
+        let est_tok_s = req.estimated_tokens.to_string();
+        let act_tok_s = req.actual_tokens.to_string();
+        let code_s = req.outcome.as_code().to_string();
+        let thresh_s = req.failure_threshold.to_string();
+        let cool_s = req.cooldown_ms.to_string();
+
+        let key_refs = [keys.budget.as_str(), keys.state.as_str(), keys.tpm.as_str()];
+        let arg_refs = [
+            prefix.as_str(),
+            now_s.as_str(),
+            res_s.as_str(),
+            act_s.as_str(),
+            est_tok_s.as_str(),
+            act_tok_s.as_str(),
+            code_s.as_str(),
+            thresh_s.as_str(),
+            cool_s.as_str(),
+        ];
+
+        let op = async {
+            let mut conn = self.client.get_multiplexed_async_connection().await?;
+            self.outcome_script
+                .invoke_async::<(i64, i64, i64)>(&mut conn, &key_refs, &arg_refs)
+                .await
+        };
+
+        let (refunded, breaker_opened, key_disabled_alert) = match timeout(self.deadline, op).await
+        {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(err)) => return Err(map_redis_error(&err)),
+            Err(_) => return Err(QuotaStoreError::StoreUnavailable),
+        };
+        parse_outcome_reply(refunded, breaker_opened, key_disabled_alert)
+    }
+
+    async fn budget_snapshot(
+        &self,
+        tenant: TenantNamespace,
+    ) -> Result<BudgetSnapshot, QuotaStoreError> {
+        let budget_key = tenant.key("budget")?;
+        let op = async {
+            let mut conn = self.client.get_multiplexed_async_connection().await?;
+            redis::cmd("HMGET")
+                .arg(&budget_key)
+                .arg("spent_micro_usd")
+                .arg("reserved_micro_usd")
+                .query_async::<(Option<u64>, Option<u64>)>(&mut conn)
+                .await
+        };
+
+        let (spent, reserved) = match timeout(self.deadline, op).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(err)) => return Err(map_redis_error(&err)),
+            Err(_) => return Err(QuotaStoreError::StoreUnavailable),
+        };
+        Ok(BudgetSnapshot {
+            spent_micro_usd: spent.unwrap_or(0),
+            reserved_micro_usd: reserved.unwrap_or(0),
+        })
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct KeyHealthState {
+    disabled: bool,
+    failures: u32,
+    cooldown_until_ms: u64,
+    half_open_inflight: u32,
+}
+
+type KeyScope = (TenantNamespace, String, String);
+type WindowKey = (TenantNamespace, String, String, u64);
+
+#[derive(Default)]
+struct InMemoryState {
+    unavailable: bool,
+    budgets: HashMap<TenantNamespace, BudgetSnapshot>,
+    key_health: HashMap<KeyScope, KeyHealthState>,
+    rpm: HashMap<WindowKey, u64>,
+    tpm: HashMap<WindowKey, u64>,
+    rpd: HashMap<WindowKey, u64>,
+}
+
+/// Thread-safe in-memory semantic mirror of the Redis 7 Lua scripts for deterministic
+/// offline verification (`I-03`, `I-09`, `I-12`, `I-17`).
+#[derive(Clone, Default)]
+pub struct InMemoryQuotaStore {
+    state: Arc<Mutex<InMemoryState>>,
+}
+
+impl InMemoryQuotaStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Simulates a Redis outage so all store operations fail closed with
+    /// [`QuotaStoreError::StoreUnavailable`] (`I-17`).
+    pub fn set_unavailable(&self, unavailable: bool) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.unavailable = unavailable;
+    }
+
+    #[must_use]
+    pub fn is_unavailable(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.unavailable
+    }
+}
+
+impl fmt::Debug for InMemoryQuotaStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("InMemoryQuotaStore")
+            .field("unavailable", &guard.unavailable)
+            .field("tenants", &guard.budgets.len())
+            .field("tracked_keys", &guard.key_health.len())
+            .finish()
+    }
+}
+
+impl QuotaStore for InMemoryQuotaStore {
+    async fn lease_and_reserve(&self, req: &LeaseRequest) -> Result<LeaseOutcome, QuotaStoreError> {
+        validate_lease_request(req)?;
+        let _keys = LeaseKeys::build(req.tenant, &req.provider_id, &req.key_id, req.now_ms)?;
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.unavailable {
+            return Err(QuotaStoreError::StoreUnavailable);
+        }
+
+        let scope: KeyScope = (req.tenant, req.provider_id.clone(), req.key_id.clone());
+        let health = guard.key_health.get(&scope).copied().unwrap_or_default();
+
+        // 1. Key disabled check.
+        if health.disabled {
+            return Ok(LeaseOutcome::KeyDisabled);
+        }
+
+        // 2. Cooldown / half-open probe gate.
+        let is_half_open_probe = if health.cooldown_until_ms > req.now_ms {
+            return Ok(LeaseOutcome::Cooldown {
+                until_ms: health.cooldown_until_ms,
+            });
+        } else if health.cooldown_until_ms > 0 {
+            if req.half_open_probes == 0 || health.half_open_inflight >= req.half_open_probes {
+                return Ok(LeaseOutcome::Cooldown {
+                    until_ms: health.cooldown_until_ms,
+                });
+            }
+            true
+        } else {
+            false
+        };
+
+        // 3. RPM / TPM / RPD checks: hard limits first, then pre-emptive threshold.
+        let min_bucket = minute_bucket(req.now_ms);
+        let day_bucket = day_bucket(req.now_ms);
+        let rpm_key: WindowKey = (
+            req.tenant,
+            req.provider_id.clone(),
+            req.key_id.clone(),
+            min_bucket,
+        );
+        let tpm_key = rpm_key.clone();
+        let rpd_key: WindowKey = (
+            req.tenant,
+            req.provider_id.clone(),
+            req.key_id.clone(),
+            day_bucket,
+        );
+
+        let rpm_used = guard.rpm.get(&rpm_key).copied().unwrap_or(0);
+        let tpm_used = guard.tpm.get(&tpm_key).copied().unwrap_or(0);
+        let rpd_used = guard.rpd.get(&rpd_key).copied().unwrap_or(0);
+
+        if let Some(lim) = req.rpm_limit
+            && (rpm_used >= lim || rpm_used.saturating_add(1) > lim)
+        {
+            return Ok(LeaseOutcome::RateLimited);
+        }
+        if let Some(lim) = req.tpm_limit
+            && (tpm_used >= lim || tpm_used.saturating_add(req.estimated_tokens) > lim)
+        {
+            return Ok(LeaseOutcome::RateLimited);
+        }
+        if let Some(lim) = req.rpd_limit
+            && (rpd_used >= lim || rpd_used.saturating_add(1) > lim)
+        {
+            return Ok(LeaseOutcome::RateLimited);
+        }
+
+        let pct = u128::from(req.preemptive_pct);
+        if let Some(lim) = req.rpm_limit
+            && u128::from(rpm_used) * 100 >= u128::from(lim) * pct
+        {
+            return Ok(LeaseOutcome::Preempted85Pct);
+        }
+        if let Some(lim) = req.tpm_limit
+            && u128::from(tpm_used) * 100 >= u128::from(lim) * pct
+        {
+            return Ok(LeaseOutcome::Preempted85Pct);
+        }
+        if let Some(lim) = req.rpd_limit
+            && u128::from(rpd_used) * 100 >= u128::from(lim) * pct
+        {
+            return Ok(LeaseOutcome::Preempted85Pct);
+        }
+
+        // 4. Paid budget reservation check (fail-closed per I-17).
+        let actual_reserved = if req.is_paid {
+            let cap = req.budget_cap_micro_usd.unwrap_or(0);
+            if cap == 0 {
+                return Ok(LeaseOutcome::CapUnset);
+            }
+            let budget = guard.budgets.get(&req.tenant).copied().unwrap_or_default();
+            let committed = budget.committed_micro_usd();
+            if committed.saturating_add(req.reserve_micro_usd) > cap {
+                return Ok(LeaseOutcome::BudgetExceeded {
+                    committed_micro_usd: committed,
+                });
+            }
+            req.reserve_micro_usd
+        } else {
+            0
+        };
+
+        // 5. Commit all mutations atomically.
+        if req.is_paid && actual_reserved > 0 {
+            let budget = guard.budgets.entry(req.tenant).or_default();
+            budget.reserved_micro_usd = budget.reserved_micro_usd.saturating_add(actual_reserved);
+        }
+        let rpm_entry = guard.rpm.entry(rpm_key).or_insert(0);
+        *rpm_entry = rpm_entry.saturating_add(1);
+        if req.estimated_tokens > 0 {
+            let tpm_entry = guard.tpm.entry(tpm_key).or_insert(0);
+            *tpm_entry = tpm_entry.saturating_add(req.estimated_tokens);
+        }
+        let rpd_entry = guard.rpd.entry(rpd_key).or_insert(0);
+        *rpd_entry = rpd_entry.saturating_add(1);
+        if is_half_open_probe {
+            let entry = guard.key_health.entry(scope).or_default();
+            entry.half_open_inflight = entry.half_open_inflight.saturating_add(1);
+        }
+
+        Ok(LeaseOutcome::Leased {
+            reserved_micro_usd: actual_reserved,
+        })
+    }
+
+    async fn record_outcome(&self, req: &OutcomeRequest) -> Result<OutcomeResult, QuotaStoreError> {
+        validate_outcome_request(req)?;
+        let _keys = OutcomeKeys::build(req.tenant, &req.provider_id, &req.key_id, req.now_ms)?;
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.unavailable {
+            return Err(QuotaStoreError::StoreUnavailable);
+        }
+
+        // 1. Reconcile micro-USD reservation atomically (never underflows below 0).
+        let mut refunded_micro_usd = 0;
+        if req.reserved_micro_usd > 0 || req.actual_micro_usd > 0 {
+            let budget = guard.budgets.entry(req.tenant).or_default();
+            let release = budget.reserved_micro_usd.min(req.reserved_micro_usd);
+            budget.reserved_micro_usd -= release;
+            budget.spent_micro_usd = budget.spent_micro_usd.saturating_add(req.actual_micro_usd);
+            refunded_micro_usd = req.reserved_micro_usd.saturating_sub(req.actual_micro_usd);
+        }
+
+        // 2. Reconcile TPM delta if actual token usage exceeded estimate.
+        if req.actual_tokens > req.estimated_tokens {
+            let delta = req.actual_tokens - req.estimated_tokens;
+            let tpm_key: WindowKey = (
+                req.tenant,
+                req.provider_id.clone(),
+                req.key_id.clone(),
+                minute_bucket(req.now_ms),
+            );
+            let tpm_entry = guard.tpm.entry(tpm_key).or_insert(0);
+            *tpm_entry = tpm_entry.saturating_add(delta);
+        }
+
+        // 3. Update key health / circuit-breaker state.
+        let scope: KeyScope = (req.tenant, req.provider_id.clone(), req.key_id.clone());
+        let health = guard.key_health.entry(scope).or_default();
+        let mut breaker_opened = false;
+        let mut key_disabled_alert = false;
+
+        match req.outcome {
+            UpstreamOutcomeKind::Success => {
+                health.failures = 0;
+                health.cooldown_until_ms = 0;
+                health.half_open_inflight = 0;
+            }
+            UpstreamOutcomeKind::TransientError => {
+                let was_half_open = health.half_open_inflight > 0
+                    || (health.cooldown_until_ms > 0 && health.cooldown_until_ms <= req.now_ms);
+                health.failures = health.failures.saturating_add(1);
+                if health.failures >= req.failure_threshold || was_half_open {
+                    health.cooldown_until_ms = req.now_ms.saturating_add(req.cooldown_ms);
+                    health.half_open_inflight = 0;
+                    breaker_opened = true;
+                }
+            }
+            UpstreamOutcomeKind::PermanentAuthError => {
+                health.disabled = true;
+                health.half_open_inflight = 0;
+                key_disabled_alert = true;
+            }
+        }
+
+        Ok(OutcomeResult {
+            refunded_micro_usd,
+            breaker_opened,
+            key_disabled_alert,
+        })
+    }
+
+    async fn budget_snapshot(
+        &self,
+        tenant: TenantNamespace,
+    ) -> Result<BudgetSnapshot, QuotaStoreError> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.unavailable {
+            return Err(QuotaStoreError::StoreUnavailable);
+        }
+        Ok(guard.budgets.get(&tenant).copied().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::redis::{RedisPassword, client_for_tcp};
+    use kairem_security::privacy::LeakDetector;
+    use std::collections::HashSet;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+    use std::thread;
+    use tokio::net::TcpListener;
+
+    fn tenant(id: u128) -> TenantNamespace {
+        TenantNamespace::try_new(id.to_be_bytes()).unwrap()
+    }
+
+    fn base_lease(tenant_id: u128) -> LeaseRequest {
+        LeaseRequest {
+            tenant: tenant(tenant_id),
+            provider_id: "openai".to_owned(),
+            key_id: "key-1".to_owned(),
+            now_ms: 1_700_000_000_000,
+            rpm_limit: Some(100),
+            tpm_limit: Some(100_000),
+            rpd_limit: Some(10_000),
+            estimated_tokens: 100,
+            preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
+            half_open_probes: DEFAULT_HALF_OPEN_PROBES,
+            is_paid: false,
+            budget_cap_micro_usd: None,
+            reserve_micro_usd: 0,
+        }
+    }
+
+    fn base_outcome(tenant_id: u128, outcome: UpstreamOutcomeKind) -> OutcomeRequest {
+        OutcomeRequest {
+            tenant: tenant(tenant_id),
+            provider_id: "openai".to_owned(),
+            key_id: "key-1".to_owned(),
+            now_ms: 1_700_000_000_000,
+            reserved_micro_usd: 0,
+            actual_micro_usd: 0,
+            estimated_tokens: 100,
+            actual_tokens: 100,
+            outcome,
+            failure_threshold: DEFAULT_FAILURE_THRESHOLD,
+            cooldown_ms: DEFAULT_COOLDOWN_MS,
+        }
+    }
+
+    fn read_resp_command(reader: &mut BufReader<StdTcpStream>) -> Option<Vec<String>> {
+        let mut header = String::new();
+        if reader.read_line(&mut header).ok()? == 0 {
+            return None;
+        }
+        let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
+        let mut args = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut len_line = String::new();
+            if reader.read_line(&mut len_line).ok()? == 0 {
+                return None;
+            }
+            let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
+            let mut buf = vec![0_u8; len + 2];
+            reader.read_exact(&mut buf).ok()?;
+            args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+        }
+        Some(args)
+    }
+
+    fn spawn_mock_redis(
+        accept_count: usize,
+        handler: impl Fn(&[String]) -> &'static [u8] + Send + 'static,
+    ) -> (u16, thread::JoinHandle<()>) {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for _ in 0..accept_count {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let Ok(reader_stream) = stream.try_clone() else {
+                    return;
+                };
+                let mut reader = BufReader::new(reader_stream);
+                while let Some(args) = read_resp_command(&mut reader) {
+                    let reply = handler(&args);
+                    if stream.write_all(reply).is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn preemptive_85pct_rotation_and_hard_rate_limits_across_rpm_tpm_rpd() {
+        let store = InMemoryQuotaStore::new();
+
+        // RPM limit = 10, preemptive 85%: requests 0..=8 pass (used=8 -> 800 < 850), 10th (used=9 -> 900 >= 850) preempts.
+        let mut rpm_req = base_lease(1);
+        rpm_req.rpm_limit = Some(10);
+        rpm_req.tpm_limit = None;
+        rpm_req.rpd_limit = None;
+        for _ in 0..9 {
+            assert_eq!(
+                store.lease_and_reserve(&rpm_req).await,
+                Ok(LeaseOutcome::Leased {
+                    reserved_micro_usd: 0
+                })
+            );
+        }
+        assert_eq!(
+            store.lease_and_reserve(&rpm_req).await,
+            Ok(LeaseOutcome::Preempted85Pct)
+        );
+        // With preemptive disabled (100%), the 10th request succeeds and the 11th hits hard RateLimited.
+        rpm_req.preemptive_pct = 100;
+        assert_eq!(
+            store.lease_and_reserve(&rpm_req).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+        assert_eq!(
+            store.lease_and_reserve(&rpm_req).await,
+            Ok(LeaseOutcome::RateLimited)
+        );
+
+        // TPM limit = 1000: 850 tokens leased -> next call hits Preempted85Pct; delta pushing over limit hits RateLimited.
+        let mut tpm_req = base_lease(1);
+        tpm_req.key_id = "key-tpm".to_owned();
+        tpm_req.rpm_limit = None;
+        tpm_req.tpm_limit = Some(1000);
+        tpm_req.rpd_limit = None;
+        tpm_req.estimated_tokens = 850;
+        assert_eq!(
+            store.lease_and_reserve(&tpm_req).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+        // Request asking for 200 tokens exceeds hard limit (850 + 200 > 1000) -> RateLimited takes precedence over Preempted85Pct!
+        tpm_req.estimated_tokens = 200;
+        assert_eq!(
+            store.lease_and_reserve(&tpm_req).await,
+            Ok(LeaseOutcome::RateLimited)
+        );
+        // Request asking for 10 tokens fits hard limit but triggers 85% pre-emption (850 * 100 >= 1000 * 85).
+        tpm_req.estimated_tokens = 10;
+        assert_eq!(
+            store.lease_and_reserve(&tpm_req).await,
+            Ok(LeaseOutcome::Preempted85Pct)
+        );
+
+        // RPD limit = 20: 17 requests succeed (used=16 -> 1600 < 1700), 18th (used=17 -> 1700 >= 1700) preempts.
+        let mut rpd_req = base_lease(1);
+        rpd_req.key_id = "key-rpd".to_owned();
+        rpd_req.rpm_limit = None;
+        rpd_req.tpm_limit = None;
+        rpd_req.rpd_limit = Some(20);
+        for _ in 0..17 {
+            assert_eq!(
+                store.lease_and_reserve(&rpd_req).await,
+                Ok(LeaseOutcome::Leased {
+                    reserved_micro_usd: 0
+                })
+            );
+        }
+        assert_eq!(
+            store.lease_and_reserve(&rpd_req).await,
+            Ok(LeaseOutcome::Preempted85Pct)
+        );
+
+        // Explicit Some(0) quota limit rejects immediately with RateLimited.
+        let mut zero_req = base_lease(1);
+        zero_req.key_id = "key-zero".to_owned();
+        zero_req.rpm_limit = Some(0);
+        assert_eq!(
+            store.lease_and_reserve(&zero_req).await,
+            Ok(LeaseOutcome::RateLimited)
+        );
+    }
+
+    #[tokio::test]
+    async fn paid_budget_fail_closed_reservation_refund_and_underflow_protection() {
+        let store = InMemoryQuotaStore::new();
+
+        // Unset cap (None or Some(0)) MUST fail closed with CapUnset (I-17).
+        let mut paid = base_lease(2);
+        paid.is_paid = true;
+        paid.budget_cap_micro_usd = None;
+        paid.reserve_micro_usd = 500;
+        assert_eq!(
+            store.lease_and_reserve(&paid).await,
+            Ok(LeaseOutcome::CapUnset)
+        );
+        paid.budget_cap_micro_usd = Some(0);
+        assert_eq!(
+            store.lease_and_reserve(&paid).await,
+            Ok(LeaseOutcome::CapUnset)
+        );
+        assert_eq!(
+            store.budget_snapshot(tenant(2)).await,
+            Ok(BudgetSnapshot::default())
+        );
+
+        // Reserve 600 of 1000 cap.
+        paid.budget_cap_micro_usd = Some(1_000);
+        paid.reserve_micro_usd = 600;
+        assert_eq!(
+            store.lease_and_reserve(&paid).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 600
+            })
+        );
+        assert_eq!(
+            store.budget_snapshot(tenant(2)).await,
+            Ok(BudgetSnapshot {
+                spent_micro_usd: 0,
+                reserved_micro_usd: 600,
+            })
+        );
+
+        // Second request needing 401 exceeds cap -> BudgetExceeded with committed = 600, zero mutation.
+        paid.reserve_micro_usd = 401;
+        assert_eq!(
+            store.lease_and_reserve(&paid).await,
+            Ok(LeaseOutcome::BudgetExceeded {
+                committed_micro_usd: 600
+            })
+        );
+        assert_eq!(
+            store.budget_snapshot(tenant(2)).await,
+            Ok(BudgetSnapshot {
+                spent_micro_usd: 0,
+                reserved_micro_usd: 600,
+            })
+        );
+
+        // Exact boundary (600 + 400 == 1000) succeeds!
+        paid.reserve_micro_usd = 400;
+        assert_eq!(
+            store.lease_and_reserve(&paid).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 400
+            })
+        );
+
+        // Partial refund reconciliation: reserved 600, actual 250 -> refund 350.
+        let mut outcome = base_outcome(2, UpstreamOutcomeKind::Success);
+        outcome.reserved_micro_usd = 600;
+        outcome.actual_micro_usd = 250;
+        assert_eq!(
+            store.record_outcome(&outcome).await,
+            Ok(OutcomeResult {
+                refunded_micro_usd: 350,
+                breaker_opened: false,
+                key_disabled_alert: false,
+            })
+        );
+        assert_eq!(
+            store.budget_snapshot(tenant(2)).await,
+            Ok(BudgetSnapshot {
+                spent_micro_usd: 250,
+                reserved_micro_usd: 400,
+            })
+        );
+
+        // Underflow protection: releasing more than current reserved clamps reserved at 0.
+        let mut over_release = base_outcome(2, UpstreamOutcomeKind::Success);
+        over_release.reserved_micro_usd = 9_999;
+        over_release.actual_micro_usd = 100;
+        assert_eq!(
+            store.record_outcome(&over_release).await,
+            Ok(OutcomeResult {
+                refunded_micro_usd: 9_899,
+                breaker_opened: false,
+                key_disabled_alert: false,
+            })
+        );
+        assert_eq!(
+            store.budget_snapshot(tenant(2)).await,
+            Ok(BudgetSnapshot {
+                spent_micro_usd: 350,
+                reserved_micro_usd: 0,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn tpm_reconciliation_adds_only_positive_token_delta() {
+        let store = InMemoryQuotaStore::new();
+        let mut req = base_lease(3);
+        req.rpm_limit = None;
+        req.rpd_limit = None;
+        req.tpm_limit = Some(1_000);
+        req.estimated_tokens = 200;
+        req.preemptive_pct = 100;
+
+        assert_eq!(
+            store.lease_and_reserve(&req).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+
+        // Actual (850) > estimated (200) adds +650, bringing TPM to 850.
+        let mut outcome = base_outcome(3, UpstreamOutcomeKind::Success);
+        outcome.estimated_tokens = 200;
+        outcome.actual_tokens = 850;
+        store.record_outcome(&outcome).await.unwrap();
+
+        // Now 85% pre-emption triggers at 850 / 1000!
+        req.preemptive_pct = 85;
+        req.estimated_tokens = 10;
+        assert_eq!(
+            store.lease_and_reserve(&req).await,
+            Ok(LeaseOutcome::Preempted85Pct)
+        );
+
+        // Large unlimited counter updates saturate without debug overflow panic.
+        let mut huge = base_lease(33);
+        huge.rpm_limit = None;
+        huge.tpm_limit = None;
+        huge.rpd_limit = None;
+        huge.estimated_tokens = MAX_LUA_SAFE_INT;
+        for _ in 0..4 {
+            assert_eq!(
+                store.lease_and_reserve(&huge).await,
+                Ok(LeaseOutcome::Leased {
+                    reserved_micro_usd: 0
+                })
+            );
+        }
+        let mut huge_out = base_outcome(33, UpstreamOutcomeKind::Success);
+        huge_out.estimated_tokens = 0;
+        huge_out.actual_tokens = MAX_LUA_SAFE_INT;
+        assert_eq!(
+            store.record_outcome(&huge_out).await,
+            Ok(OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: false,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_cooldown_half_open_and_permanent_disablement() {
+        let store = InMemoryQuotaStore::new();
+        let t0 = 1_700_000_000_000_u64;
+
+        let mut fail = base_outcome(4, UpstreamOutcomeKind::TransientError);
+        fail.now_ms = t0;
+        fail.failure_threshold = 2;
+        fail.cooldown_ms = 10_000;
+
+        // 1st transient failure does not open breaker yet.
+        assert_eq!(
+            store.record_outcome(&fail).await,
+            Ok(OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: false,
+            })
+        );
+
+        // 2nd transient failure opens breaker until t0 + 10_000.
+        fail.now_ms = t0 + 100;
+        assert_eq!(
+            store.record_outcome(&fail).await,
+            Ok(OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: true,
+                key_disabled_alert: false,
+            })
+        );
+        let expected_until = t0 + 10_100;
+
+        // During cooldown, lease is rejected.
+        let mut lease = base_lease(4);
+        lease.now_ms = t0 + 5_000;
+        lease.half_open_probes = 1;
+        assert_eq!(
+            store.lease_and_reserve(&lease).await,
+            Ok(LeaseOutcome::Cooldown {
+                until_ms: expected_until
+            })
+        );
+
+        // At cooldown expiry, exactly 1 half-open probe is admitted; concurrent 2nd probe gets Cooldown.
+        lease.now_ms = expected_until;
+        assert_eq!(
+            store.lease_and_reserve(&lease).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+        assert_eq!(
+            store.lease_and_reserve(&lease).await,
+            Ok(LeaseOutcome::Cooldown {
+                until_ms: expected_until
+            })
+        );
+
+        // Half-open probe fails transiently -> immediately re-opens breaker even if threshold were huge!
+        fail.now_ms = expected_until + 50;
+        fail.failure_threshold = 100;
+        assert_eq!(
+            store.record_outcome(&fail).await,
+            Ok(OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: true,
+                key_disabled_alert: false,
+            })
+        );
+        let reopened_until = expected_until + 50 + 10_000;
+        lease.now_ms = expected_until + 100;
+        assert_eq!(
+            store.lease_and_reserve(&lease).await,
+            Ok(LeaseOutcome::Cooldown {
+                until_ms: reopened_until
+            })
+        );
+
+        // After second cooldown, probe succeeds -> breaker closes and multiple requests succeed.
+        lease.now_ms = reopened_until;
+        assert_eq!(
+            store.lease_and_reserve(&lease).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+        let mut ok = base_outcome(4, UpstreamOutcomeKind::Success);
+        ok.now_ms = reopened_until + 10;
+        assert_eq!(
+            store.record_outcome(&ok).await,
+            Ok(OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: false,
+            })
+        );
+        lease.now_ms = reopened_until + 20;
+        for _ in 0..3 {
+            assert_eq!(
+                store.lease_and_reserve(&lease).await,
+                Ok(LeaseOutcome::Leased {
+                    reserved_micro_usd: 0
+                })
+            );
+        }
+
+        // Permanent 401/403 disables key immediately and emits alert.
+        let mut perm = base_outcome(4, UpstreamOutcomeKind::PermanentAuthError);
+        perm.now_ms = reopened_until + 30;
+        assert_eq!(
+            store.record_outcome(&perm).await,
+            Ok(OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: true,
+            })
+        );
+        lease.now_ms = reopened_until + 1_000_000;
+        assert_eq!(
+            store.lease_and_reserve(&lease).await,
+            Ok(LeaseOutcome::KeyDisabled)
+        );
+    }
+
+    #[tokio::test]
+    async fn tenant_isolation_and_outage_fail_closed() {
+        let store = InMemoryQuotaStore::new();
+
+        // Exhaust and disable tenant 10; tenant 11 remains completely unaffected.
+        let mut perm_a = base_outcome(10, UpstreamOutcomeKind::PermanentAuthError);
+        perm_a.actual_micro_usd = 5_000;
+        store.record_outcome(&perm_a).await.unwrap();
+
+        assert_eq!(
+            store.lease_and_reserve(&base_lease(10)).await,
+            Ok(LeaseOutcome::KeyDisabled)
+        );
+        assert_eq!(
+            store.lease_and_reserve(&base_lease(11)).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+        assert_eq!(
+            store.budget_snapshot(tenant(11)).await,
+            Ok(BudgetSnapshot::default())
+        );
+
+        // Outage injection fails closed on all operations (I-17).
+        assert!(!store.is_unavailable());
+        store.set_unavailable(true);
+        assert!(store.is_unavailable());
+        assert_eq!(
+            store.lease_and_reserve(&base_lease(11)).await,
+            Err(QuotaStoreError::StoreUnavailable)
+        );
+        assert_eq!(
+            store
+                .record_outcome(&base_outcome(11, UpstreamOutcomeKind::Success))
+                .await,
+            Err(QuotaStoreError::StoreUnavailable)
+        );
+        assert_eq!(
+            store.budget_snapshot(tenant(11)).await,
+            Err(QuotaStoreError::StoreUnavailable)
+        );
+        store.set_unavailable(false);
+        assert_eq!(
+            store.lease_and_reserve(&base_lease(11)).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+    }
+
+    #[test]
+    fn sha1_matches_fips_180_4_vectors() {
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            sha1_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+    }
+
+    #[test]
+    fn validates_keys_inputs_and_cross_tenant_prefixes() {
+        let a = tenant(0xAA);
+        let b = tenant(0xBB);
+        let prefix_a = a.prefix();
+        let key_a = a.key("budget").unwrap();
+        let key_b = b.key("budget").unwrap();
+
+        assert_eq!(verify_keys_belong_to_prefix(&prefix_a, &[&key_a]), Ok(()));
+        assert_eq!(
+            verify_keys_belong_to_prefix(&prefix_a, &[&key_a, &key_b]),
+            Err(QuotaStoreError::CrossTenantKey)
+        );
+        assert_eq!(
+            verify_keys_belong_to_prefix("", &[&key_a]),
+            Err(QuotaStoreError::CrossTenantKey)
+        );
+        assert_eq!(
+            verify_keys_belong_to_prefix(NIL_TENANT_PREFIX, &[&format!("{NIL_TENANT_PREFIX}x")]),
+            Err(QuotaStoreError::CrossTenantKey)
+        );
+        assert_eq!(
+            verify_keys_belong_to_prefix(&prefix_a, &[]),
+            Err(QuotaStoreError::CrossTenantKey)
+        );
+
+        // Segment injection rejected before any store call.
+        assert_eq!(
+            LeaseKeys::build(a, "openai:evil", "key-1", 0),
+            Err(QuotaStoreError::InvalidKey(
+                KeyError::InvalidResourceDelimiter
+            ))
+        );
+        assert_eq!(
+            LeaseKeys::build(a, "openai", "key*", 0),
+            Err(QuotaStoreError::InvalidKey(
+                KeyError::InvalidResourceCharacter
+            ))
+        );
+        assert_eq!(
+            OutcomeKeys::build(a, "openai", "key with space", 0),
+            Err(QuotaStoreError::InvalidKey(
+                KeyError::InvalidResourceCharacter
+            ))
+        );
+
+        // Input validation boundaries.
+        let mut bad_pct = base_lease(1);
+        bad_pct.preemptive_pct = 0;
+        assert!(matches!(
+            validate_lease_request(&bad_pct),
+            Err(QuotaStoreError::InvalidInput(_))
+        ));
+        bad_pct.preemptive_pct = 101;
+        assert!(matches!(
+            validate_lease_request(&bad_pct),
+            Err(QuotaStoreError::InvalidInput(_))
+        ));
+
+        let mut bad_lim = base_lease(1);
+        bad_lim.rpm_limit = Some(MAX_LUA_QUOTA_VALUE + 1);
+        assert!(matches!(
+            validate_lease_request(&bad_lim),
+            Err(QuotaStoreError::InvalidInput(_))
+        ));
+
+        let mut bad_outcome = base_outcome(1, UpstreamOutcomeKind::Success);
+        bad_outcome.failure_threshold = 0;
+        assert!(matches!(
+            validate_outcome_request(&bad_outcome),
+            Err(QuotaStoreError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn errors_and_redis_store_debug_redact_secrets() {
+        let secret = "super-secret-redis-pass-CANARY-9911";
+        let pw = RedisPassword::new(secret);
+        let client = client_for_tcp("127.0.0.1", 6379, Some(&pw)).unwrap();
+        let store = RedisQuotaStore::new(client, Duration::from_millis(250));
+        let detector = LeakDetector::new([secret]).unwrap();
+
+        let dbg = format!("{store:?}");
+        assert!(dbg.contains("RedisQuotaStore"));
+        assert_eq!(detector.scan_text("redis_quota_store_debug", &dbg), Ok(()));
+
+        let errors = [
+            QuotaStoreError::InvalidKey(KeyError::EmptyResource),
+            QuotaStoreError::InvalidInput("bad"),
+            QuotaStoreError::CrossTenantKey,
+            QuotaStoreError::PermissionDenied,
+            QuotaStoreError::StoreUnavailable,
+            QuotaStoreError::ProtocolError,
+        ];
+        let rendered: HashSet<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(rendered.len(), errors.len());
+        for err in errors {
+            assert_eq!(detector.scan_text("err_dbg", &format!("{err:?}")), Ok(()));
+            assert_eq!(detector.scan_text("err_disp", &format!("{err}")), Ok(()));
+        }
+    }
+
+    #[tokio::test]
+    async fn redis_quota_store_fails_closed_on_closed_stalled_and_error_sockets() {
+        // 1. Stalled TCP listener times out -> StoreUnavailable.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = client_for_tcp("127.0.0.1", port, None).unwrap();
+        let store = RedisQuotaStore::new(client, Duration::from_millis(50));
+        assert_eq!(
+            store.lease_and_reserve(&base_lease(20)).await,
+            Err(QuotaStoreError::StoreUnavailable)
+        );
+        assert_eq!(
+            store
+                .record_outcome(&base_outcome(20, UpstreamOutcomeKind::Success))
+                .await,
+            Err(QuotaStoreError::StoreUnavailable)
+        );
+        assert_eq!(
+            store.budget_snapshot(tenant(20)).await,
+            Err(QuotaStoreError::StoreUnavailable)
+        );
+
+        // 2. Closed port -> StoreUnavailable.
+        drop(listener);
+        assert_eq!(
+            store.lease_and_reserve(&base_lease(20)).await,
+            Err(QuotaStoreError::StoreUnavailable)
+        );
+
+        // 3. NOAUTH reply -> StoreUnavailable.
+        let (noauth_port, handle) =
+            spawn_mock_redis(1, |_| b"-NOAUTH Authentication required.\r\n");
+        let noauth_store = RedisQuotaStore::new(
+            client_for_tcp("127.0.0.1", noauth_port, None).unwrap(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            noauth_store.lease_and_reserve(&base_lease(20)).await,
+            Err(QuotaStoreError::StoreUnavailable)
+        );
+        drop(noauth_store);
+        handle.join().unwrap();
+
+        // 4. NOPERM reply -> PermissionDenied (I-03 ACL enforcement).
+        let (noperm_port, handle) = spawn_mock_redis(1, |_| {
+            b"-NOPERM this user has no permissions to access keys\r\n"
+        });
+        let noperm_store = RedisQuotaStore::new(
+            client_for_tcp("127.0.0.1", noperm_port, None).unwrap(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            noperm_store.lease_and_reserve(&base_lease(20)).await,
+            Err(QuotaStoreError::PermissionDenied)
+        );
+        drop(noperm_store);
+        handle.join().unwrap();
+
+        // 5. ERR_CROSS_TENANT_KEY reply (both bare code and Redis 7 `-ERR ERR_CROSS_TENANT_KEY`) -> CrossTenantKey.
+        let (cross_port, handle) = spawn_mock_redis(2, |args| {
+            let cmd = args.first().map_or("", String::as_str);
+            if cmd.eq_ignore_ascii_case("EVALSHA") {
+                b"-ERR ERR_CROSS_TENANT_KEY\r\n"
+            } else {
+                b"-ERR_CROSS_TENANT_KEY\r\n"
+            }
+        });
+        let cross_store = RedisQuotaStore::new(
+            client_for_tcp("127.0.0.1", cross_port, None).unwrap(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            cross_store.lease_and_reserve(&base_lease(20)).await,
+            Err(QuotaStoreError::CrossTenantKey)
+        );
+        assert_eq!(
+            cross_store
+                .record_outcome(&base_outcome(20, UpstreamOutcomeKind::Success))
+                .await,
+            Err(QuotaStoreError::CrossTenantKey)
+        );
+        drop(cross_store);
+        handle.join().unwrap();
+
+        // 6. Valid EVALSHA (including NOSCRIPT -> EVAL reload) & HMGET replies parse cleanly.
+        let (ok_port, handle) = spawn_mock_redis(3, |args| {
+            let cmd = args.first().map_or("", String::as_str);
+            if cmd.eq_ignore_ascii_case("HMGET") {
+                b"*2\r\n$3\r\n125\r\n$3\r\n375\r\n"
+            } else if cmd.eq_ignore_ascii_case("EVALSHA") && args.len() > 2 && args[2] == "5" {
+                b"-NOSCRIPT No matching script. Please use EVAL.\r\n"
+            } else if cmd.eq_ignore_ascii_case("EVAL") && args.len() > 2 && args[2] == "5" {
+                b"*2\r\n$6\r\nLEASED\r\n:500\r\n"
+            } else {
+                b"*3\r\n:200\r\n:0\r\n:1\r\n"
+            }
+        });
+        let ok_store = RedisQuotaStore::new(
+            client_for_tcp("127.0.0.1", ok_port, None).unwrap(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            ok_store.lease_and_reserve(&base_lease(20)).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 500
+            })
+        );
+        assert_eq!(
+            ok_store
+                .record_outcome(&base_outcome(20, UpstreamOutcomeKind::PermanentAuthError))
+                .await,
+            Ok(OutcomeResult {
+                refunded_micro_usd: 200,
+                breaker_opened: false,
+                key_disabled_alert: true,
+            })
+        );
+        assert_eq!(
+            ok_store.budget_snapshot(tenant(20)).await,
+            Ok(BudgetSnapshot {
+                spent_micro_usd: 125,
+                reserved_micro_usd: 375,
+            })
+        );
+        drop(ok_store);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_paid_leases_never_exceed_budget_cap() {
+        const WORKERS: usize = 16;
+        let store = InMemoryQuotaStore::new();
+        let barrier = std::sync::Barrier::new(WORKERS);
+
+        let outcomes: Vec<LeaseOutcome> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    let store = store.clone();
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_time()
+                            .build()
+                            .unwrap();
+                        let mut req = base_lease(99);
+                        req.is_paid = true;
+                        req.budget_cap_micro_usd = Some(500);
+                        req.reserve_micro_usd = 100;
+                        barrier.wait();
+                        rt.block_on(store.lease_and_reserve(&req)).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let leased = outcomes
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    LeaseOutcome::Leased {
+                        reserved_micro_usd: 100
+                    }
+                )
+            })
+            .count();
+        let exceeded = outcomes
+            .iter()
+            .filter(|o| matches!(o, LeaseOutcome::BudgetExceeded { .. }))
+            .count();
+        assert_eq!(leased, 5);
+        assert_eq!(exceeded, WORKERS - 5);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        assert_eq!(
+            rt.block_on(store.budget_snapshot(tenant(99))).unwrap(),
+            BudgetSnapshot {
+                spent_micro_usd: 0,
+                reserved_micro_usd: 500,
+            }
+        );
+    }
+}
