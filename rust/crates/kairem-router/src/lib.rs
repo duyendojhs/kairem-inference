@@ -1079,6 +1079,174 @@ mod tests {
             RouteError::PricingOverflow
         );
     }
+
+    #[tokio::test]
+    async fn affinity_key_bytes_weighted_score_and_debug_formatting() {
+        let key_a = PrefixAffinityKey::new([0x11; 32]);
+        let key_b = PrefixAffinityKey::new([0x22; 32]);
+        assert_eq!(key_a.as_bytes(), &[0x11; 32]);
+        assert_ne!(key_a.as_bytes(), key_b.as_bytes());
+        assert_eq!(format!("{key_a:?}"), "PrefixAffinityKey([redacted])");
+        assert_eq!(format!("{key_a}"), "[redacted]");
+
+        let fp_a = prefix_fingerprint(&key_a, TENANT_A, b"sys");
+        let fp_b = prefix_fingerprint(&key_b, TENANT_A, b"sys");
+        assert_ne!(fp_a, fp_b);
+
+        // Weighted score scales proportionally with weight and shifts cleanly.
+        let low = affinity_score(&fp_a, "openai", "k1", 1);
+        let high = affinity_score(&fp_a, "openai", "k1", 10_000);
+        assert!(high > low);
+        assert_eq!(affinity_score(&fp_a, "openai", "k1", 0), 0);
+
+        let policy =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::StrictFree, None)]).unwrap();
+        let handle = RouterHandle::new(RoutingSnapshot::new(policy, ModelRegistry::new()));
+        assert!(format!("{handle:?}").contains("RouterHandle"));
+        let router = Router::new(handle, InMemoryQuotaStore::new());
+        assert!(format!("{router:?}").contains("Router"));
+    }
+
+    #[tokio::test]
+    async fn free_then_paid_no_candidates_vs_paid_only_unset_cap_and_failed_paid_billing() {
+        // 1. FreeThenPaid with unset cap and NO candidates at all -> NoEligibleCandidate.
+        let policy_unset =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::FreeThenPaid, None)]).unwrap();
+        let empty_router = Router::new(
+            RouterHandle::new(RoutingSnapshot::new(
+                policy_unset.clone(),
+                ModelRegistry::new(),
+            )),
+            InMemoryQuotaStore::new(),
+        );
+        assert_eq!(
+            empty_router
+                .dispatch::<(), _, _>(&make_req(TENANT_A), |_| async { panic!("none") })
+                .await
+                .expect_err("no candidates"),
+            RouteError::NoEligibleCandidate
+        );
+
+        // 2. FreeThenPaid with unset cap and ONLY Tier2Paid endpoints -> BudgetCapUnset.
+        let mut paid_only_reg = ModelRegistry::new();
+        paid_only_reg
+            .register(make_endpoint(
+                "openai",
+                "paid-1",
+                CostTier::Tier2Paid,
+                None,
+                100,
+            ))
+            .unwrap();
+        let paid_unset_router = Router::new(
+            RouterHandle::new(RoutingSnapshot::new(policy_unset, paid_only_reg)),
+            InMemoryQuotaStore::new(),
+        );
+        assert_eq!(
+            paid_unset_router
+                .dispatch::<(), _, _>(&make_req(TENANT_A), |_| async { panic!("unset cap") })
+                .await
+                .expect_err("cap unset"),
+            RouteError::BudgetCapUnset
+        );
+
+        // 3. Failed paid attempt with partial prompt tokens still records actual paid spend.
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint(
+            "openai",
+            "paid-bill",
+            CostTier::Tier2Paid,
+            None,
+            100,
+        ))
+        .unwrap();
+        let policy_paid =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(100_000))])
+                .unwrap();
+        let store = InMemoryQuotaStore::new();
+        let router = Router::new(
+            RouterHandle::new(RoutingSnapshot::new(policy_paid, reg)),
+            store.clone(),
+        );
+        let err = router
+            .dispatch::<(), _, _>(&make_req(TENANT_A), |_| async {
+                UpstreamOutcome::Failed {
+                    status: 400,
+                    first_byte_emitted: false,
+                    actual_prompt_tokens: 1_000,
+                    actual_output_tokens: 0,
+                }
+            })
+            .await
+            .expect_err("400 non-retryable");
+        assert!(matches!(
+            err,
+            RouteError::UpstreamNonRetryable { status: 400, .. }
+        ));
+        let snap = store
+            .budget_snapshot(TenantNamespace::try_new(TENANT_A).unwrap())
+            .await
+            .expect("snapshot");
+        assert!(snap.spent_micro_usd > 0);
+        assert_eq!(snap.reserved_micro_usd, 0);
+    }
+
+    #[tokio::test]
+    async fn retry_wraps_across_candidates_and_honors_backoff_sleep() {
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint(
+            "prov-a",
+            "k1",
+            CostTier::Tier1Free,
+            None,
+            100,
+        ))
+        .unwrap();
+        reg.register(make_endpoint("prov-b", "k2", CostTier::Tier1Free, None, 50))
+            .unwrap();
+
+        let mut rule = make_rule(SpendMode::StrictFree, None);
+        rule.retry = RetryPolicy::try_new(3, 1, 2).unwrap();
+        rule.breaker = CircuitBreakerPolicy::try_new(5, 10_000, 1).unwrap();
+        let policy = CompiledPolicy::compile_rules(vec![rule]).unwrap();
+
+        let router = Router::new(
+            RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+            InMemoryQuotaStore::new(),
+        )
+        .with_backoff_sleep(true);
+
+        let visited = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let visited_ref = Arc::clone(&visited);
+        let res = router
+            .dispatch(&make_req(TENANT_A), |target| {
+                let id = target.endpoint.key_id.clone();
+                let attempt = target.attempt;
+                let visited_ref = Arc::clone(&visited_ref);
+                async move {
+                    visited_ref.lock().unwrap().push(id);
+                    if attempt < 3 {
+                        UpstreamOutcome::Failed {
+                            status: 503,
+                            first_byte_emitted: false,
+                            actual_prompt_tokens: 0,
+                            actual_output_tokens: 0,
+                        }
+                    } else {
+                        UpstreamOutcome::Success {
+                            value: "ok",
+                            actual_prompt_tokens: 10,
+                            actual_output_tokens: 5,
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("succeeds on 3rd attempt after wrapping");
+
+        assert_eq!(res.attempts, 3);
+        assert_eq!(*visited.lock().unwrap(), vec!["k1", "k2", "k1"]);
+    }
 }
 
 #[cfg(kani)]
