@@ -9,12 +9,16 @@ publish = false
 [dependencies]
 http = "1"
 kairem-ir = { path = "../kairem-ir" }
+kairem-profiles = { path = "../kairem-profiles" }
 kairem-proto-anthropic = { path = "../kairem-proto-anthropic" }
 kairem-proto-gemini = { path = "../kairem-proto-gemini" }
 kairem-proto-ollama = { path = "../kairem-proto-ollama" }
 kairem-proto-openai = { path = "../kairem-proto-openai" }
+kairem-registry = { path = "../kairem-registry" }
+kairem-router = { path = "../kairem-router" }
 kairem-security = { path = "../kairem-security" }
 kairem-sse = { path = "../kairem-sse" }
+kairem-storage = { path = "../kairem-storage" }
 memchr = "2"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }

@@ -63,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [kairem-ir, kairem-sse, kairem-security]
+        crate: [kairem-ir, kairem-sse, kairem-security, kairem-profiles, kairem-registry, kairem-router]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -124,7 +124,10 @@ jobs:
             -p kairem-ir \
             -p kairem-security \
             -p kairem-sse \
-            -p kairem-gateway
+            -p kairem-gateway \
+            -p kairem-profiles \
+            -p kairem-registry \
+            -p kairem-router
 
   notify-failure:
     name: Report Nightly Failure
