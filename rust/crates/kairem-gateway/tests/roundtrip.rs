@@ -6,9 +6,7 @@ use std::borrow::Cow;
 use kairem_gateway::pipeline::{
     GatewayRoute, StreamTranslator, codec_for, translate_request, translate_response,
 };
-use kairem_ir::{
-    ContentBlock, Dialect, FinishReason, ProtocolCodec, StreamEvent,
-};
+use kairem_ir::{ContentBlock, Dialect, FinishReason, ProtocolCodec, StreamEvent};
 use kairem_sse::{SseDecoder, SseEvent};
 
 const ALL_DIALECTS: [Dialect; 4] = [
@@ -144,11 +142,8 @@ fn client_route_round_trips_request_response_and_stream_for_all_pairs() {
     for client in ALL_DIALECTS {
         let client_codec = codec_for(client);
         let client_request = request_wire(client);
-        let request_out = translate_request(
-            &GatewayRoute::direct(client, client),
-            client_request,
-        )
-        .expect("same-dialect request fast path");
+        let request_out = translate_request(&GatewayRoute::direct(client, client), client_request)
+            .expect("same-dialect request fast path");
         assert!(matches!(request_out, Cow::Borrowed(_)));
 
         for upstream in ALL_DIALECTS {
@@ -166,7 +161,11 @@ fn client_route_round_trips_request_response_and_stream_for_all_pairs() {
                 .decode_request(&upstream_request)
                 .expect("decode upstream request");
             assert_eq!(decoded_request.model, "m", "{client:?}->{upstream:?}");
-            assert_eq!(decoded_request.max_tokens, Some(17), "{client:?}->{upstream:?}");
+            assert_eq!(
+                decoded_request.max_tokens,
+                Some(17),
+                "{client:?}->{upstream:?}"
+            );
             assert_eq!(
                 decoded_request.messages[0].content,
                 vec![ContentBlock::Text {

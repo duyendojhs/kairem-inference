@@ -129,6 +129,17 @@ impl GatewayRoute {
         }
     }
 
+    /// Reverse the wire direction for upstream responses and stream chunks.
+    /// Low-level translation functions take a directional route in both cases.
+    #[must_use]
+    pub const fn response_route(self) -> Self {
+        Self {
+            ingress: self.egress,
+            egress: self.ingress,
+            ..self
+        }
+    }
+
     /// Converts this typed gateway route into its canonical [`Route`] representation.
     #[must_use]
     pub const fn as_ir_route(&self) -> Route<'static> {
