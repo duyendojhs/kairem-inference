@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Verify cross-document consistency across ADRs, traceability, architecture, ownership, and skills."""
 from __future__ import annotations
-import argparse, re, sys, tempfile
+import argparse, json, re, sys, tempfile
 from pathlib import Path
 
 INV_RE, ADR_RE = re.compile(r"\bI-\d{2}\b"), re.compile(r"\bADR-\d{3}\b")
 ADR_LINK_RE = re.compile(r"\[ADR-\d{3}\]\(([^)]+)\)")
 CRATE_RE = re.compile(r"\bkairem-[a-z][a-z0-9-]*[a-z0-9]\b(?!-\{|\*)")
+HANDOFF_VERIFIER_RE = re.compile(r"^- \*\*`(I-\d{2})` \(Active / (?:Full|Partial)[^)]*\):\*\* (.+)$")
+HANDOFF_ACTIVE_COUNT_RE = re.compile(r"`(\d+)/(\d+)` Active")
 VALID_ADRS = {f"ADR-{n:03d}" for n in range(1, 13)}
 
 
@@ -32,11 +34,48 @@ def _check_skill_yaml(path: Path, rel: Path) -> list[str]:
     return errs
 
 
+def _check_handoff_matrix(root: Path) -> list[str]:
+    handoff = root / "docs/HANDOFF.md"
+    matrix = root / "docs/04-quality/invariant-matrix.json"
+    if not handoff.is_file() or not matrix.is_file():
+        return [f"missing {p.relative_to(root).as_posix()}" for p in (handoff, matrix) if not p.is_file()]
+    try:
+        invariants = json.loads(matrix.read_text(encoding="utf-8")).get("invariants", [])
+    except ValueError as exc:
+        return [f"invalid invariant-matrix.json: {exc}"]
+    active = {it["id"]: it for it in invariants if it.get("status") == "active"}
+    found: dict[str, list[str]] = {}
+    errs: list[str] = []
+    for line in handoff.read_text(encoding="utf-8").splitlines():
+        match = HANDOFF_VERIFIER_RE.match(line)
+        if not match:
+            continue
+        iid, tail = match.groups()
+        if iid in found:
+            errs.append(f"docs/HANDOFF.md: duplicate active verifier entry for {iid}")
+        found[iid] = re.findall(r"`([^`]+)`", tail)
+    for iid in sorted(set(active) - set(found)):
+        errs.append(f"docs/HANDOFF.md: missing active verifier entry for {iid}")
+    for iid in sorted(set(found) - set(active)):
+        errs.append(f"docs/HANDOFF.md: unknown or non-active invariant entry: {iid}")
+    for iid in sorted(set(active) & set(found)):
+        declared = active[iid].get("verifier", [])
+        expected = [declared] if isinstance(declared, str) else declared
+        if found[iid] != expected:
+            errs.append(f"docs/HANDOFF.md: {iid} verifier mismatch: handoff={found[iid]} matrix={expected}")
+    count = HANDOFF_ACTIVE_COUNT_RE.search(handoff.read_text(encoding="utf-8"))
+    if not count:
+        errs.append("docs/HANDOFF.md: missing active invariant count")
+    elif (int(count.group(1)), int(count.group(2))) != (len(active), len(invariants)):
+        errs.append(f"docs/HANDOFF.md: active invariant count mismatch: handoff={count.group(1)}/{count.group(2)} matrix={len(active)}/{len(invariants)}")
+    return errs
+
+
 def check_repo(root: Path) -> list[str]:
     req = ("docs/BUILD-CONTRACT.md", "docs/adr/README.md", "docs/traceability.md",
            "docs/02-architecture/architecture.md", ".ai/ownership.json", ".ai/workflows/org-20-agents.md")
     if missing := [f"missing {r}" for r in req if not (root / r).is_file()]: return missing
-    errs: list[str] = []
+    errs: list[str] = _check_handoff_matrix(root)
     contract_invs = set(INV_RE.findall((root / "docs/BUILD-CONTRACT.md").read_text(encoding="utf-8")))
     readme_txt = (root / "docs/adr/README.md").read_text(encoding="utf-8")
     readme_map: dict[str, set[str]] = {}
@@ -77,17 +116,30 @@ def check_repo(root: Path) -> list[str]:
 
 
 def run_self_tests() -> int:
+    def handoff_with(*, count: str = "19/19", drop: str = "", extra: str = "", replace: tuple[str, str] | None = None) -> str:
+        body = "\n".join(f"- **`I-{n:02d}` (Active / Full):** `scripts/v.py`" for n in range(1, 20) if f"I-{n:02d}" != drop)
+        if replace:
+            body = body.replace(*replace)
+        header = f"### Active Invariant Verifiers (`docs/04-quality/invariant-matrix.json`, `{count}` Active, Zero Skips)"
+        return "\n".join([header, body] + ([extra] if extra else [])) + "\n"
+
     def run_case(adr1_inv: str = "I-01", skill_fm: str = '# header comment\n\nname: demo\ndescription: "Valid: ok"', skill_body: str = "Use I-01.\n",
                  org_txt: str = "`kairem-ir`\n", own_txt: str = '{"paths":["rust/crates/kairem-ir/**"]}\n', drop_trace_adr: bool = False,
-                 raw_skill: str | None = None) -> list[str]:
+                 raw_skill: str | None = None, handoff_txt: str | None = None, matrix_txt: str | None = None,
+                 drop_handoff: bool = False) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             r = Path(tmp)
-            for d in ("docs/adr", "docs/02-architecture", ".ai/workflows", ".ai/skills/demo"): (r / d).mkdir(parents=True)
+            for d in ("docs/adr", "docs/02-architecture", "docs/04-quality", ".ai/workflows", ".ai/skills/demo"): (r / d).mkdir(parents=True)
             invs = [f"I-{n:02d}" for n in range(1, 20)]
             (r / "docs/BUILD-CONTRACT.md").write_text(" ".join(invs), encoding="utf-8")
             (r / "docs/02-architecture/architecture.md").write_text("`kairem-ir`\n", encoding="utf-8")
             (r / ".ai/ownership.json").write_text(own_txt, encoding="utf-8")
             (r / ".ai/workflows/org-20-agents.md").write_text(org_txt, encoding="utf-8")
+            matrix_invs = [{"id": i, "status": "active", "verifier": "scripts/v.py" if i == "I-05" else ["scripts/v.py"]} for i in invs]
+            (r / "docs/04-quality/invariant-matrix.json").write_text(
+                matrix_txt if matrix_txt is not None else json.dumps({"owner": "@duyendojhs", "invariants": matrix_invs}), encoding="utf-8")
+            if not drop_handoff:
+                (r / "docs/HANDOFF.md").write_text(handoff_txt if handoff_txt is not None else handoff_with(), encoding="utf-8")
             rows = []
             for n in range(1, 13):
                 inv = adr1_inv if n == 1 else "I-01"
@@ -101,6 +153,14 @@ def run_self_tests() -> int:
 
     cases = [
         ("pos_all_consistent", run_case(), None),
+        ("neg_handoff_verifier_mismatch", run_case(handoff_txt=handoff_with(replace=("`scripts/v.py`", "`scripts/other.py`"))), "docs/HANDOFF.md: I-01 verifier mismatch"),
+        ("neg_handoff_missing_entry", run_case(handoff_txt=handoff_with(drop="I-19")), "docs/HANDOFF.md: missing active verifier entry for I-19"),
+        ("neg_handoff_unknown_entry", run_case(handoff_txt=handoff_with(extra="- **`I-99` (Active / Full):** `scripts/v.py`")), "docs/HANDOFF.md: unknown or non-active invariant entry: I-99"),
+        ("neg_handoff_duplicate_entry", run_case(handoff_txt=handoff_with(extra="- **`I-01` (Active / Full):** `scripts/v.py`")), "docs/HANDOFF.md: duplicate active verifier entry for I-01"),
+        ("neg_handoff_count_mismatch", run_case(handoff_txt=handoff_with(count="18/19")), "docs/HANDOFF.md: active invariant count mismatch"),
+        ("neg_handoff_missing_count", run_case(handoff_txt="# Handoff\n- **`I-01` (Active / Full):** `scripts/v.py`\n"), "docs/HANDOFF.md: missing active invariant count"),
+        ("neg_handoff_absent", run_case(drop_handoff=True), "missing docs/HANDOFF.md"),
+        ("neg_matrix_invalid_json", run_case(matrix_txt="{"), "invalid invariant-matrix.json"),
         ("neg_adr_readme_mismatch", run_case(adr1_inv="I-02"), "ADR-001 Linked Invariants mismatch"),
         ("neg_missing_adr_in_traceability", run_case(drop_trace_adr=True), "docs/traceability.md missing ADR-012"),
         ("neg_unknown_invariant", run_case(skill_body="Checks I-99.\n"), "unknown invariant ID(s): I-99"),

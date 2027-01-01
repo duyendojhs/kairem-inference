@@ -28,6 +28,10 @@ Security fixes and vulnerability advisories are tracked in dedicated `### Securi
   - Implemented all 4 Wave 1 protocol codec crates (`kairem-proto-openai`, `kairem-proto-anthropic`, `kairem-proto-gemini`, `kairem-proto-ollama`) with `#![forbid(unsafe_code)]`, zero DOM expansion, and 1-byte UTF-8 SSE round-trips (`#126`, `#127`).
   - Wired multi-protocol zero-copy `Cow::Borrowed` fast-path (`kairem-gateway::pipeline`) with redacted `ProtocolError` and immediate `< 50ms` upstream abort propagation (`kairem-gateway::abort`, resilient to full-channel backpressure) (`#128`).
   - Activated offline deterministic invariant suites `i05_lossless_fast_path.rs`, `i06_semantic_integrity.rs` (4x4 matrix), `i07_sse_utf8.rs`, `i08_abort_propagation.rs`, and 3rd `cargo-fuzz` harness `sse_decoder` (`#129`), verified in Nightly run `53052463188` (`kairem-ir` 100.0%, `kairem-sse` 97.5%, `kairem-security` 100.0%; B1 `4.47x`, B3 `55.80x` vs Python).
+  - **Sprint S2.1 — Protocol Compatibility, Lifecycles, NDJSON & Official SDK Hardening (`#142`–`#147`, `#149`, `#150`, `#151`):**
+    - Added independent literal provider wire fixtures (`provider_wire.rs`, `#142`), fail-closed multi-choice/candidate rejection (`alternatives.rs`, `#143`), sender-EOF cancellation liveness + loopback `http_abort.rs` (`#144`), and bounded `buffer.clamp(1, 64)` backpressure (`#146`).
+    - Implemented stateful Anthropic `MessageStream` lifecycle (`content_block_start`/`stop`, `message_stop`), OpenAI `[DONE]` terminal sealing, cumulative usage merging across all egress dialects (`#145`), native Ollama NDJSON framing (`framing.rs`, `ndjson.rs`, `#147`), and 16-pair bidirectional round-trip tests (`GatewayRoute::response_route`, `roundtrip.rs`, `#151`).
+    - Added isolated path-filtered `sdk-compat` CI job verifying official Python `openai` and `anthropic` SDKs offline against `sdk_wire` (`#149`), plus `docs/HANDOFF.md` ↔ `docs/04-quality/invariant-matrix.json` guard in `scripts/ci/check_docs_consistency.py` (`#150`), verified in Nightly run `53103303620` (`kairem-ir` 100.0%, `kairem-sse` 97.5%, `kairem-security` 100.0%; B1 `4.43x`, B3 `56.17x`).
 
 ### Security
 
