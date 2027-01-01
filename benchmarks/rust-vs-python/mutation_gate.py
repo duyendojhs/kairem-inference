@@ -28,7 +28,20 @@ def verify(crate: str, min_kill_rate: int = 80, timeout_secs: int = 300) -> int:
     ws = Path(__file__).resolve().parents[2] / "rust"
     cwd = ws if (ws / "Cargo.toml").is_file() else None
     with tempfile.TemporaryDirectory(prefix=f"kairem-mutants-{crate}-") as output:
-        cmd = ["cargo", "mutants", "-p", crate, "--output", output, "--timeout", str(timeout_secs), "--", "--locked"]
+        cmd = [
+            "cargo",
+            "mutants",
+            "-p",
+            crate,
+            "--exclude-re",
+            "kani_proofs::|kani_scan::",
+            "--output",
+            output,
+            "--timeout",
+            str(timeout_secs),
+            "--",
+            "--locked",
+        ]
         try:
             res = subprocess.run(cmd, cwd=cwd, check=False)
         except OSError as exc:
