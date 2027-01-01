@@ -65,8 +65,11 @@ jobs:
               - '.github/workflows/ci.yml'
             rust:
               - 'rust/**'
+              - 'tests/sdk/**'
               - 'compose*.yml'
               - '.github/nextest.toml'
+              - '.github/requirements-sdk.txt'
+              - '.github/sdk.in'
               - '.github/workflows/ci.yml'
               - 'scripts/ci/check_rust_boundaries.py'
               - 'scripts/ci/check_ci_gate_logic.py'
@@ -246,6 +249,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Set up Python 3.12 for SDK compatibility
+        if: runner.os == 'Linux'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
       - name: Load pinned toolchain
         run: rustc -Vv
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -270,6 +278,14 @@ jobs:
           cargo deny --locked check bans licenses sources
           cargo nextest run --workspace --locked --profile ci --config-file ../.github/nextest.toml --no-tests fail
           python ../scripts/ci/check_no_skips.py --junit target/nextest/ci/junit.xml
+      - name: Exercise official SDK clients offline
+        if: runner.os == 'Linux'
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          python -m pip install --no-cache-dir --no-deps --require-hashes -r ../.github/requirements-sdk.txt
+          cargo build --offline --locked -p kairem-gateway --example sdk_wire
+          python ../tests/sdk/test_sdk_streams.py -v
       - name: Cache sqlx-cli binary
         id: sqlx-cache
         if: runner.os == 'Linux'
