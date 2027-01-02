@@ -990,6 +990,10 @@ async fn graceful_shutdown_drains_inflight_request_and_rejects_new_connections()
     let server_task = tokio::spawn(server.serve(shutdown_rx));
 
     // Launch in-flight request and wait until it enters upstream.
+    let entered = upstream.entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+
     let bearer = format!("Bearer {API_KEY}");
     let req_bytes = post_request(
         "/v1/chat/completions",
@@ -998,13 +1002,15 @@ async fn graceful_shutdown_drains_inflight_request_and_rejects_new_connections()
     );
     let inflight_task = tokio::spawn(async move { send_http(addr, &req_bytes).await });
 
-    timeout(Duration::from_secs(2), upstream.entered.notified())
+    timeout(Duration::from_secs(2), entered)
         .await
         .expect("in-flight request entered upstream");
 
     // Trigger graceful shutdown -> listener drops immediately, rejecting new connections.
+    // Note: Windows loopback TCP SYN retries take ~2.05s before returning WSAECONNREFUSED,
+    // so allow up to 6s while still completing in <5ms on Linux.
     let _ = shutdown_tx.send(true);
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(6), async {
         loop {
             match TcpStream::connect(addr).await {
                 Err(_) => break,
