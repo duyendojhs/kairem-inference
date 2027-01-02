@@ -1,7 +1,8 @@
 /**
  * Typed Kairem Inference Gateway API client.
- * Defaults to https://api.kairem.com with Zero-Prompt-Retention (X-Kairem-ZPR: strict, I-01)
- * and deterministic offline demo fallback when no live gateway is attached (I-12).
+ * Defaults to live gateway mode (https://api.kairem.com or runtime /api/config apiBaseUrl)
+ * with Zero-Prompt-Retention (X-Kairem-ZPR: strict, I-01).
+ * Deterministic offline demo streaming is strictly opt-in (explicit Demo Mode only).
  */
 
 import { redactSecrets } from "./redaction";
@@ -33,25 +34,132 @@ export function getDialectEndpoint(dialect: Dialect, model: string): string {
   }
 }
 
-export function getGatewayBaseUrl(): string {
-  const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
-  return configured && configured.length > 0 ? configured.replace(/\/+$/, "") : DEFAULT_API_BASE_URL;
+/**
+ * Validates and normalizes a gateway base URL.
+ * Requires an explicit http:// or https:// scheme with no embedded credentials;
+ * falls back safely to DEFAULT_API_BASE_URL on invalid input (I-02 / I-04).
+ */
+export function normalizeGatewayBaseUrl(rawUrl?: string | null): string {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) {
+    return DEFAULT_API_BASE_URL;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return DEFAULT_API_BASE_URL;
+    }
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return DEFAULT_API_BASE_URL;
+  }
 }
 
+export function getGatewayBaseUrl(): string {
+  return normalizeGatewayBaseUrl(process.env.NEXT_PUBLIC_API_BASE_URL);
+}
+
+export function isDemoModeEnabled(): boolean {
+  return process.env.NEXT_PUBLIC_KAIREM_DEMO_MODE === "true";
+}
+
+export interface RuntimeGatewayConfig {
+  apiBaseUrl: string;
+  demoMode: boolean;
+}
+
+/**
+ * Fetches runtime container configuration from GET /api/config in browser context,
+ * falling back cleanly to build-time env defaults in SSR or offline unit tests.
+ */
+export async function fetchRuntimeGatewayConfig(
+  signal?: AbortSignal
+): Promise<RuntimeGatewayConfig> {
+  const fallback: RuntimeGatewayConfig = {
+    apiBaseUrl: getGatewayBaseUrl(),
+    demoMode: isDemoModeEnabled(),
+  };
+
+  if (typeof window === "undefined" || typeof fetch !== "function") {
+    return fallback;
+  }
+
+  try {
+    const response = await fetch("/api/config", {
+      method: "GET",
+      cache: "no-store",
+      signal,
+    });
+    if (!response.ok) {
+      return fallback;
+    }
+    const payload = (await response.json()) as Partial<RuntimeGatewayConfig>;
+    return {
+      apiBaseUrl: normalizeGatewayBaseUrl(
+        typeof payload.apiBaseUrl === "string" ? payload.apiBaseUrl : undefined
+      ),
+      demoMode: payload.demoMode === true,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export type GatewayHealthMode = "live" | "degraded" | "unreachable" | "demo";
+
 export interface GatewayHealthStatus {
-  mode: "live" | "offline-demo";
+  mode: GatewayHealthMode;
   baseUrl: string;
   zprEnforced: boolean;
   checkedAtIso: string;
+  httpStatus?: number;
 }
 
-export async function probeGatewayHealth(signal?: AbortSignal): Promise<GatewayHealthStatus> {
-  const baseUrl = getGatewayBaseUrl();
+export interface ProbeGatewayHealthOptions {
+  baseUrl?: string;
+  demoMode?: boolean;
+  signal?: AbortSignal;
+}
+
+function isAbortSignal(value: unknown): value is AbortSignal {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "aborted" in value &&
+    typeof (value as AbortSignal).addEventListener === "function"
+  );
+}
+
+export async function probeGatewayHealth(
+  signalOrOptions?: AbortSignal | ProbeGatewayHealthOptions
+): Promise<GatewayHealthStatus> {
+  const options: ProbeGatewayHealthOptions = isAbortSignal(signalOrOptions)
+    ? { signal: signalOrOptions }
+    : (signalOrOptions ?? {});
+  const baseUrl = options.baseUrl ? normalizeGatewayBaseUrl(options.baseUrl) : getGatewayBaseUrl();
+  const demoMode = options.demoMode ?? isDemoModeEnabled();
   const checkedAtIso = new Date().toISOString();
 
-  if (typeof fetch !== "function" || baseUrl === DEFAULT_API_BASE_URL) {
+  if (demoMode) {
     return {
-      mode: "offline-demo",
+      mode: "demo",
+      baseUrl,
+      zprEnforced: true,
+      checkedAtIso,
+    };
+  }
+
+  if (typeof fetch !== "function") {
+    return {
+      mode: "unreachable",
       baseUrl,
       zprEnforced: true,
       checkedAtIso,
@@ -59,29 +167,59 @@ export async function probeGatewayHealth(signal?: AbortSignal): Promise<GatewayH
   }
 
   try {
-    const response = await fetch(`${baseUrl}/healthz`, {
+    let response = await fetch(`${baseUrl}/readyz`, {
       method: "GET",
       headers: { ...ZPR_DEFAULT_HEADERS },
-      signal,
+      signal: options.signal,
     });
+
+    if (response.status === 404) {
+      void response.body?.cancel().catch(() => {});
+      response = await fetch(`${baseUrl}/healthz`, {
+        method: "GET",
+        headers: { ...ZPR_DEFAULT_HEADERS },
+        signal: options.signal,
+      });
+    }
+
+    const status = response.status;
+    void response.body?.cancel().catch(() => {});
+
     if (response.ok) {
       return {
         mode: "live",
         baseUrl,
         zprEnforced: true,
         checkedAtIso,
+        httpStatus: status,
       };
     }
-  } catch {
-    // Fall back cleanly to offline-demo mode
-  }
 
-  return {
-    mode: "offline-demo",
-    baseUrl,
-    zprEnforced: true,
-    checkedAtIso,
-  };
+    if (status === 503) {
+      return {
+        mode: "degraded",
+        baseUrl,
+        zprEnforced: true,
+        checkedAtIso,
+        httpStatus: 503,
+      };
+    }
+
+    return {
+      mode: "unreachable",
+      baseUrl,
+      zprEnforced: true,
+      checkedAtIso,
+      httpStatus: status,
+    };
+  } catch {
+    return {
+      mode: "unreachable",
+      baseUrl,
+      zprEnforced: true,
+      checkedAtIso,
+    };
+  }
 }
 
 export interface StreamChatOptions {
@@ -91,6 +229,7 @@ export interface StreamChatOptions {
   prompt: string;
   signal: AbortSignal;
   apiKey?: string;
+  baseUrl?: string;
   useLiveGateway?: boolean;
   onChunk: (chunk: CanonicalStreamChunk) => void;
 }
@@ -99,6 +238,7 @@ export interface StreamChatResult {
   aborted: boolean;
   transport: "live" | "offline-demo";
   endpoint: string;
+  httpStatus?: number;
   errorMessage?: string;
 }
 
@@ -113,11 +253,14 @@ function buildDialectHeaders(
     "X-Kairem-Spend-Mode": spendMode,
   };
 
+  if (dialect === "anthropic") {
+    headers["anthropic-version"] = "2023-06-01";
+  }
+
   const trimmedKey = apiKey?.trim();
   if (trimmedKey) {
     if (dialect === "anthropic") {
       headers["x-api-key"] = trimmedKey;
-      headers["anthropic-version"] = "2023-06-01";
     } else if (dialect === "gemini") {
       headers["x-goog-api-key"] = trimmedKey;
     } else {
@@ -441,11 +584,21 @@ function createDemoByteStream(
 }
 
 export async function streamChatCompletion(options: StreamChatOptions): Promise<StreamChatResult> {
-  const baseUrl = getGatewayBaseUrl();
+  const baseUrl = options.baseUrl ? normalizeGatewayBaseUrl(options.baseUrl) : getGatewayBaseUrl();
   const path = getDialectEndpoint(options.dialect, options.model);
   const endpoint = `${baseUrl}${path}`;
+  const useLiveGateway = options.useLiveGateway ?? !isDemoModeEnabled();
 
-  if (options.useLiveGateway && typeof fetch === "function") {
+  if (useLiveGateway) {
+    if (typeof fetch !== "function") {
+      return {
+        aborted: options.signal.aborted,
+        transport: "live",
+        endpoint,
+        errorMessage: "Live gateway fetch is unavailable in this runtime.",
+      };
+    }
+
     try {
       const response = await fetch(endpoint, {
         method: "POST",
@@ -460,7 +613,8 @@ export async function streamChatCompletion(options: StreamChatOptions): Promise<
           aborted: options.signal.aborted,
           transport: "live",
           endpoint,
-          errorMessage: redactSecrets(`Gateway returned ${response.status}: ${rawErr.slice(0, 180)}`),
+          httpStatus: response.status,
+          errorMessage: `Gateway returned ${response.status}: ${redactSecrets(rawErr.slice(0, 4096)).slice(0, 180)}`,
         };
       }
 
@@ -475,6 +629,7 @@ export async function streamChatCompletion(options: StreamChatOptions): Promise<
         aborted: result.aborted,
         transport: "live",
         endpoint,
+        httpStatus: response.status,
       };
     } catch (error) {
       if (options.signal.aborted) {

@@ -3,7 +3,14 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
-import { getGatewayBaseUrl, probeGatewayHealth, type GatewayHealthStatus } from "@/lib/gateway";
+import {
+  fetchRuntimeGatewayConfig,
+  getGatewayBaseUrl,
+  isDemoModeEnabled,
+  probeGatewayHealth,
+  type GatewayHealthMode,
+  type GatewayHealthStatus,
+} from "@/lib/gateway";
 import {
   CloseIcon,
   KairemLogoMark,
@@ -46,11 +53,56 @@ function NavIcon({ kind }: { kind: NavItem["icon"] }) {
   }
 }
 
+function getGatewayBadgeMeta(
+  mode: GatewayHealthMode,
+  isChecking: boolean
+): { label: string; shortLabel: string; dotClass: string; textClass: string } {
+  if (isChecking) {
+    return {
+      label: "Gateway: Checking...",
+      shortLabel: "Checking...",
+      dotClass: "bg-slate-400",
+      textClass: "text-[var(--color-muted-foreground)]",
+    };
+  }
+  switch (mode) {
+    case "live":
+      return {
+        label: "Gateway: Live",
+        shortLabel: "Live",
+        dotClass: "bg-[var(--color-accent)]",
+        textClass: "text-[var(--color-accent)]",
+      };
+    case "degraded":
+      return {
+        label: "Gateway: Degraded (503)",
+        shortLabel: "Degraded (503)",
+        dotClass: "bg-amber-400",
+        textClass: "text-amber-300",
+      };
+    case "unreachable":
+      return {
+        label: "Gateway: Unreachable",
+        shortLabel: "Unreachable",
+        dotClass: "bg-[var(--color-destructive)]",
+        textClass: "text-red-300",
+      };
+    case "demo":
+      return {
+        label: "Mode: Explicit Demo",
+        shortLabel: "Explicit Demo",
+        dotClass: "bg-slate-400",
+        textClass: "text-slate-300",
+      };
+  }
+}
+
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [isChecking, setIsChecking] = useState(true);
   const [health, setHealth] = useState<GatewayHealthStatus>(() => ({
-    mode: "offline-demo",
+    mode: isDemoModeEnabled() ? "demo" : "unreachable",
     baseUrl: getGatewayBaseUrl(),
     zprEnforced: true,
     checkedAtIso: "",
@@ -58,13 +110,25 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const controller = new AbortController();
-    void probeGatewayHealth(controller.signal).then((status) => {
+    void (async () => {
+      const config = await fetchRuntimeGatewayConfig(controller.signal);
+      if (controller.signal.aborted) {
+        return;
+      }
+      const status = await probeGatewayHealth({
+        baseUrl: config.apiBaseUrl,
+        demoMode: config.demoMode,
+        signal: controller.signal,
+      });
       if (!controller.signal.aborted) {
         setHealth(status);
+        setIsChecking(false);
       }
-    });
+    })();
     return () => controller.abort();
   }, []);
+
+  const badge = getGatewayBadgeMeta(health.mode, isChecking);
 
   function isActive(href: string): boolean {
     if (href === "/app") {
@@ -118,11 +182,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <span>Zero-Prompt-Retention: Active</span>
           </div>
           <div className="rounded-md border border-[var(--color-border)] bg-[var(--color-primary)] px-2.5 py-2 font-mono text-[11px] text-[var(--color-muted-foreground)]">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span>Gateway</span>
-              <span className="text-[var(--color-foreground)]">
-                {health.mode === "live" ? "Live" : "Offline Demo"}
-              </span>
+              <span className={badge.textClass}>{badge.shortLabel}</span>
             </div>
             <div className="mt-1 truncate text-[10px]">{health.baseUrl}</div>
           </div>
@@ -165,14 +227,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <span className="sm:hidden">ZPR: Strict</span>
             </span>
 
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-card)] px-2.5 py-1 font-mono text-[11px] text-[var(--color-muted-foreground)]">
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  health.mode === "live" ? "bg-[var(--color-accent)]" : "bg-amber-400"
-                }`}
-                aria-hidden="true"
-              />
-              <span>{health.mode === "live" ? "Gateway Live" : "Offline Demo"}</span>
+            <span
+              data-testid="gateway-status-badge"
+              className={`inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-card)] px-2.5 py-1 font-mono text-[11px] ${badge.textClass}`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${badge.dotClass}`} aria-hidden="true" />
+              <span>{badge.label}</span>
             </span>
 
             <Link
