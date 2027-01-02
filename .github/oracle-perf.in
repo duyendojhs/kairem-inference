@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+uvloop
+httpx
+# orjson <= 3.13.0 is excluded due to unpatched Critical/High CVEs
+# (GHSA-x24x-6cph-g679, GHSA-gxwc-9pfr-x84p, GHSA-8w9h-qcf8-jg86);
+# fastapi_oracle.py uses FastAPI's Rust-compiled pydantic_core JSON codec instead.
+# httpcore 1.0.x imports sniffio in current_async_library() on every request if absent (anyio>=4.17 dropped it)
+sniffio

@@ -1,20 +1,24 @@
 """Deterministic offline differential corpus for the Python Reference Oracle (I-12, I-19).
 
-Contains 39 deterministic test cases covering:
-- IR & lossless fast-path translation (12 cases)
-- 1-byte UTF-8-safe SSE & Ollama NDJSON streaming translation (13 cases)
-- 2-tier key pool, routing, 85% preemption, budget caps, retries & alerts (13 cases)
-- GatewayRouteError HTTP status taxonomy across all 13 variants (1 comprehensive case)
+Contains deterministic hand-crafted and seeded property-based (`seed=20270102`) test cases covering:
+- IR & lossless fast-path translation (multi-tool, thinking+signature, Unicode/combining, empty/malformed)
+- 1-byte UTF-8-safe SSE & Ollama NDJSON streaming translation (chunked multi-tool JSON, thinking+signature, late/missing usage, combining Unicode, malformed/empty streams)
+- 2-tier key pool, routing, 85% preemption, capability parity (`tools`+`vision`+`min_context_tokens`), pre- vs post-first-byte retry/failover, budget caps & alerts
+- GatewayRouteError HTTP status taxonomy across all 13 variants
+- Seeded deterministic property-based IR & 1-byte streaming cases (`PROP_SEED = 20270102`)
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import random
 from typing import Any
 
 from ml.oracle.ir_oracle import compact_json
 
 UTF8_SAMPLE: str = "Xin chào 🌊 中文 日本語 🚀"
+UNICODE_EDGE_SAMPLE: str = "Cafe\u0301 a\u0300\u0323 \U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466 \U0001f469\U0001f3fd\u200d\U0001f4bb \u0645\u0631\u062d\u0628\u0627 \u4e2d\u6587 \U0001f30a"
+PROP_SEED: int = 20270102
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,6 +413,138 @@ def _build_ir_cases() -> list[CorpusCase]:
                 "content_middleware": False,
                 "stream_rewrite": False,
                 "payload": '{"n":2,"model":"gpt-5","messages":[]}',
+            },
+        ),
+        CorpusCase(
+            "ir_multi_tool_openai_to_anthropic",
+            "parity-ir",
+            {
+                "ingress": "openai",
+                "egress": "anthropic",
+                "profile_rewrite": False,
+                "content_middleware": False,
+                "stream_rewrite": False,
+                "payload": compact_json(
+                    {
+                        "model": "claude-sonnet-4",
+                        "messages": [
+                            {"role": "user", "content": f"Run 2 tools: {UNICODE_EDGE_SAMPLE}"},
+                            {
+                                "role": "assistant",
+                                "content": "Invoking weather and fx tools.",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_multi_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "get_weather",
+                                            "arguments": '{"city":"Hanoi","units":"c"}',
+                                        },
+                                    },
+                                    {
+                                        "id": "call_multi_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "get_fx",
+                                            "arguments": '{"pair":"USD/VND"}',
+                                        },
+                                    },
+                                ],
+                            },
+                            {"role": "tool", "tool_call_id": "call_multi_1", "content": "29C"},
+                            {"role": "tool", "tool_call_id": "call_multi_2", "content": "25400"},
+                        ],
+                        "tools": [
+                            {
+                                "type": "function",
+                                "function": {
+                                    "name": "get_weather",
+                                    "parameters": {"type": "object"},
+                                },
+                            },
+                            {
+                                "type": "function",
+                                "function": {
+                                    "name": "get_fx",
+                                    "parameters": {"type": "object"},
+                                },
+                            },
+                        ],
+                        "max_tokens": 256,
+                        "temperature": 0.5,
+                        "stream": True,
+                    }
+                ),
+            },
+        ),
+        CorpusCase(
+            "ir_anthropic_thinking_signature_to_gemini",
+            "parity-ir",
+            {
+                "ingress": "anthropic",
+                "egress": "gemini",
+                "profile_rewrite": False,
+                "content_middleware": False,
+                "stream_rewrite": False,
+                "payload": anth_full,
+            },
+        ),
+        CorpusCase(
+            "ir_anthropic_thinking_signature_to_ollama",
+            "parity-ir",
+            {
+                "ingress": "anthropic",
+                "egress": "ollama",
+                "profile_rewrite": False,
+                "content_middleware": False,
+                "stream_rewrite": False,
+                "payload": anth_full,
+            },
+        ),
+        CorpusCase(
+            "ir_gemini_thinking_signature_to_anthropic",
+            "parity-ir",
+            {
+                "ingress": "gemini",
+                "egress": "anthropic",
+                "profile_rewrite": False,
+                "content_middleware": False,
+                "stream_rewrite": False,
+                "payload": gem_full,
+            },
+        ),
+        CorpusCase(
+            "ir_unicode_combining_zwj_openai_to_anthropic",
+            "parity-ir",
+            {
+                "ingress": "openai",
+                "egress": "anthropic",
+                "profile_rewrite": False,
+                "content_middleware": False,
+                "stream_rewrite": False,
+                "payload": compact_json(
+                    {
+                        "model": "claude-sonnet-4",
+                        "messages": [
+                            {"role": "system", "content": UNICODE_EDGE_SAMPLE},
+                            {"role": "user", "content": f"Echo: {UNICODE_EDGE_SAMPLE}"},
+                        ],
+                        "max_tokens": 128,
+                        "temperature": 0.25,
+                    }
+                ),
+            },
+        ),
+        CorpusCase(
+            "ir_neg_empty_payload",
+            "parity-ir",
+            {
+                "ingress": "openai",
+                "egress": "anthropic",
+                "profile_rewrite": False,
+                "content_middleware": False,
+                "stream_rewrite": False,
+                "payload": "",
             },
         ),
     ]
@@ -942,6 +1078,465 @@ def _build_stream_cases() -> list[CorpusCase]:
                 "wire_hex": "zz",
             },
         ),
+        CorpusCase(
+            "stream_multi_tool_chunked_args_openai_to_anthropic_1b",
+            "parity-stream",
+            {
+                "ingress": "openai",
+                "egress": "anthropic",
+                "chunk_size": 1,
+                "wire_hex": b"".join(
+                    [
+                        _sse(
+                            None,
+                            compact_json(
+                                {
+                                    "id": "chatcmpl-mt",
+                                    "object": "chat.completion.chunk",
+                                    "model": "gpt-5",
+                                    "choices": [
+                                        {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}
+                                    ],
+                                }
+                            ),
+                        ),
+                        _sse(
+                            None,
+                            compact_json(
+                                {
+                                    "id": "chatcmpl-mt",
+                                    "object": "chat.completion.chunk",
+                                    "model": "gpt-5",
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": {
+                                                "tool_calls": [
+                                                    {
+                                                        "index": 0,
+                                                        "id": "call_a",
+                                                        "type": "function",
+                                                        "function": {"name": "weather", "arguments": '{"ci'},
+                                                    }
+                                                ]
+                                            },
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            ),
+                        ),
+                        _sse(
+                            None,
+                            compact_json(
+                                {
+                                    "id": "chatcmpl-mt",
+                                    "object": "chat.completion.chunk",
+                                    "model": "gpt-5",
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": {
+                                                "tool_calls": [
+                                                    {"index": 0, "function": {"arguments": 'ty":"Hanoi"}'}}
+                                                ]
+                                            },
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            ),
+                        ),
+                        _sse(
+                            None,
+                            compact_json(
+                                {
+                                    "id": "chatcmpl-mt",
+                                    "object": "chat.completion.chunk",
+                                    "model": "gpt-5",
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": {
+                                                "tool_calls": [
+                                                    {
+                                                        "index": 1,
+                                                        "id": "call_b",
+                                                        "type": "function",
+                                                        "function": {"name": "fx", "arguments": '{"pair":'},
+                                                    }
+                                                ]
+                                            },
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            ),
+                        ),
+                        _sse(
+                            None,
+                            compact_json(
+                                {
+                                    "id": "chatcmpl-mt",
+                                    "object": "chat.completion.chunk",
+                                    "model": "gpt-5",
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": {
+                                                "tool_calls": [
+                                                    {"index": 1, "function": {"arguments": '"USD/VND"}'}}
+                                                ]
+                                            },
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            ),
+                        ),
+                        _sse(
+                            None,
+                            compact_json(
+                                {
+                                    "id": "chatcmpl-mt",
+                                    "object": "chat.completion.chunk",
+                                    "model": "gpt-5",
+                                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                                }
+                            ),
+                        ),
+                        _sse(
+                            None,
+                            compact_json(
+                                {
+                                    "id": "chatcmpl-mt",
+                                    "object": "chat.completion.chunk",
+                                    "model": "gpt-5",
+                                    "choices": [],
+                                    "usage": {
+                                        "prompt_tokens": 44,
+                                        "completion_tokens": 21,
+                                        "total_tokens": 65,
+                                    },
+                                }
+                            ),
+                        ),
+                        _sse(None, "[DONE]"),
+                    ]
+                ).hex(),
+            },
+        ),
+        CorpusCase(
+            "stream_multi_tool_chunked_args_anthropic_to_openai_1b",
+            "parity-stream",
+            {
+                "ingress": "anthropic",
+                "egress": "openai",
+                "chunk_size": 1,
+                "wire_hex": b"".join(
+                    [
+                        _sse(
+                            "message_start",
+                            compact_json(
+                                {
+                                    "type": "message_start",
+                                    "message": {
+                                        "id": "msg_mt",
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "model": "claude-sonnet-4",
+                                        "content": [],
+                                        "usage": {"input_tokens": 31, "output_tokens": 0},
+                                    },
+                                }
+                            ),
+                        ),
+                        _sse(
+                            "content_block_start",
+                            compact_json(
+                                {
+                                    "type": "content_block_start",
+                                    "index": 0,
+                                    "content_block": {
+                                        "type": "tool_use",
+                                        "id": "tu_a",
+                                        "name": "weather",
+                                        "input": {},
+                                    },
+                                }
+                            ),
+                        ),
+                        _sse(
+                            "content_block_delta",
+                            compact_json(
+                                {
+                                    "type": "content_block_delta",
+                                    "index": 0,
+                                    "delta": {"type": "input_json_delta", "partial_json": '{"city":'},
+                                }
+                            ),
+                        ),
+                        _sse(
+                            "content_block_delta",
+                            compact_json(
+                                {
+                                    "type": "content_block_delta",
+                                    "index": 0,
+                                    "delta": {"type": "input_json_delta", "partial_json": '"Tokyo"}'},
+                                }
+                            ),
+                        ),
+                        _sse("content_block_stop", '{"type":"content_block_stop","index":0}'),
+                        _sse(
+                            "content_block_start",
+                            compact_json(
+                                {
+                                    "type": "content_block_start",
+                                    "index": 1,
+                                    "content_block": {
+                                        "type": "tool_use",
+                                        "id": "tu_b",
+                                        "name": "time_now",
+                                        "input": {},
+                                    },
+                                }
+                            ),
+                        ),
+                        _sse(
+                            "content_block_delta",
+                            compact_json(
+                                {
+                                    "type": "content_block_delta",
+                                    "index": 1,
+                                    "delta": {"type": "input_json_delta", "partial_json": '{"tz":"Asia/'},
+                                }
+                            ),
+                        ),
+                        _sse(
+                            "content_block_delta",
+                            compact_json(
+                                {
+                                    "type": "content_block_delta",
+                                    "index": 1,
+                                    "delta": {"type": "input_json_delta", "partial_json": 'Tokyo"}'},
+                                }
+                            ),
+                        ),
+                        _sse("content_block_stop", '{"type":"content_block_stop","index":1}'),
+                        _sse(
+                            "message_delta",
+                            compact_json(
+                                {
+                                    "type": "message_delta",
+                                    "delta": {"stop_reason": "tool_use"},
+                                    "usage": {"output_tokens": 17},
+                                }
+                            ),
+                        ),
+                        _sse("message_stop", '{"type":"message_stop"}'),
+                    ]
+                ).hex(),
+            },
+        ),
+        CorpusCase(
+            "stream_anthropic_thinking_signature_to_ollama_1b",
+            "parity-stream",
+            {
+                "ingress": "anthropic",
+                "egress": "ollama",
+                "chunk_size": 1,
+                "wire_hex": anth_thinking_sse.hex(),
+            },
+        ),
+        CorpusCase(
+            "stream_gemini_thinking_signature_to_anthropic_1b",
+            "parity-stream",
+            {
+                "ingress": "gemini",
+                "egress": "anthropic",
+                "chunk_size": 1,
+                "wire_hex": gemini_full_sse.hex(),
+            },
+        ),
+        CorpusCase(
+            "stream_late_usage_and_cache_anthropic_to_openai_1b",
+            "parity-stream",
+            {
+                "ingress": "anthropic",
+                "egress": "openai",
+                "chunk_size": 1,
+                "wire_hex": b"".join(
+                    [
+                        _sse(
+                            "message_start",
+                            compact_json(
+                                {
+                                    "type": "message_start",
+                                    "message": {
+                                        "id": "msg_late_u",
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "model": "claude-sonnet-4",
+                                        "content": [],
+                                        "usage": {
+                                            "input_tokens": 50,
+                                            "output_tokens": 0,
+                                            "cache_read_input_tokens": 20,
+                                        },
+                                    },
+                                }
+                            ),
+                        ),
+                        _sse(
+                            "content_block_start",
+                            compact_json(
+                                {
+                                    "type": "content_block_start",
+                                    "index": 0,
+                                    "content_block": {"type": "text", "text": ""},
+                                }
+                            ),
+                        ),
+                        _sse(
+                            "content_block_delta",
+                            compact_json(
+                                {
+                                    "type": "content_block_delta",
+                                    "index": 0,
+                                    "delta": {"type": "text_delta", "text": UNICODE_EDGE_SAMPLE},
+                                }
+                            ),
+                        ),
+                        _sse("content_block_stop", '{"type":"content_block_stop","index":0}'),
+                        _sse(
+                            "message_delta",
+                            compact_json(
+                                {
+                                    "type": "message_delta",
+                                    "delta": {"stop_reason": "end_turn"},
+                                }
+                            ),
+                        ),
+                        _sse(
+                            "message_delta",
+                            compact_json(
+                                {
+                                    "type": "message_delta",
+                                    "delta": {},
+                                    "usage": {"output_tokens": 14},
+                                }
+                            ),
+                        ),
+                        _sse("message_stop", '{"type":"message_stop"}'),
+                    ]
+                ).hex(),
+            },
+        ),
+        CorpusCase(
+            "stream_missing_usage_openai_to_anthropic_1b",
+            "parity-stream",
+            {
+                "ingress": "openai",
+                "egress": "anthropic",
+                "chunk_size": 1,
+                "wire_hex": b"".join(
+                    [
+                        _sse(
+                            None,
+                            compact_json(
+                                {
+                                    "id": "chatcmpl-nousage",
+                                    "object": "chat.completion.chunk",
+                                    "model": "gpt-5",
+                                    "choices": [
+                                        {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}
+                                    ],
+                                }
+                            ),
+                        ),
+                        _sse(
+                            None,
+                            compact_json(
+                                {
+                                    "id": "chatcmpl-nousage",
+                                    "object": "chat.completion.chunk",
+                                    "model": "gpt-5",
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": {"content": UNICODE_EDGE_SAMPLE},
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            ),
+                        ),
+                        _sse(
+                            None,
+                            compact_json(
+                                {
+                                    "id": "chatcmpl-nousage",
+                                    "object": "chat.completion.chunk",
+                                    "model": "gpt-5",
+                                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                }
+                            ),
+                        ),
+                        _sse(None, "[DONE]"),
+                    ]
+                ).hex(),
+            },
+        ),
+        CorpusCase(
+            "stream_missing_usage_gemini_to_openai_1b",
+            "parity-stream",
+            {
+                "ingress": "gemini",
+                "egress": "openai",
+                "chunk_size": 1,
+                "wire_hex": b"".join(
+                    [
+                        _sse(None, compact_json({"responseId": "gem-nu", "modelVersion": "gemini-2.5-pro"})),
+                        _sse(
+                            None,
+                            compact_json(
+                                {
+                                    "candidates": [
+                                        {
+                                            "content": {
+                                                "role": "model",
+                                                "parts": [{"text": UNICODE_EDGE_SAMPLE}],
+                                            },
+                                            "finishReason": "STOP",
+                                        }
+                                    ]
+                                }
+                            ),
+                        ),
+                    ]
+                ).hex(),
+            },
+        ),
+        CorpusCase(
+            "stream_empty_payload_openai_to_anthropic",
+            "parity-stream",
+            {
+                "ingress": "openai",
+                "egress": "anthropic",
+                "chunk_size": 1,
+                "wire_hex": "",
+            },
+        ),
+        CorpusCase(
+            "stream_neg_malformed_json_frame",
+            "parity-stream",
+            {
+                "ingress": "openai",
+                "egress": "anthropic",
+                "chunk_size": 1,
+                "wire_hex": b'data: {"choices":[\n\n'.hex(),
+            },
+        ),
     ]
 
 
@@ -1209,6 +1804,70 @@ def _build_router_cases() -> list[CorpusCase]:
                 "outcomes": [],
             },
         ),
+        CorpusCase(
+            "router_capability_mismatch_tools_vision_context_none_eligible",
+            "parity-router",
+            {
+                "spend_mode": "free-then-paid",
+                "hard_budget_cap": 100_000,
+                "max_attempts": 2,
+                "failure_threshold": 2,
+                "cooldown_ms": 5_000,
+                "required": _default_req(tools=True, vision=True, min_context_tokens=128_000),
+                "estimated_prompt_tokens": 1_000,
+                "max_output_tokens": 500,
+                "endpoints": [
+                    _ep("p1", "no-tools", "free", tools=False, vision=True, max_context_tokens=200_000),
+                    _ep("p2", "no-vision", "free", tools=True, vision=False, max_context_tokens=200_000),
+                    _ep("p3", "small-ctx", "paid", tools=True, vision=True, max_context_tokens=64_000, in_rate=1000, out_rate=2000),
+                ],
+                "outcomes": [],
+            },
+        ),
+        CorpusCase(
+            "router_pre_first_byte_503_retries_and_succeeds",
+            "parity-router",
+            {
+                "spend_mode": "free-then-paid",
+                "hard_budget_cap": 100_000,
+                "max_attempts": 3,
+                "failure_threshold": 2,
+                "cooldown_ms": 5_000,
+                "required": _default_req(tools=True, vision=True, min_context_tokens=64_000),
+                "estimated_prompt_tokens": 1_000,
+                "max_output_tokens": 500,
+                "endpoints": [
+                    _ep("alpha", "free-a", "free", weight=200, tools=True, vision=True, max_context_tokens=128_000),
+                    _ep("beta", "free-b", "free", weight=100, tools=True, vision=True, max_context_tokens=128_000),
+                ],
+                "outcomes": [
+                    {"kind": "failed", "status": 503, "first_byte_emitted": False},
+                    {"kind": "success", "actual_prompt_tokens": 800, "actual_output_tokens": 300},
+                ],
+            },
+        ),
+        CorpusCase(
+            "router_post_first_byte_500_aborts_without_retry",
+            "parity-router",
+            {
+                "spend_mode": "free-then-paid",
+                "hard_budget_cap": 100_000,
+                "max_attempts": 3,
+                "failure_threshold": 2,
+                "cooldown_ms": 5_000,
+                "required": _default_req(tools=True, vision=True, min_context_tokens=64_000),
+                "estimated_prompt_tokens": 1_000,
+                "max_output_tokens": 500,
+                "endpoints": [
+                    _ep("alpha", "free-a", "free", weight=200, tools=True, vision=True, max_context_tokens=128_000),
+                    _ep("beta", "free-b", "free", weight=100, tools=True, vision=True, max_context_tokens=128_000),
+                ],
+                "outcomes": [
+                    {"kind": "failed", "status": 500, "first_byte_emitted": True},
+                    {"kind": "success", "actual_prompt_tokens": 800, "actual_output_tokens": 300},
+                ],
+            },
+        ),
     ]
 
 
@@ -1242,11 +1901,422 @@ def _build_error_cases() -> list[CorpusCase]:
     ]
 
 
+def _build_seeded_property_cases(seed: int = PROP_SEED) -> list[CorpusCase]:
+    """Generate deterministic seeded property-based IR & 1-byte SSE/NDJSON stream cases."""
+    rng = random.Random(seed)
+    dialects = ("openai", "anthropic", "gemini", "ollama")
+    text_pool = (
+        "Hello world",
+        UTF8_SAMPLE,
+        UNICODE_EDGE_SAMPLE,
+        "Line 1\\nLine 2 \"quoted\"",
+        "Symbols: <tag> & /path/",
+    )
+    temps = (None, 0.0, 0.25, 0.5, 0.75, 1.0)
+    max_toks = (None, 64, 128, 512)
+    cases: list[CorpusCase] = []
+
+    # 8 seeded IR cases across all 4 ingress/egress dialects
+    for idx in range(8):
+        ingress = dialects[idx % len(dialects)]
+        egress = dialects[(idx + 1 + rng.randrange(len(dialects) - 1)) % len(dialects)]
+        model = f"prop-model-{idx}"
+        sys_txt = rng.choice((None, rng.choice(text_pool)))
+        user_txt = rng.choice(text_pool)
+        include_tool = rng.choice((True, False))
+        include_thinking = rng.choice((True, False))
+        max_tok = rng.choice(max_toks)
+        temp = rng.choice(temps)
+        stream_flag = rng.choice((True, False))
+        arg_val = rng.randint(1, 999)
+
+        if ingress == "openai":
+            msgs: list[dict[str, Any]] = []
+            if sys_txt is not None:
+                msgs.append({"role": "system", "content": sys_txt})
+            msgs.append({"role": "user", "content": user_txt})
+            if include_tool or include_thinking:
+                asst: dict[str, Any] = {"role": "assistant", "content": "working"}
+                if include_thinking:
+                    asst["reasoning_content"] = f"plan-{idx} 🌊"
+                if include_tool:
+                    asst["tool_calls"] = [
+                        {
+                            "id": f"c_{idx}",
+                            "type": "function",
+                            "function": {
+                                "name": "prop_tool",
+                                "arguments": compact_json({"n": arg_val}),
+                            },
+                        }
+                    ]
+                msgs.append(asst)
+                if include_tool:
+                    msgs.append({"role": "tool", "tool_call_id": f"c_{idx}", "content": "ok"})
+            body: dict[str, Any] = {"model": model, "messages": msgs, "stream": stream_flag}
+            if max_tok is not None:
+                body["max_tokens"] = max_tok
+            if temp is not None:
+                body["temperature"] = temp
+            if include_tool:
+                body["tools"] = [
+                    {
+                        "type": "function",
+                        "function": {"name": "prop_tool", "parameters": {"type": "object"}},
+                    }
+                ]
+        elif ingress == "anthropic":
+            asst_blocks: list[dict[str, Any]] = []
+            if include_thinking:
+                asst_blocks.append(
+                    {"type": "thinking", "thinking": f"think-{idx}", "signature": f"sig_{idx}"}
+                )
+            asst_blocks.append({"type": "text", "text": "answering"})
+            if include_tool:
+                asst_blocks.append(
+                    {"type": "tool_use", "id": f"tu_{idx}", "name": "prop_tool", "input": {"n": arg_val}}
+                )
+            msgs = [{"role": "user", "content": user_txt}, {"role": "assistant", "content": asst_blocks}]
+            if include_tool:
+                msgs.append(
+                    {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": f"tu_{idx}", "content": "ok"}],
+                    }
+                )
+            body = {"model": model, "messages": msgs, "max_tokens": max_tok or 256, "stream": stream_flag}
+            if sys_txt is not None:
+                body["system"] = sys_txt
+            if temp is not None:
+                body["temperature"] = temp
+            if include_tool:
+                body["tools"] = [{"name": "prop_tool", "input_schema": {"type": "object"}}]
+        elif ingress == "gemini":
+            parts: list[dict[str, Any]] = []
+            if include_thinking:
+                parts.append({"text": f"gthink-{idx}", "thought": True, "thoughtSignature": f"gsig_{idx}"})
+            parts.append({"text": "gtext"})
+            if include_tool:
+                parts.append(
+                    {"functionCall": {"id": f"fc_{idx}", "name": "prop_tool", "args": {"n": arg_val}}}
+                )
+            contents: list[dict[str, Any]] = [
+                {"role": "user", "parts": [{"text": user_txt}]},
+                {"role": "model", "parts": parts},
+            ]
+            if include_tool:
+                contents.append(
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "functionResponse": {
+                                    "id": f"fc_{idx}",
+                                    "name": "prop_tool",
+                                    "response": {"content": "ok"},
+                                }
+                            }
+                        ],
+                    }
+                )
+            body = {"model": model, "contents": contents, "stream": stream_flag}
+            if sys_txt is not None:
+                body["systemInstruction"] = {"parts": [{"text": sys_txt}]}
+            if max_tok is not None or temp is not None:
+                cfg: dict[str, Any] = {}
+                if max_tok is not None:
+                    cfg["maxOutputTokens"] = max_tok
+                if temp is not None:
+                    cfg["temperature"] = temp
+                body["generationConfig"] = cfg
+            if include_tool:
+                body["tools"] = [
+                    {"functionDeclarations": [{"name": "prop_tool", "parameters": {"type": "object"}}]}
+                ]
+        else:
+            msgs = []
+            if sys_txt is not None:
+                msgs.append({"role": "system", "content": sys_txt})
+            msgs.append({"role": "user", "content": user_txt})
+            if include_tool or include_thinking:
+                ol_asst: dict[str, Any] = {"role": "assistant", "content": "ol-ans"}
+                if include_thinking:
+                    ol_asst["thinking"] = f"othink-{idx}"
+                if include_tool:
+                    ol_asst["tool_calls"] = [
+                        {"id": f"ol_{idx}", "function": {"name": "prop_tool", "arguments": {"n": arg_val}}}
+                    ]
+                msgs.append(ol_asst)
+                if include_tool:
+                    msgs.append(
+                        {"role": "tool", "tool_call_id": f"ol_{idx}", "tool_name": "prop_tool", "content": "ok"}
+                    )
+            body = {"model": model, "messages": msgs, "stream": stream_flag}
+            if max_tok is not None or temp is not None:
+                opts: dict[str, Any] = {}
+                if max_tok is not None:
+                    opts["num_predict"] = max_tok
+                if temp is not None:
+                    opts["temperature"] = temp
+                body["options"] = opts
+
+        cases.append(
+            CorpusCase(
+                f"prop_ir_{idx:02d}_{ingress}_to_{egress}",
+                "parity-ir",
+                {
+                    "ingress": ingress,
+                    "egress": egress,
+                    "profile_rewrite": False,
+                    "content_middleware": False,
+                    "stream_rewrite": False,
+                    "payload": compact_json(body),
+                },
+            )
+        )
+
+    # 8 seeded 1-byte SSE/NDJSON streaming cases
+    stream_pairs = (
+        ("openai", "anthropic"),
+        ("anthropic", "openai"),
+        ("anthropic", "gemini"),
+        ("gemini", "anthropic"),
+        ("openai", "gemini"),
+        ("gemini", "openai"),
+        ("ollama", "openai"),
+        ("ollama", "anthropic"),
+    )
+    for idx, (ingress, egress) in enumerate(stream_pairs):
+        t1 = rng.choice(text_pool)
+        t2 = rng.choice(text_pool)
+        with_usage = rng.choice((True, False))
+        p_tok = rng.randint(5, 80)
+        c_tok = rng.randint(3, 40)
+        finish = rng.choice(("stop", "length"))
+
+        if ingress == "openai":
+            frames = [
+                _sse(
+                    None,
+                    compact_json(
+                        {
+                            "id": f"p-oai-{idx}",
+                            "object": "chat.completion.chunk",
+                            "model": f"m-{idx}",
+                            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                        }
+                    ),
+                ),
+                _sse(
+                    None,
+                    compact_json(
+                        {
+                            "id": f"p-oai-{idx}",
+                            "object": "chat.completion.chunk",
+                            "model": f"m-{idx}",
+                            "choices": [{"index": 0, "delta": {"content": t1}, "finish_reason": None}],
+                        }
+                    ),
+                ),
+                _sse(
+                    None,
+                    compact_json(
+                        {
+                            "id": f"p-oai-{idx}",
+                            "object": "chat.completion.chunk",
+                            "model": f"m-{idx}",
+                            "choices": [{"index": 0, "delta": {"content": t2}, "finish_reason": None}],
+                        }
+                    ),
+                ),
+                _sse(
+                    None,
+                    compact_json(
+                        {
+                            "id": f"p-oai-{idx}",
+                            "object": "chat.completion.chunk",
+                            "model": f"m-{idx}",
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                        }
+                    ),
+                ),
+            ]
+            if with_usage:
+                frames.append(
+                    _sse(
+                        None,
+                        compact_json(
+                            {
+                                "id": f"p-oai-{idx}",
+                                "object": "chat.completion.chunk",
+                                "model": f"m-{idx}",
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": p_tok,
+                                    "completion_tokens": c_tok,
+                                    "total_tokens": p_tok + c_tok,
+                                },
+                            }
+                        ),
+                    )
+                )
+            frames.append(_sse(None, "[DONE]"))
+            wire = b"".join(frames)
+        elif ingress == "anthropic":
+            stop_str = "end_turn" if finish == "stop" else "max_tokens"
+            msg_obj: dict[str, Any] = {
+                "id": f"p-anth-{idx}",
+                "type": "message",
+                "role": "assistant",
+                "model": f"m-{idx}",
+                "content": [],
+            }
+            if with_usage:
+                msg_obj["usage"] = {"input_tokens": p_tok, "output_tokens": 0}
+            frames = [
+                _sse("message_start", compact_json({"type": "message_start", "message": msg_obj})),
+                _sse(
+                    "content_block_start",
+                    compact_json(
+                        {
+                            "type": "content_block_start",
+                            "index": 0,
+                            "content_block": {"type": "thinking", "thinking": ""},
+                        }
+                    ),
+                ),
+                _sse(
+                    "content_block_delta",
+                    compact_json(
+                        {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "thinking_delta", "thinking": f"step {idx}"},
+                        }
+                    ),
+                ),
+                _sse(
+                    "content_block_delta",
+                    compact_json(
+                        {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "signature_delta", "signature": f"psig_{idx}"},
+                        }
+                    ),
+                ),
+                _sse("content_block_stop", '{"type":"content_block_stop","index":0}'),
+                _sse(
+                    "content_block_start",
+                    compact_json(
+                        {
+                            "type": "content_block_start",
+                            "index": 1,
+                            "content_block": {"type": "text", "text": ""},
+                        }
+                    ),
+                ),
+                _sse(
+                    "content_block_delta",
+                    compact_json(
+                        {
+                            "type": "content_block_delta",
+                            "index": 1,
+                            "delta": {"type": "text_delta", "text": t1},
+                        }
+                    ),
+                ),
+                _sse(
+                    "content_block_delta",
+                    compact_json(
+                        {
+                            "type": "content_block_delta",
+                            "index": 1,
+                            "delta": {"type": "text_delta", "text": t2},
+                        }
+                    ),
+                ),
+                _sse("content_block_stop", '{"type":"content_block_stop","index":1}'),
+                _sse(
+                    "message_delta",
+                    compact_json(
+                        {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": stop_str},
+                            **({"usage": {"output_tokens": c_tok}} if with_usage else {}),
+                        }
+                    ),
+                ),
+                _sse("message_stop", '{"type":"message_stop"}'),
+            ]
+            wire = b"".join(frames)
+        elif ingress == "gemini":
+            g_fin = "STOP" if finish == "stop" else "MAX_TOKENS"
+            end_frame: dict[str, Any] = {"candidates": [{"finishReason": g_fin}]}
+            if with_usage:
+                end_frame["usageMetadata"] = {
+                    "promptTokenCount": p_tok,
+                    "candidatesTokenCount": c_tok,
+                    "totalTokenCount": p_tok + c_tok,
+                }
+            wire = b"".join(
+                [
+                    _sse(None, compact_json({"responseId": f"p-gem-{idx}", "modelVersion": f"m-{idx}"})),
+                    _sse(
+                        None,
+                        compact_json(
+                            {
+                                "candidates": [
+                                    {
+                                        "content": {
+                                            "role": "model",
+                                            "parts": [
+                                                {"text": t1},
+                                                {"text": t2},
+                                            ],
+                                        }
+                                    }
+                                ]
+                            }
+                        ),
+                    ),
+                    _sse(None, compact_json(end_frame)),
+                ]
+            )
+        else:
+            tail_obj: dict[str, Any] = {"done": True, "done_reason": finish}
+            if with_usage:
+                tail_obj["prompt_eval_count"] = p_tok
+                tail_obj["eval_count"] = c_tok
+            wire = _ndjson(
+                {"model": f"m-{idx}", "created_at": f"p-ol-{idx}", "done": False},
+                {"message": {"role": "assistant", "content": t1}, "done": False},
+                {"message": {"role": "assistant", "content": t2}, "done": False},
+                tail_obj,
+            )
+
+        cases.append(
+            CorpusCase(
+                f"prop_stream_{idx:02d}_{ingress}_to_{egress}_1b",
+                "parity-stream",
+                {
+                    "ingress": ingress,
+                    "egress": egress,
+                    "chunk_size": 1,
+                    "wire_hex": wire.hex(),
+                },
+            )
+        )
+
+    return cases
+
+
 def build_corpus() -> list[CorpusCase]:
-    """Return the complete deterministic offline differential test corpus (39 cases)."""
+    """Return the complete deterministic offline differential test corpus (hand-crafted + seeded)."""
     return (
         _build_ir_cases()
         + _build_stream_cases()
         + _build_router_cases()
         + _build_error_cases()
+        + _build_seeded_property_cases(PROP_SEED)
     )

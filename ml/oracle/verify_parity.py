@@ -321,15 +321,16 @@ def run_live_parity(
     samples: int = 200,
     junit_path: Path | None = None,
     bench_script: Path | None = None,
+    corpus: list[CorpusCase] | None = None,
 ) -> int:
     rust_bin = resolve_rust_bin(rust_bin_raw)
     if not rust_bin.is_file():
         print(f"ERROR: missing Rust oracle_harness binary: {rust_bin}", file=sys.stderr)
         return 1
 
-    corpus = build_corpus()
+    active_corpus = corpus if corpus is not None else build_corpus()
     results: list[CaseResult] = []
-    for case in corpus:
+    for case in active_corpus:
         t0 = time.perf_counter()
         err: str | None = None
         try:
@@ -593,7 +594,13 @@ def run_self_tests() -> int:
             )
             return b_path
 
-        # 10. Positive & negative end-to-end live parity runner checks
+        # 10. Positive & negative end-to-end live parity runner checks (representative 4-domain subset for fast <5s self-test)
+        stub_subset = [
+            by_name["ir_openai_to_anthropic_full"],
+            by_name["stream_openai_to_anthropic_1b_utf8_tools"],
+            by_name["router_free_then_paid_spills_and_refunds"],
+            by_name["errors_all_13_gateway_route_variants"],
+        ]
         ok_stub = _make_stub("stub_ok", mutate_errors=False)
         ok_bench = _make_bench_stub(
             "bench_ok",
@@ -604,14 +611,19 @@ def run_self_tests() -> int:
         )
         live_junit = Path(tmp) / "live_ok.xml"
         live_rc = run_live_parity(
-            str(ok_stub), with_bench=True, samples=5, junit_path=live_junit, bench_script=ok_bench
+            str(ok_stub),
+            with_bench=True,
+            samples=5,
+            junit_path=live_junit,
+            bench_script=ok_bench,
+            corpus=stub_subset,
         )
         live_root = _parse_safe_xml(live_junit.read_text(encoding="utf-8"))
         checks.append(
             (
                 "pos_live_runner_and_bench_end_to_end",
                 live_rc == 0
-                and live_root.attrib.get("tests") == str(len(corpus) + len(EXPECTED_BENCH_CASES))
+                and live_root.attrib.get("tests") == str(len(stub_subset) + len(EXPECTED_BENCH_CASES))
                 and live_root.attrib.get("failures") == "0"
                 and live_root.attrib.get("skipped") == "0",
             )
@@ -619,7 +631,7 @@ def run_self_tests() -> int:
 
         bad_stub = _make_stub("stub_bad", mutate_errors=True)
         bad_junit = Path(tmp) / "live_bad.xml"
-        bad_rc = run_live_parity(str(bad_stub), junit_path=bad_junit)
+        bad_rc = run_live_parity(str(bad_stub), junit_path=bad_junit, corpus=stub_subset)
         bad_root = _parse_safe_xml(bad_junit.read_text(encoding="utf-8"))
         checks.append(
             (
@@ -648,7 +660,12 @@ def run_self_tests() -> int:
         )
         fail_bench_junit = Path(tmp) / "bench_fail.xml"
         fb_rc = run_live_parity(
-            str(ok_stub), with_bench=True, samples=5, junit_path=fail_bench_junit, bench_script=fail_bench
+            str(ok_stub),
+            with_bench=True,
+            samples=5,
+            junit_path=fail_bench_junit,
+            bench_script=fail_bench,
+            corpus=stub_subset,
         )
         fb_root = _parse_safe_xml(fail_bench_junit.read_text(encoding="utf-8"))
         checks.append(
