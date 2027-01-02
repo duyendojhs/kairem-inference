@@ -20,8 +20,32 @@ REQUIRED_ENV_VARS = (
     "KAIREM_API_KEY_HMAC_SECRET",
     "KAIREM_AUDIT_HMAC_SECRET",
     "CLOUDFLARE_TUNNEL_TOKEN",
+    "KAIREM_IMAGE_TAG",
+    "KAIREM_GATEWAY_BIND_ADDR",
+    "KAIREM_WEB_PORT",
+    "NEXT_PUBLIC_API_BASE_URL",
 )
-STRICT_REQUIRED_VARS = frozenset({"POSTGRES_PASSWORD", "REDIS_PASSWORD", "CLOUDFLARE_TUNNEL_TOKEN"})
+STRICT_REQUIRED_VARS = frozenset(
+    {
+        "POSTGRES_PASSWORD",
+        "REDIS_PASSWORD",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "CLOUDFLARE_TUNNEL_TOKEN",
+        "KAIREM_MASTER_ENCRYPTION_KEY",
+        "KAIREM_API_KEY_HMAC_SECRET",
+        "KAIREM_AUDIT_HMAC_SECRET",
+    }
+)
+HARDENED_PROD_SERVICES = ("kairem-gateway", "kairem-web")
+CONTAINER_TMP_MOUNT = "/tmp"  # nosec B108
+REQUIRED_TMPFS = {
+    "kairem-gateway": (CONTAINER_TMP_MOUNT,),
+    "kairem-web": (CONTAINER_TMP_MOUNT, "/app/.next/cache"),
+}
+NO_PORTS_PROD_SERVICES = frozenset({"postgres", "redis", *HARDENED_PROD_SERVICES})
+ROOT_USER_RE = re.compile(r"^(?:0|root)(?::|$)|:(?:0|root)$", re.IGNORECASE)
+FLOW_ITEM_RE = re.compile(r"""'[^']*'|"[^"]*"|[^,\s][^,]*""")
 SECRET_TOKEN_PATTERNS = (
     re.compile(r"\bsk-live-[A-Za-z0-9_-]+\b"),
     re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
@@ -67,27 +91,93 @@ def _unquote(text: str) -> str:
     return s[1:-1] if len(s) >= 2 and s[0] == s[-1] and s[0] in {"'", '"'} else s
 
 
-def _parse_services(active_lines: list[str]) -> dict[str, list[tuple[int, str]]]:
-    services: dict[str, list[tuple[int, str]]] = {}
-    in_services, svc_indent, current = False, None, None
+def _parse_top_block(active_lines: list[str], header: str) -> dict[str, list[tuple[int, str]]]:
+    entries: dict[str, list[tuple[int, str]]] = {}
+    in_block, item_indent, current = False, None, None
     for line in active_lines:
         if not line.strip():
             continue
         indent, stripped = len(line) - len(line.lstrip(" ")), line.strip()
         if indent == 0:
-            in_services = stripped == "services:"
-            svc_indent = current = None
+            in_block = stripped == header
+            item_indent = current = None
             continue
-        if not in_services:
+        if not in_block:
             continue
-        if svc_indent is None and not stripped.startswith("-"):
-            svc_indent = indent
-        if indent == svc_indent and re.match(r"^[A-Za-z0-9_-]+:\s*$", stripped):
+        if item_indent is None and not stripped.startswith("-"):
+            item_indent = indent
+        if indent == item_indent and re.match(r"^[A-Za-z0-9_-]+:\s*$", stripped):
             current = stripped[:-1]
-            services.setdefault(current, [])
-        elif current and indent > svc_indent:
-            services[current].append((indent, stripped))
-    return services
+            entries.setdefault(current, [])
+        elif current and indent > item_indent:
+            entries[current].append((indent, stripped))
+    return entries
+
+
+def _parse_services(active_lines: list[str]) -> dict[str, list[tuple[int, str]]]:
+    return _parse_top_block(active_lines, "services:")
+
+
+def _list_section(svc_lines: list[tuple[int, str]], key: str) -> tuple[bool, list[str]]:
+    found, in_sec, sec_indent, entries = False, False, -1, []
+    pattern = re.compile(rf"^{re.escape(key)}:\s*(.*)$")
+    for indent, stripped in svc_lines:
+        if in_sec and (indent < sec_indent or (indent == sec_indent and not stripped.startswith("-"))):
+            in_sec = False
+        if m := pattern.match(stripped):
+            found = True
+            rest = m.group(1).strip()
+            if rest.startswith("["):
+                entries.extend(_unquote(p) for p in FLOW_ITEM_RE.findall(rest.strip("[]")) if _unquote(p))
+            else:
+                in_sec, sec_indent = True, indent
+        elif in_sec and stripped.startswith("-"):
+            if entry := _unquote(stripped[1:]):
+                entries.append(entry)
+    return found, entries
+
+
+def _service_scalars(svc_lines: list[tuple[int, str]]) -> dict[str, str]:
+    base = min((i for i, _ in svc_lines), default=-1)
+    scalars: dict[str, str] = {}
+    for indent, stripped in svc_lines:
+        if indent != base:
+            continue
+        key, _, raw = stripped.partition(":")
+        if val := _unquote(raw):
+            scalars[key.strip()] = val
+    return scalars
+
+
+def _validate_hardened_prod_services(
+    label: str, services: dict[str, list[tuple[int, str]]], errors: list[str]
+) -> None:
+    for svc in HARDENED_PROD_SERVICES:
+        if svc not in services:
+            errors.append(f"{label}: missing required hardened service '{svc}'")
+            continue
+        svc_lines = services[svc]
+        scalars = _service_scalars(svc_lines)
+        if scalars.get("read_only", "").lower() != "true":
+            errors.append(f"{label}: service '{svc}' must set read_only: true")
+        _, cap_drop = _list_section(svc_lines, "cap_drop")
+        if "ALL" not in cap_drop:
+            errors.append(f"{label}: service '{svc}' must drop ALL capabilities (cap_drop: [ALL])")
+        _, sec_opt = _list_section(svc_lines, "security_opt")
+        if "no-new-privileges:true" not in sec_opt:
+            errors.append(f"{label}: service '{svc}' must set security_opt no-new-privileges:true")
+        user = scalars.get("user", "")
+        if not user or ROOT_USER_RE.search(user):
+            errors.append(f"{label}: service '{svc}' must declare non-root user (got {user or 'missing'})")
+        if not scalars.get("mem_limit"):
+            errors.append(f"{label}: service '{svc}' must declare mem_limit")
+        if not scalars.get("cpus"):
+            errors.append(f"{label}: service '{svc}' must declare cpus")
+        _, tmpfs_entries = _list_section(svc_lines, "tmpfs")
+        tmpfs_targets = {entry.split(":", 1)[0] for entry in tmpfs_entries}
+        for req_mount in REQUIRED_TMPFS[svc]:
+            if req_mount not in tmpfs_targets:
+                errors.append(f"{label}: service '{svc}' must mount tmpfs at {req_mount}")
 
 
 def _check_secret_tokens(label: str, text: str, errors: list[str]) -> None:
@@ -122,21 +212,9 @@ def _validate_compose(label: str, content: str, env_keys: set[str], is_prod: boo
 
     services = _parse_services(active)
     for svc, svc_lines in services.items():
-        in_ports, p_indent, entries = False, -1, []
-        for indent, stripped in svc_lines:
-            if in_ports and (indent < p_indent or (indent == p_indent and not stripped.startswith("-"))):
-                in_ports = False
-            if pm := re.match(r"^ports:\s*(.*)$", stripped):
-                if is_prod and svc in {"postgres", "redis"}:
-                    errors.append(f"{label}: service '{svc}' must not declare ports")
-                rest = pm.group(1).strip()
-                if rest.startswith("["):
-                    entries.extend(_unquote(p) for p in rest.strip("[]").split(",") if _unquote(p))
-                else:
-                    in_ports, p_indent = True, indent
-            elif in_ports and stripped.startswith("-"):
-                if entry := _unquote(stripped[1:]):
-                    entries.append(entry)
+        has_ports, entries = _list_section(svc_lines, "ports")
+        if has_ports and is_prod and svc in NO_PORTS_PROD_SERVICES:
+            errors.append(f"{label}: service '{svc}' must not declare ports")
         for entry in entries:
             if is_prod and re.search(r"(?:^|:)(5432|6379)(?:/(?:tcp|udp))?$", entry):
                 errors.append(f"{label}: prod service '{svc}' exposes DB/cache port ({entry})")
@@ -147,6 +225,11 @@ def _validate_compose(label: str, content: str, env_keys: set[str], is_prod: boo
         redis_text = "\n".join(s for _, s in services.get("redis", []))
         if not REQUIREPASS_VALID_RE.search(redis_text):
             errors.append(f"{label}: redis service must configure --requirepass ${{REDIS_PASSWORD:?...}}")
+        networks = _parse_top_block(active, "networks:")
+        internal_net = _service_scalars(networks.get("kairem_internal", []))
+        if internal_net.get("internal", "").lower() != "true":
+            errors.append(f"{label}: network 'kairem_internal' must declare internal: true")
+        _validate_hardened_prod_services(label, services, errors)
 
 
 def validate_repo(root: Path) -> list[str]:
@@ -192,9 +275,26 @@ def run_self_tests() -> int:
         "      POSTGRES_DB: ${POSTGRES_DB:-kairem}\n"
         "  redis:\n    image: redis:7.4-alpine\n"
         "    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD}\n"
-        "  cloudflared:\n    image: cloudflare/cloudflared:2025.4.0\n    environment:\n"
+        "  kairem-gateway:\n    image: ghcr.io/duyendojhs/kairem-gateway:${KAIREM_IMAGE_TAG:-0.1.0}\n"
+        "    user: \"10001:10001\"\n    read_only: true\n    mem_limit: 512m\n    cpus: 2.0\n"
+        "    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n"
+        "    tmpfs:\n      - /tmp:rw,noexec,nosuid,size=64m\n"
+        "    environment:\n"
+        "      DATABASE_URL: ${DATABASE_URL:?set db}\n"
+        "      REDIS_URL: ${REDIS_URL:?set redis}\n"
+        "      KAIREM_MASTER_ENCRYPTION_KEY: ${KAIREM_MASTER_ENCRYPTION_KEY:?set key}\n"
+        "      KAIREM_API_KEY_HMAC_SECRET: ${KAIREM_API_KEY_HMAC_SECRET:?set api}\n"
+        "      KAIREM_AUDIT_HMAC_SECRET: ${KAIREM_AUDIT_HMAC_SECRET:?set audit}\n"
+        "  kairem-web:\n    image: ghcr.io/duyendojhs/kairem-web:${KAIREM_IMAGE_TAG:-0.1.0}\n"
+        "    user: \"10001:10001\"\n    read_only: true\n    mem_limit: 512m\n    cpus: 1.0\n"
+        "    cap_drop: [\"ALL\"]\n    security_opt: [\"no-new-privileges:true\"]\n"
+        "    tmpfs: [\"/tmp:rw,noexec,nosuid,size=64m\", \"/app/.next/cache:rw,noexec,nosuid,size=64m\"]\n"
+        "    environment:\n"
+        "      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-https://api.kairem.com}\n"
+        "  cloudflared:\n    image: cloudflare/cloudflared:2025.11.1\n    environment:\n"
         "      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN}\n"
         "  edge:\n    image: ghcr.io/duyendojhs/kairem-gateway:abc1234\n    ports:\n      - \"443:443\"\n"
+        "networks:\n  kairem_internal:\n    internal: true\n  kairem_edge:\n"
     )
 
     def check(e: str, d: str, p: str) -> list[str]:
@@ -225,9 +325,31 @@ def run_self_tests() -> int:
         ("neg_undoc_var", check(env, dev + "    x-extra: ${UNTRACKED_VAR}\n", prod), "missing from .env.example"),
         ("neg_bare_pw", check(env, dev.replace("${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}", "${POSTGRES_PASSWORD}"), prod), "must use :? (got bare)"),
         ("neg_fallback_pw", check(env, dev.replace("${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}", "${POSTGRES_PASSWORD:-dev}"), prod), "must use :? (got :-)"),
+        ("neg_bare_master_key", check(env, dev, prod.replace("${KAIREM_MASTER_ENCRYPTION_KEY:?set key}", "${KAIREM_MASTER_ENCRYPTION_KEY}")), "KAIREM_MASTER_ENCRYPTION_KEY must use :?"),
+        ("neg_bare_database_url", check(env, dev, prod.replace("${DATABASE_URL:?set db}", "${DATABASE_URL}")), "DATABASE_URL must use :?"),
+        ("neg_fallback_redis_url", check(env, dev, prod.replace("${REDIS_URL:?set redis}", "${REDIS_URL:-redis://redis:6379/0}")), "REDIS_URL must use :?"),
+        ("neg_fallback_api_hmac", check(env, dev, prod.replace("${KAIREM_API_KEY_HMAC_SECRET:?set api}", "${KAIREM_API_KEY_HMAC_SECRET:-x}")), "KAIREM_API_KEY_HMAC_SECRET must use :?"),
+        ("neg_bare_audit_hmac", check(env, dev, prod.replace("${KAIREM_AUDIT_HMAC_SECRET:?set audit}", "${KAIREM_AUDIT_HMAC_SECRET}")), "KAIREM_AUDIT_HMAC_SECRET must use :?"),
         ("neg_missing_requirepass", check(env, dev, prod.replace(" --requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD}", "")), "must configure --requirepass"),
         ("neg_prod_flow_port", check(env, dev, prod.replace("postgres:16.6-alpine\n", 'postgres:16.6-alpine\n    ports: ["15432:5432"]\n')), "exposes DB/cache port (15432:5432)"),
         ("neg_prod_db_non_db_port", check(env, dev, prod.replace("postgres:16.6-alpine\n", 'postgres:16.6-alpine\n    ports: ["8080:8080"]\n')), "must not declare ports"),
+        ("neg_prod_gateway_ports", check(env, dev, prod.replace("kairem-gateway:\n", 'kairem-gateway:\n    ports: ["8080:8080"]\n')), "service 'kairem-gateway' must not declare ports"),
+        ("neg_prod_web_ports", check(env, dev, prod.replace("kairem-web:\n", 'kairem-web:\n    ports:\n      - "3000:3000"\n')), "service 'kairem-web' must not declare ports"),
+        ("neg_missing_hardened_web", check(env, dev, prod.replace("  kairem-web:", "  other-web:")), "missing required hardened service 'kairem-web'"),
+        ("neg_prod_read_only_false", check(env, dev, prod.replace("read_only: true", "read_only: false", 1)), "service 'kairem-gateway' must set read_only: true"),
+        ("neg_prod_nested_read_only_spoof", check(env, dev, prod.replace("    read_only: true\n", "", 1).replace("    environment:\n", "    environment:\n      read_only: true\n", 1)), "service 'kairem-gateway' must set read_only: true"),
+        ("neg_prod_missing_cap_drop", check(env, dev, prod.replace("      - ALL\n", "      - NET_RAW\n")), "service 'kairem-gateway' must drop ALL capabilities"),
+        ("neg_prod_missing_no_new_privs", check(env, dev, prod.replace('security_opt: ["no-new-privileges:true"]', 'security_opt: ["seccomp:unconfined"]')), "service 'kairem-web' must set security_opt no-new-privileges:true"),
+        ("neg_prod_missing_user", check(env, dev, prod.replace('    user: "10001:10001"\n', "", 1)), "service 'kairem-gateway' must declare non-root user (got missing)"),
+        ("neg_prod_root_user", check(env, dev, prod.replace('user: "10001:10001"', 'user: "root:root"', 1)), "service 'kairem-gateway' must declare non-root user (got root:root)"),
+        ("neg_prod_uid0_user", check(env, dev, prod.replace('user: "10001:10001"', 'user: "0:10001"', 1)), "service 'kairem-gateway' must declare non-root user (got 0:10001)"),
+        ("neg_prod_gid0_user", check(env, dev, prod.replace('user: "10001:10001"', 'user: "10001:0"', 1)), "service 'kairem-gateway' must declare non-root user (got 10001:0)"),
+        ("neg_prod_missing_mem_limit", check(env, dev, prod.replace("    mem_limit: 512m\n", "", 1)), "service 'kairem-gateway' must declare mem_limit"),
+        ("neg_prod_missing_cpus", check(env, dev, prod.replace("    cpus: 2.0\n", "", 1)), "service 'kairem-gateway' must declare cpus"),
+        ("neg_prod_missing_tmpfs_tmp", check(env, dev, prod.replace("    tmpfs:\n      - /tmp:rw,noexec,nosuid,size=64m\n", "", 1)), "service 'kairem-gateway' must mount tmpfs at /tmp"),
+        ("neg_prod_missing_web_cache_tmpfs", check(env, dev, prod.replace(', "/app/.next/cache:rw,noexec,nosuid,size=64m"', "")), "service 'kairem-web' must mount tmpfs at /app/.next/cache"),
+        ("neg_prod_missing_internal_net", check(env, dev, prod.replace("networks:\n  kairem_internal:\n    internal: true\n  kairem_edge:\n", "")), "network 'kairem_internal' must declare internal: true"),
+        ("neg_prod_internal_net_false", check(env, dev, prod.replace("    internal: true\n", "    internal: false\n")), "network 'kairem_internal' must declare internal: true"),
         ("neg_dev_bare_port", check(env, dev.replace("127.0.0.1:5432:5432", "5432:5432"), prod), "must start with 127.0.0.1:"),
         ("neg_dev_same_indent_port", check(env, dev.replace('      - "127.0.0.1:5432:5432"', '    - "5432:5432"'), prod), "must start with 127.0.0.1:"),
         ("neg_dev_0000_port", check(env, dev.replace("127.0.0.1:5432:5432", "0.0.0.0:5432:5432"), prod), "must start with 127.0.0.1:"),
