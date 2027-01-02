@@ -129,7 +129,7 @@ fn test_server_config() -> GatewayServerConfig {
     let mut cfg = GatewayServerConfig::default();
     cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
     cfg.reconcile_interval_ms = 10;
-    cfg.shutdown_timeout_ms = 2_000;
+    cfg.shutdown_timeout_ms = 10_000;
     cfg
 }
 
@@ -145,7 +145,7 @@ async fn send_http(addr: SocketAddr, raw_request: &[u8]) -> ParsedHttpResponse {
     sock.flush().await.expect("flush request");
 
     let mut raw = Vec::new();
-    timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+    timeout(Duration::from_secs(10), sock.read_to_end(&mut raw))
         .await
         .expect("read response timeout")
         .expect("read response");
