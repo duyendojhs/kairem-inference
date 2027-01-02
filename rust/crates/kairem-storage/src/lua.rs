@@ -40,8 +40,41 @@ pub const MAX_LUA_QUOTA_VALUE: u64 = 90_000_000_000_000;
 
 const NIL_TENANT_PREFIX: &str = "kairem:v1:{00000000000000000000000000000000}:";
 const TENANT_PREFIX_LEN: usize = 45;
+const MAX_RESOURCE_LEN: usize = 128;
 const MS_PER_MINUTE: u64 = 60_000;
 const MS_PER_DAY: u64 = 86_400_000;
+
+fn format_u64_buf(mut value: u64, buf: &mut [u8; 20]) -> &str {
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[idx..]).unwrap_or("0")
+}
+
+fn build_prefixed_key(prefix: &str, parts: &[&str]) -> Result<String, QuotaStoreError> {
+    let mut resource_len = parts.len().saturating_sub(1);
+    for part in parts {
+        resource_len = resource_len.saturating_add(part.len());
+    }
+    if resource_len > MAX_RESOURCE_LEN {
+        return Err(QuotaStoreError::InvalidKey(KeyError::ResourceTooLong));
+    }
+    let mut key = String::with_capacity(prefix.len() + resource_len);
+    key.push_str(prefix);
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            key.push(':');
+        }
+        key.push_str(part);
+    }
+    Ok(key)
+}
 
 /// Errors returned by the atomic quota and circuit-breaker store.
 ///
@@ -235,21 +268,29 @@ impl LeaseKeys {
         validate_segment(provider_id)?;
         validate_segment(key_id)?;
         validate_segment(lease_id)?;
-        let min_bucket = minute_bucket(now_ms);
-        let day_bucket = day_bucket(now_ms);
-        let keys = Self {
-            budget: tenant.key("budget")?,
-            state: tenant.key(&format!("key:{provider_id}:{key_id}:state"))?,
-            rpm: tenant.key(&format!("key:{provider_id}:{key_id}:rpm:{min_bucket}"))?,
-            tpm: tenant.key(&format!("key:{provider_id}:{key_id}:tpm:{min_bucket}"))?,
-            rpd: tenant.key(&format!("key:{provider_id}:{key_id}:rpd:{day_bucket}"))?,
-            budget_leases: tenant.key("budget_leases")?,
-            probe_leases: tenant.key(&format!("key:{provider_id}:{key_id}:probe_leases"))?,
-            settled: tenant.key(&format!("settled:{lease_id}"))?,
-            budget_lease_exp: tenant.key("budget_lease_exp")?,
-            probe_lease_exp: tenant.key(&format!("key:{provider_id}:{key_id}:probe_lease_exp"))?,
-        };
         let prefix = tenant.prefix();
+        let mut min_buf = [0_u8; 20];
+        let mut day_buf = [0_u8; 20];
+        let min_bucket = format_u64_buf(minute_bucket(now_ms), &mut min_buf);
+        let day_bucket = format_u64_buf(day_bucket(now_ms), &mut day_buf);
+        let keys = Self {
+            budget: build_prefixed_key(&prefix, &["budget"])?,
+            state: build_prefixed_key(&prefix, &["key", provider_id, key_id, "state"])?,
+            rpm: build_prefixed_key(&prefix, &["key", provider_id, key_id, "rpm", min_bucket])?,
+            tpm: build_prefixed_key(&prefix, &["key", provider_id, key_id, "tpm", min_bucket])?,
+            rpd: build_prefixed_key(&prefix, &["key", provider_id, key_id, "rpd", day_bucket])?,
+            budget_leases: build_prefixed_key(&prefix, &["budget_leases"])?,
+            probe_leases: build_prefixed_key(
+                &prefix,
+                &["key", provider_id, key_id, "probe_leases"],
+            )?,
+            settled: build_prefixed_key(&prefix, &["settled", lease_id])?,
+            budget_lease_exp: build_prefixed_key(&prefix, &["budget_lease_exp"])?,
+            probe_lease_exp: build_prefixed_key(
+                &prefix,
+                &["key", provider_id, key_id, "probe_lease_exp"],
+            )?,
+        };
         verify_keys_belong_to_prefix(
             &prefix,
             &[
@@ -293,18 +334,25 @@ impl OutcomeKeys {
         validate_segment(provider_id)?;
         validate_segment(key_id)?;
         validate_segment(lease_id)?;
-        let min_bucket = minute_bucket(now_ms);
-        let keys = Self {
-            budget: tenant.key("budget")?,
-            state: tenant.key(&format!("key:{provider_id}:{key_id}:state"))?,
-            tpm: tenant.key(&format!("key:{provider_id}:{key_id}:tpm:{min_bucket}"))?,
-            budget_leases: tenant.key("budget_leases")?,
-            probe_leases: tenant.key(&format!("key:{provider_id}:{key_id}:probe_leases"))?,
-            settled: tenant.key(&format!("settled:{lease_id}"))?,
-            budget_lease_exp: tenant.key("budget_lease_exp")?,
-            probe_lease_exp: tenant.key(&format!("key:{provider_id}:{key_id}:probe_lease_exp"))?,
-        };
         let prefix = tenant.prefix();
+        let mut min_buf = [0_u8; 20];
+        let min_bucket = format_u64_buf(minute_bucket(now_ms), &mut min_buf);
+        let keys = Self {
+            budget: build_prefixed_key(&prefix, &["budget"])?,
+            state: build_prefixed_key(&prefix, &["key", provider_id, key_id, "state"])?,
+            tpm: build_prefixed_key(&prefix, &["key", provider_id, key_id, "tpm", min_bucket])?,
+            budget_leases: build_prefixed_key(&prefix, &["budget_leases"])?,
+            probe_leases: build_prefixed_key(
+                &prefix,
+                &["key", provider_id, key_id, "probe_leases"],
+            )?,
+            settled: build_prefixed_key(&prefix, &["settled", lease_id])?,
+            budget_lease_exp: build_prefixed_key(&prefix, &["budget_lease_exp"])?,
+            probe_lease_exp: build_prefixed_key(
+                &prefix,
+                &["key", provider_id, key_id, "probe_lease_exp"],
+            )?,
+        };
         verify_keys_belong_to_prefix(
             &prefix,
             &[
@@ -344,16 +392,22 @@ impl ReleaseKeys {
         validate_segment(provider_id)?;
         validate_segment(key_id)?;
         validate_segment(lease_id)?;
-        let keys = Self {
-            budget: tenant.key("budget")?,
-            state: tenant.key(&format!("key:{provider_id}:{key_id}:state"))?,
-            budget_leases: tenant.key("budget_leases")?,
-            probe_leases: tenant.key(&format!("key:{provider_id}:{key_id}:probe_leases"))?,
-            settled: tenant.key(&format!("settled:{lease_id}"))?,
-            budget_lease_exp: tenant.key("budget_lease_exp")?,
-            probe_lease_exp: tenant.key(&format!("key:{provider_id}:{key_id}:probe_lease_exp"))?,
-        };
         let prefix = tenant.prefix();
+        let keys = Self {
+            budget: build_prefixed_key(&prefix, &["budget"])?,
+            state: build_prefixed_key(&prefix, &["key", provider_id, key_id, "state"])?,
+            budget_leases: build_prefixed_key(&prefix, &["budget_leases"])?,
+            probe_leases: build_prefixed_key(
+                &prefix,
+                &["key", provider_id, key_id, "probe_leases"],
+            )?,
+            settled: build_prefixed_key(&prefix, &["settled", lease_id])?,
+            budget_lease_exp: build_prefixed_key(&prefix, &["budget_lease_exp"])?,
+            probe_lease_exp: build_prefixed_key(
+                &prefix,
+                &["key", provider_id, key_id, "probe_lease_exp"],
+            )?,
+        };
         verify_keys_belong_to_prefix(
             &prefix,
             &[
@@ -981,6 +1035,27 @@ fn current_unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutcomeSummary {
+    refunded_micro_usd: u64,
+    breaker_opened: bool,
+    key_disabled_alert: bool,
+    budget_cap_exceeded: bool,
+    new_spent_micro_usd: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettledRecord {
+    Outcome(OutcomeSummary),
+    Released,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SettledEntry {
+    expires_at_ms: u64,
+    record: SettledRecord,
+}
+
 #[derive(Default)]
 struct InMemoryState {
     unavailable: bool,
@@ -993,7 +1068,7 @@ struct InMemoryState {
     budget_lease_exp: HashMap<TenantNamespace, BTreeSet<(u64, String)>>,
     probe_leases: HashMap<KeyScope, HashMap<String, u64>>,
     probe_lease_exp: HashMap<KeyScope, BTreeSet<(u64, String)>>,
-    settled_leases: HashMap<TenantNamespace, HashMap<String, u64>>,
+    settled_leases: HashMap<TenantNamespace, HashMap<String, SettledEntry>>,
     settled_lease_exp: HashMap<TenantNamespace, BTreeSet<(u64, String)>>,
     last_tenant_now_ms: HashMap<TenantNamespace, u64>,
 }
@@ -1030,7 +1105,7 @@ impl InMemoryState {
             for (exp_ms, settled_key) in expired {
                 if settled
                     .get(&settled_key)
-                    .is_some_and(|&stored_exp| stored_exp == exp_ms)
+                    .is_some_and(|entry| entry.expires_at_ms == exp_ms)
                 {
                     settled.remove(&settled_key);
                 }
@@ -1038,50 +1113,49 @@ impl InMemoryState {
         }
     }
 
-    fn is_settled(&mut self, tenant: TenantNamespace, settled_key: &str, now_ms: u64) -> bool {
+    fn get_settled(
+        &mut self,
+        tenant: TenantNamespace,
+        settled_key: &str,
+        now_ms: u64,
+    ) -> Option<SettledRecord> {
         self.prune_expired_settled(tenant, now_ms);
-        let Some(settled) = self.settled_leases.get_mut(&tenant) else {
-            return false;
-        };
-        if let Some(&exp_ms) = settled.get(settled_key) {
-            if exp_ms <= now_ms {
-                settled.remove(settled_key);
-                if let Some(exp_set) = self.settled_lease_exp.get_mut(&tenant) {
-                    exp_set.remove(&(exp_ms, settled_key.to_owned()));
-                }
-                false
-            } else {
-                true
+        let settled = self.settled_leases.get_mut(&tenant)?;
+        let entry = *settled.get(settled_key)?;
+        if entry.expires_at_ms <= now_ms {
+            settled.remove(settled_key);
+            if let Some(exp_set) = self.settled_lease_exp.get_mut(&tenant) {
+                exp_set.remove(&(entry.expires_at_ms, settled_key.to_owned()));
             }
+            None
         } else {
-            false
+            Some(entry.record)
         }
     }
 
-    fn claim_settled(&mut self, tenant: TenantNamespace, settled_key: String, now_ms: u64) -> bool {
-        self.prune_expired_settled(tenant, now_ms);
-        if let Some(&exp_ms) = self
-            .settled_leases
-            .get(&tenant)
-            .and_then(|settled| settled.get(&settled_key))
-        {
-            if exp_ms > now_ms {
-                return false;
-            }
-            if let Some(exp_set) = self.settled_lease_exp.get_mut(&tenant) {
-                exp_set.remove(&(exp_ms, settled_key.clone()));
-            }
-        }
+    fn is_settled(&mut self, tenant: TenantNamespace, settled_key: &str, now_ms: u64) -> bool {
+        self.get_settled(tenant, settled_key, now_ms).is_some()
+    }
+
+    fn store_settled(
+        &mut self,
+        tenant: TenantNamespace,
+        settled_key: String,
+        now_ms: u64,
+        record: SettledRecord,
+    ) {
         let expires_at_ms = now_ms.saturating_add(SETTLED_MARKER_TTL_SECS.saturating_mul(1_000));
-        self.settled_leases
-            .entry(tenant)
-            .or_default()
-            .insert(settled_key.clone(), expires_at_ms);
+        self.settled_leases.entry(tenant).or_default().insert(
+            settled_key.clone(),
+            SettledEntry {
+                expires_at_ms,
+                record,
+            },
+        );
         self.settled_lease_exp
             .entry(tenant)
             .or_default()
             .insert((expires_at_ms, settled_key));
-        true
     }
 }
 
@@ -1207,7 +1281,7 @@ impl QuotaStore for InMemoryQuotaStore {
         }
         if reaped_reserved > 0 {
             let budget = guard.budgets.entry(req.tenant).or_default();
-            budget.reserved_micro_usd = budget.reserved_micro_usd.saturating_sub(reaped_reserved);
+            budget.reserved_micro_usd = current_reserved;
         }
 
         let expired_probe_ids: Vec<String> =
@@ -1303,7 +1377,7 @@ impl QuotaStore for InMemoryQuotaStore {
         let rpd_used = guard.rpd.get(&rpd_key).copied().unwrap_or(0);
 
         if let Some(lim) = req.rpm_limit
-            && (rpm_used >= lim || rpm_used.saturating_add(1) > lim)
+            && rpm_used >= lim
         {
             return Ok(LeaseOutcome::RateLimited);
         }
@@ -1313,7 +1387,7 @@ impl QuotaStore for InMemoryQuotaStore {
             return Ok(LeaseOutcome::RateLimited);
         }
         if let Some(lim) = req.rpd_limit
-            && (rpd_used >= lim || rpd_used.saturating_add(1) > lim)
+            && rpd_used >= lim
         {
             return Ok(LeaseOutcome::RateLimited);
         }
@@ -1410,19 +1484,31 @@ impl QuotaStore for InMemoryQuotaStore {
         }
         guard.record_tenant_now(req.tenant, req.now_ms);
 
-        // 0. Idempotency claim (with SETTLED_MARKER_TTL_SECS parity).
-        if !guard.claim_settled(req.tenant, req.lease_id.clone(), req.now_ms) {
-            let current_spent = guard
-                .budgets
-                .get(&req.tenant)
-                .map_or(0, |b| b.spent_micro_usd);
-            return Ok(OutcomeResult {
-                refunded_micro_usd: 0,
-                breaker_opened: false,
-                key_disabled_alert: false,
-                already_settled: true,
-                budget_cap_exceeded: false,
-                new_spent_micro_usd: current_spent,
+        // 0. Idempotency check (with SETTLED_MARKER_TTL_SECS and summary preservation parity).
+        if let Some(existing) = guard.get_settled(req.tenant, &req.lease_id, req.now_ms) {
+            return Ok(match existing {
+                SettledRecord::Outcome(summary) => OutcomeResult {
+                    refunded_micro_usd: summary.refunded_micro_usd,
+                    breaker_opened: summary.breaker_opened,
+                    key_disabled_alert: summary.key_disabled_alert,
+                    already_settled: true,
+                    budget_cap_exceeded: summary.budget_cap_exceeded,
+                    new_spent_micro_usd: summary.new_spent_micro_usd,
+                },
+                SettledRecord::Released => {
+                    let current_spent = guard
+                        .budgets
+                        .get(&req.tenant)
+                        .map_or(0, |b| b.spent_micro_usd);
+                    OutcomeResult {
+                        refunded_micro_usd: 0,
+                        breaker_opened: false,
+                        key_disabled_alert: false,
+                        already_settled: true,
+                        budget_cap_exceeded: false,
+                        new_spent_micro_usd: current_spent,
+                    }
+                }
             });
         }
 
@@ -1541,6 +1627,19 @@ impl QuotaStore for InMemoryQuotaStore {
             }
         }
 
+        guard.store_settled(
+            req.tenant,
+            req.lease_id.clone(),
+            req.now_ms,
+            SettledRecord::Outcome(OutcomeSummary {
+                refunded_micro_usd,
+                breaker_opened,
+                key_disabled_alert,
+                budget_cap_exceeded,
+                new_spent_micro_usd,
+            }),
+        );
+
         Ok(OutcomeResult {
             refunded_micro_usd,
             breaker_opened,
@@ -1564,13 +1663,22 @@ impl QuotaStore for InMemoryQuotaStore {
             .get(&req.tenant)
             .copied()
             .unwrap_or_else(current_unix_ms);
-        if !guard.claim_settled(req.tenant, req.lease_id.clone(), now_ms) {
+        if guard
+            .get_settled(req.tenant, &req.lease_id, now_ms)
+            .is_some()
+        {
             return Ok(ReleaseResult {
                 released_micro_usd: 0,
                 released_probe: false,
                 already_settled: true,
             });
         }
+        guard.store_settled(
+            req.tenant,
+            req.lease_id.clone(),
+            now_ms,
+            SettledRecord::Released,
+        );
 
         let removed_budget = guard
             .budget_leases
@@ -2920,11 +3028,11 @@ mod tests {
             })
         );
 
-        // Replay of l1 MUST be a complete no-op: no double spend, no stealing l2's reservation, no 2nd breaker strike.
+        // Replay of l1 MUST be a complete no-op on state while preserving original outcome summary!
         assert_eq!(
             store.record_outcome(&out1).await,
             Ok(OutcomeResult {
-                refunded_micro_usd: 0,
+                refunded_micro_usd: 350,
                 breaker_opened: false,
                 key_disabled_alert: false,
                 already_settled: true,
@@ -3710,6 +3818,220 @@ mod tests {
         assert_eq!(
             validate_in_memory_segments(&p53, &k54, "l1", Some(far_future_ms)),
             Err(QuotaStoreError::InvalidKey(KeyError::ResourceTooLong))
+        );
+    }
+
+    #[test]
+    fn key_builders_format_exact_prefixed_keys_and_enforce_resource_len() {
+        let t = tenant(0x1a);
+        let p = t.prefix();
+        let now_ms = 1_700_000_000_000_u64;
+        let min_b = minute_bucket(now_ms);
+        let day_b = day_bucket(now_ms);
+
+        let lk = LeaseKeys::build(t, "openai", "k-1", now_ms, "l-9").unwrap();
+        assert_eq!(lk.budget, format!("{p}budget"));
+        assert_eq!(lk.state, format!("{p}key:openai:k-1:state"));
+        assert_eq!(lk.rpm, format!("{p}key:openai:k-1:rpm:{min_b}"));
+        assert_eq!(lk.tpm, format!("{p}key:openai:k-1:tpm:{min_b}"));
+        assert_eq!(lk.rpd, format!("{p}key:openai:k-1:rpd:{day_b}"));
+        assert_eq!(lk.budget_leases, format!("{p}budget_leases"));
+        assert_eq!(lk.probe_leases, format!("{p}key:openai:k-1:probe_leases"));
+        assert_eq!(lk.settled, format!("{p}settled:l-9"));
+        assert_eq!(lk.budget_lease_exp, format!("{p}budget_lease_exp"));
+        assert_eq!(
+            lk.probe_lease_exp,
+            format!("{p}key:openai:k-1:probe_lease_exp")
+        );
+
+        let lk_zero = LeaseKeys::build(t, "openai", "k-1", 0, "l-0").unwrap();
+        assert_eq!(lk_zero.rpm, format!("{p}key:openai:k-1:rpm:0"));
+        assert_eq!(lk_zero.rpd, format!("{p}key:openai:k-1:rpd:0"));
+
+        let ok = OutcomeKeys::build(t, "openai", "k-1", now_ms, "l-9").unwrap();
+        assert_eq!(ok.budget, lk.budget);
+        assert_eq!(ok.state, lk.state);
+        assert_eq!(ok.tpm, lk.tpm);
+        assert_eq!(ok.budget_leases, lk.budget_leases);
+        assert_eq!(ok.probe_leases, lk.probe_leases);
+        assert_eq!(ok.settled, lk.settled);
+        assert_eq!(ok.budget_lease_exp, lk.budget_lease_exp);
+        assert_eq!(ok.probe_lease_exp, lk.probe_lease_exp);
+
+        let rk = ReleaseKeys::build(t, "openai", "k-1", "l-9").unwrap();
+        assert_eq!(rk.budget, lk.budget);
+        assert_eq!(rk.state, lk.state);
+        assert_eq!(rk.budget_leases, lk.budget_leases);
+        assert_eq!(rk.probe_leases, lk.probe_leases);
+        assert_eq!(rk.settled, lk.settled);
+        assert_eq!(rk.budget_lease_exp, lk.budget_lease_exp);
+        assert_eq!(rk.probe_lease_exp, lk.probe_lease_exp);
+
+        // Exact 128-byte boundary vs 129-byte rejection across all three builders.
+        let p53 = "p".repeat(53);
+        let k54 = "k".repeat(54);
+        let k55 = "k".repeat(55);
+        assert!(LeaseKeys::build(t, &p53, &k54, 0, "l1").is_ok());
+        assert_eq!(
+            LeaseKeys::build(t, &p53, &k55, 0, "l1"),
+            Err(QuotaStoreError::InvalidKey(KeyError::ResourceTooLong))
+        );
+        assert!(OutcomeKeys::build(t, &p53, &k54, 0, "l1").is_ok());
+        assert_eq!(
+            OutcomeKeys::build(t, &p53, &k55, 0, "l1"),
+            Err(QuotaStoreError::InvalidKey(KeyError::ResourceTooLong))
+        );
+        assert!(ReleaseKeys::build(t, &p53, &k54, "l1").is_ok());
+        assert_eq!(
+            ReleaseKeys::build(t, &p53, &k55, "l1"),
+            Err(QuotaStoreError::InvalidKey(KeyError::ResourceTooLong))
+        );
+    }
+
+    #[tokio::test]
+    async fn record_outcome_replay_preserves_alert_flags_and_release_marker_returns_zeros() {
+        let store = InMemoryQuotaStore::new();
+        let t = tenant(80);
+        let t0 = 1_700_000_000_000_u64;
+
+        // 1. Over-cap + PermanentAuthError outcome preserves flags and new_spent on replay.
+        let mut lease = base_lease(80);
+        lease.lease_id = "sum-auth-overcap".to_owned();
+        lease.now_ms = t0;
+        lease.is_paid = true;
+        lease.budget_cap_micro_usd = Some(1_000);
+        lease.reserve_micro_usd = 500;
+        assert_eq!(
+            store.lease_and_reserve(&lease).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 500
+            })
+        );
+
+        let mut out = base_outcome(80, UpstreamOutcomeKind::PermanentAuthError);
+        out.lease_id = "sum-auth-overcap".to_owned();
+        out.now_ms = t0;
+        out.reserved_micro_usd = 500;
+        out.actual_micro_usd = 1_200;
+        out.budget_cap_micro_usd = Some(1_000);
+        let first = store.record_outcome(&out).await.unwrap();
+        assert_eq!(
+            first,
+            OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: true,
+                already_settled: false,
+                budget_cap_exceeded: true,
+                new_spent_micro_usd: 1_200,
+            }
+        );
+
+        let replayed = store.record_outcome(&out).await.unwrap();
+        assert_eq!(
+            replayed,
+            OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: true,
+                already_settled: true,
+                budget_cap_exceeded: true,
+                new_spent_micro_usd: 1_200,
+            }
+        );
+
+        // 2. TransientError that opens circuit breaker preserves breaker_opened on replay.
+        let mut trip = base_outcome(80, UpstreamOutcomeKind::TransientError);
+        trip.key_id = "key-2".to_owned();
+        trip.lease_id = "sum-trip".to_owned();
+        trip.now_ms = t0;
+        trip.failure_threshold = 1;
+        trip.cooldown_ms = 5_000;
+        let first_trip = store.record_outcome(&trip).await.unwrap();
+        assert!(first_trip.breaker_opened);
+        assert!(!first_trip.already_settled);
+        let replay_trip = store.record_outcome(&trip).await.unwrap();
+        assert!(replay_trip.breaker_opened);
+        assert!(replay_trip.already_settled);
+        assert_eq!(replay_trip.new_spent_micro_usd, 1_200);
+
+        // 3. Lease released via release_lease returns zeros + already_settled + current_spent on late record_outcome.
+        assert_eq!(
+            store
+                .release_lease(&ReleaseRequest {
+                    tenant: t,
+                    provider_id: "openai".to_owned(),
+                    key_id: "key-2".to_owned(),
+                    lease_id: "sum-released".to_owned(),
+                })
+                .await,
+            Ok(ReleaseResult {
+                released_micro_usd: 0,
+                released_probe: false,
+                already_settled: false,
+            })
+        );
+        let mut after_rel = base_outcome(80, UpstreamOutcomeKind::PermanentAuthError);
+        after_rel.key_id = "key-2".to_owned();
+        after_rel.lease_id = "sum-released".to_owned();
+        after_rel.now_ms = t0;
+        after_rel.actual_micro_usd = 500;
+        after_rel.budget_cap_micro_usd = Some(1_000);
+        assert_eq!(
+            store.record_outcome(&after_rel).await,
+            Ok(OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: false,
+                already_settled: true,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 1_200,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn reaping_multiple_expired_budget_leases_clamps_current_reserved_without_underflow() {
+        let store = InMemoryQuotaStore::new();
+        let t = tenant(81);
+        let t0 = 1_700_000_000_000_u64;
+
+        // Seed 2 expired budget leases whose combined reserved sum (600 + 600 = 1_200)
+        // exceeds current_reserved (700) to verify sequential clamping and kill `current_reserved -= release` -> `+=`.
+        {
+            let mut guard = store.state.lock().unwrap();
+            guard.budgets.insert(
+                t,
+                BudgetSnapshot {
+                    spent_micro_usd: 100,
+                    reserved_micro_usd: 700,
+                },
+            );
+            let exp_ms = t0 + 1_000;
+            let leases = guard.budget_leases.entry(t).or_default();
+            leases.insert("exp-a".to_owned(), (600, exp_ms));
+            leases.insert("exp-b".to_owned(), (600, exp_ms));
+            let exp_set = guard.budget_lease_exp.entry(t).or_default();
+            exp_set.insert((exp_ms, "exp-a".to_owned()));
+            exp_set.insert((exp_ms, "exp-b".to_owned()));
+        }
+
+        let mut trigger = base_lease(81);
+        trigger.lease_id = "reap-clamp-trigger".to_owned();
+        trigger.now_ms = t0 + 1_000;
+        trigger.is_paid = false;
+        assert_eq!(
+            store.lease_and_reserve(&trigger).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 0
+            })
+        );
+        assert_eq!(
+            store.budget_snapshot(t).await,
+            Ok(BudgetSnapshot {
+                spent_micro_usd: 100,
+                reserved_micro_usd: 0,
+            })
         );
     }
 }

@@ -4,6 +4,7 @@ use redis::{Client, ConnectionAddr, IntoConnectionInfo, RedisConnectionInfo, Red
 use std::fmt;
 use std::time::Duration;
 use tokio::time::timeout;
+use zeroize::Zeroizing;
 
 const MAX_RESOURCE_LEN: usize = 128;
 
@@ -103,16 +104,15 @@ fn validate_resource(resource: &str) -> Result<(), KeyError> {
 }
 
 /// Redacted Redis password wrapper that zeroes its byte buffer on drop.
-pub struct RedisPassword(Vec<u8>);
+pub struct RedisPassword(Zeroizing<String>);
 
 impl RedisPassword {
     pub fn new(password: impl Into<String>) -> Self {
-        Self(password.into().into_bytes())
+        Self(Zeroizing::new(password.into()))
     }
 
     fn expose(&self) -> &str {
-        // `Self::new` only accepts valid UTF-8 `String` values.
-        std::str::from_utf8(&self.0).unwrap_or_default()
+        self.0.as_str()
     }
 }
 
@@ -125,14 +125,6 @@ impl fmt::Debug for RedisPassword {
 impl fmt::Display for RedisPassword {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[redacted]")
-    }
-}
-
-impl Drop for RedisPassword {
-    fn drop(&mut self) {
-        self.0.fill(0);
-        let _ = std::hint::black_box(self.0.as_slice());
-        self.0.clear();
     }
 }
 

@@ -39,7 +39,7 @@ then
 end
 
 -- 0. Idempotency claim: if this lease_id was already settled or released, return immediately.
-local claimed = redis.call("SET", KEYS[5], "1", "NX", "EX", 3600)
+local claimed = redis.call("SET", KEYS[5], "R", "NX", "EX", 3600)
 if not claimed then
   return {0, 0, 1}
 end

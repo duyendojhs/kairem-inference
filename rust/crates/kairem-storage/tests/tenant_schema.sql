@@ -24,17 +24,38 @@ DECLARE
     auth_tenant_id uuid;
     auth_principal_id uuid;
     persisted_cost bigint;
+    persisted_outbox_actual bigint;
+    persisted_outbox_status text;
 BEGIN
     IF (
         SELECT count(*)
         FROM pg_class AS c
         JOIN pg_namespace AS n ON n.oid = c.relnamespace
         WHERE n.nspname = 'kairem'
-          AND c.relname IN ('tenants', 'memberships', 'gateway_keys', 'byok_keys', 'usage_ledger', 'audit_chain')
+          AND c.relname IN (
+              'tenants',
+              'memberships',
+              'gateway_keys',
+              'byok_keys',
+              'usage_ledger',
+              'audit_chain',
+              'settlement_outbox'
+          )
           AND c.relrowsecurity
           AND c.relforcerowsecurity
-    ) <> 6 THEN
+    ) <> 7 THEN
         RAISE EXCEPTION 'FORCE ROW LEVEL SECURITY missing on tenant tables';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_indexes
+        WHERE schemaname = 'kairem'
+          AND tablename = 'settlement_outbox'
+          AND indexname = 'idx_settlement_outbox_tenant_pending'
+          AND indexdef LIKE '%(tenant_id, created_at)%'
+          AND indexdef LIKE '%WHERE (status = ''pending''::text)%'
+    ) THEN
+        RAISE EXCEPTION 'settlement_outbox pending partial index missing or malformed';
     END IF;
     IF NOT EXISTS (
         SELECT 1
@@ -74,6 +95,7 @@ BEGIN
         OR EXISTS (SELECT FROM kairem.gateway_keys)
         OR EXISTS (SELECT FROM kairem.usage_ledger)
         OR EXISTS (SELECT FROM kairem.audit_chain)
+        OR EXISTS (SELECT FROM kairem.settlement_outbox)
     THEN
         RAISE EXCEPTION 'tenant access without a verified context';
     END IF;
@@ -354,6 +376,129 @@ BEGIN
     PERFORM set_config('kairem.tenant_id', tenant_a::text, true);
     IF (SELECT count(*) FROM kairem.audit_chain) <> 1 THEN
         RAISE EXCEPTION 'tenant_a should see only its own audit_chain row';
+    END IF;
+
+    -- Durable settlement_outbox: idempotent ON CONFLICT, RLS isolation, UPDATE allowed, DELETE denied.
+    INSERT INTO kairem.settlement_outbox (
+        tenant_id, lease_id, provider_id, key_id, occurred_at_ms,
+        reserved_micro_usd, actual_micro_usd, budget_cap_micro_usd,
+        estimated_tokens, actual_tokens, outcome_code, failure_threshold, cooldown_ms
+    ) VALUES (
+        tenant_a, 'lease-outbox-1', 'openai', 'paid-1', 1700000000000,
+        2000, 1500, 5000, 1500, 1250, 0, 3, 10000
+    ) ON CONFLICT (tenant_id, lease_id) DO NOTHING;
+
+    INSERT INTO kairem.settlement_outbox (
+        tenant_id, lease_id, provider_id, key_id, occurred_at_ms,
+        reserved_micro_usd, actual_micro_usd, budget_cap_micro_usd,
+        estimated_tokens, actual_tokens, outcome_code, failure_threshold, cooldown_ms
+    ) VALUES (
+        tenant_a, 'lease-outbox-1', 'openai', 'paid-1', 1700000000000,
+        2000, 999999, 5000, 1500, 999999, 0, 3, 10000
+    ) ON CONFLICT (tenant_id, lease_id) DO NOTHING;
+
+    SELECT actual_micro_usd, status
+    INTO persisted_outbox_actual, persisted_outbox_status
+    FROM kairem.settlement_outbox
+    WHERE tenant_id = tenant_a AND lease_id = 'lease-outbox-1';
+    IF (SELECT count(*) FROM kairem.settlement_outbox) <> 1
+        OR persisted_outbox_actual <> 1500
+        OR persisted_outbox_status <> 'pending'
+    THEN
+        RAISE EXCEPTION 'settlement_outbox ON CONFLICT DO NOTHING did not preserve original row';
+    END IF;
+
+    -- Non-negative CHECK and status CHECK constraints enforced.
+    BEGIN
+        INSERT INTO kairem.settlement_outbox (
+            tenant_id, lease_id, provider_id, key_id, occurred_at_ms,
+            reserved_micro_usd, actual_micro_usd, budget_cap_micro_usd,
+            estimated_tokens, actual_tokens, outcome_code, failure_threshold, cooldown_ms
+        ) VALUES (
+            tenant_a, 'lease-neg', 'openai', 'paid-1', 1700000000000,
+            2000, -1, 5000, 1500, 1250, 0, 3, 10000
+        );
+        RAISE EXCEPTION 'negative settlement_outbox actual_micro_usd succeeded';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        INSERT INTO kairem.settlement_outbox (
+            tenant_id, lease_id, provider_id, key_id, occurred_at_ms,
+            reserved_micro_usd, actual_micro_usd, budget_cap_micro_usd,
+            estimated_tokens, actual_tokens, outcome_code, failure_threshold, cooldown_ms, status
+        ) VALUES (
+            tenant_a, 'lease-bad-status', 'openai', 'paid-1', 1700000000000,
+            2000, 1500, 5000, 1500, 1250, 0, 3, 10000, 'invalid'
+        );
+        RAISE EXCEPTION 'invalid settlement_outbox status succeeded';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+
+    -- Cross-tenant INSERT blocked by RLS WITH CHECK.
+    BEGIN
+        INSERT INTO kairem.settlement_outbox (
+            tenant_id, lease_id, provider_id, key_id, occurred_at_ms,
+            reserved_micro_usd, actual_micro_usd, budget_cap_micro_usd,
+            estimated_tokens, actual_tokens, outcome_code, failure_threshold, cooldown_ms
+        ) VALUES (
+            tenant_b, 'lease-outbox-b', 'openai', 'paid-1', 1700000000000,
+            2000, 1500, 5000, 1500, 1250, 0, 3, 10000
+        );
+        RAISE EXCEPTION 'cross-tenant settlement_outbox insert succeeded';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+
+    -- DELETE strictly denied for kairem_runtime.
+    BEGIN
+        DELETE FROM kairem.settlement_outbox WHERE lease_id = 'lease-outbox-1';
+        RAISE EXCEPTION 'settlement_outbox DELETE succeeded';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+
+    -- Tenant B cannot see or update Tenant A's outbox row, and can insert its own same lease_id.
+    PERFORM set_config('kairem.tenant_id', tenant_b::text, true);
+    IF EXISTS (SELECT FROM kairem.settlement_outbox) THEN
+        RAISE EXCEPTION 'cross-tenant settlement_outbox visibility';
+    END IF;
+    UPDATE kairem.settlement_outbox
+    SET status = 'reconciled', reconciled_at = now()
+    WHERE tenant_id = tenant_a AND lease_id = 'lease-outbox-1';
+    IF FOUND THEN
+        RAISE EXCEPTION 'cross-tenant settlement_outbox UPDATE succeeded';
+    END IF;
+    INSERT INTO kairem.settlement_outbox (
+        tenant_id, lease_id, provider_id, key_id, occurred_at_ms,
+        reserved_micro_usd, actual_micro_usd, budget_cap_micro_usd,
+        estimated_tokens, actual_tokens, outcome_code, failure_threshold, cooldown_ms
+    ) VALUES (
+        tenant_b, 'lease-outbox-1', 'openai', 'paid-1', 1700000000000,
+        1000, 800, 5000, 1000, 800, 0, 3, 10000
+    ) ON CONFLICT (tenant_id, lease_id) DO NOTHING;
+    IF (SELECT count(*) FROM kairem.settlement_outbox) <> 1 THEN
+        RAISE EXCEPTION 'tenant_b should see only its own settlement_outbox row';
+    END IF;
+
+    -- Tenant A cannot mutate immutable billing columns (column-scoped UPDATE grant),
+    -- while transitioning status/reconciled_at succeeds.
+    PERFORM set_config('kairem.tenant_id', tenant_a::text, true);
+    BEGIN
+        UPDATE kairem.settlement_outbox
+        SET actual_micro_usd = 0
+        WHERE tenant_id = tenant_a AND lease_id = 'lease-outbox-1';
+        RAISE EXCEPTION 'settlement_outbox immutable column UPDATE succeeded';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    UPDATE kairem.settlement_outbox
+    SET status = 'reconciled', reconciled_at = now()
+    WHERE tenant_id = tenant_a AND lease_id = 'lease-outbox-1';
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'expected tenant_a settlement_outbox reconcile UPDATE to succeed';
+    END IF;
+    SELECT status INTO persisted_outbox_status
+    FROM kairem.settlement_outbox
+    WHERE tenant_id = tenant_a AND lease_id = 'lease-outbox-1';
+    IF persisted_outbox_status <> 'reconciled' THEN
+        RAISE EXCEPTION 'settlement_outbox status did not transition to reconciled';
     END IF;
 
     UPDATE kairem.gateway_keys

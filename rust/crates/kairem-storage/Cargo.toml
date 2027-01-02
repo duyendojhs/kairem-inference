@@ -10,6 +10,7 @@ publish = false
 kairem-security = { path = "../kairem-security" }
 redis = { version = "1.8.6", default-features = false, features = ["tokio-comp"] }
 tokio = { version = "1", features = ["time"] }
+zeroize = "1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "net", "rt"] }

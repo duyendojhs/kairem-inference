@@ -70,9 +70,23 @@ if outcome_code ~= 0 and outcome_code ~= 1 and outcome_code ~= 2 then
   return redis.error_reply("ERR_INVALID_OUTCOME")
 end
 
--- 0. Idempotency claim: if this lease_id was already settled or released, return immediately.
-local claimed = redis.call("SET", KEYS[6], "1", "NX", "EX", 3600)
-if not claimed then
+-- 0. Idempotency check: if this lease_id was already settled or released, return preserved summary.
+local existing = redis.call("GET", KEYS[6])
+if existing then
+  local s_ref, s_brk, s_dis, s_cap, s_spent = string.match(
+    existing,
+    "^S:(%d+):([01]):([01]):([01]):(%d+)$"
+  )
+  if s_ref then
+    return {
+      tonumber(s_ref),
+      tonumber(s_brk),
+      tonumber(s_dis),
+      1,
+      tonumber(s_cap),
+      tonumber(s_spent),
+    }
+  end
   local current_spent = tonumber(redis.call("HGET", KEYS[1], "spent_micro_usd")) or 0
   return {0, 0, 0, 1, 0, current_spent}
 end
@@ -167,5 +181,21 @@ elseif outcome_code == 2 then
   redis.call("HSET", KEYS[2], "disabled", 1, "half_open_inflight", 0)
   key_disabled_alert = 1
 end
+
+-- Persist idempotent settlement summary so replays preserve refund & operator alert flags.
+redis.call(
+  "SET",
+  KEYS[6],
+  string.format(
+    "S:%.0f:%d:%d:%d:%.0f",
+    refunded,
+    breaker_opened,
+    key_disabled_alert,
+    budget_cap_exceeded,
+    new_spent
+  ),
+  "EX",
+  3600
+)
 
 return {refunded, breaker_opened, key_disabled_alert, 0, budget_cap_exceeded, new_spent}

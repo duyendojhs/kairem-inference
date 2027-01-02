@@ -6,4 +6,5 @@ pub mod audit;
 pub mod byok;
 pub mod ledger;
 pub mod lua;
+pub mod outbox;
 pub mod redis;
