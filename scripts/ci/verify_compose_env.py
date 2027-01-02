@@ -38,9 +38,10 @@ STRICT_REQUIRED_VARS = frozenset(
     }
 )
 HARDENED_PROD_SERVICES = ("kairem-gateway", "kairem-web")
+CONTAINER_TMP_MOUNT = "/tmp"  # nosec B108
 REQUIRED_TMPFS = {
-    "kairem-gateway": ("/tmp",),
-    "kairem-web": ("/tmp", "/app/.next/cache"),
+    "kairem-gateway": (CONTAINER_TMP_MOUNT,),
+    "kairem-web": (CONTAINER_TMP_MOUNT, "/app/.next/cache"),
 }
 NO_PORTS_PROD_SERVICES = frozenset({"postgres", "redis", *HARDENED_PROD_SERVICES})
 ROOT_USER_RE = re.compile(r"^(?:0|root)(?::|$)|:(?:0|root)$", re.IGNORECASE)
