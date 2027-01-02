@@ -7,6 +7,7 @@ pub mod dispatch;
 mod framing;
 pub mod pipeline;
 pub mod routing;
+pub mod server;
 pub mod transport;
 pub mod tunnel;
 
