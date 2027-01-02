@@ -1823,3 +1823,141 @@ fn gateway_binary_cli_check_config_and_redaction() {
     assert!(stderr.contains("REDIS_URL"));
     assert!(!stderr.contains("changeme-secret"));
 }
+
+#[tokio::test]
+async fn gateway_runtime_inherits_router_outbox_for_readiness_and_background_reconciliation() {
+    let store = InMemoryQuotaStore::new();
+    let outbox = Arc::new(InMemorySettlementOutbox::new());
+    let virtual_clock = Arc::new(AtomicU64::new(BASE_NOW_MS));
+
+    let mut reg = ModelRegistry::new();
+    reg.register(make_endpoint(
+        "openai",
+        "paid-1",
+        "gpt-4o",
+        Dialect::OpenAi,
+        CostTier::Tier2Paid,
+    ))
+    .unwrap();
+
+    // Wire outbox ONLY on Router (do NOT call GatewayRuntime::with_outbox):
+    // GatewayRuntime must use Router::outbox() as the single source of truth!
+    let router = GatewayRouter::new(
+        Router::with_virtual_clock(
+            RouterHandle::new(RoutingSnapshot::new(
+                make_policy("gpt-4o", SpendMode::PaidOnly, Some(50_000)),
+                reg,
+            )),
+            store.clone(),
+        )
+        .with_settlement_outbox(Arc::clone(&outbox)),
+        PrefixAffinityKey::new([0x45; 32]),
+    );
+
+    struct ChaosBothOutageOnSettleUpstream {
+        store: InMemoryQuotaStore,
+        outbox: Arc<InMemorySettlementOutbox>,
+        prompt_tokens: u64,
+        output_tokens: u64,
+    }
+
+    impl UpstreamClient for ChaosBothOutageOnSettleUpstream {
+        async fn invoke(
+            &self,
+            _req: UpstreamRequest,
+            _abort: AbortSignal,
+        ) -> Result<UpstreamResponse, u16> {
+            // Paid upstream call succeeds, then BOTH Redis and outbox go down before settlement!
+            self.store.set_unavailable(true);
+            self.outbox.set_unavailable(true);
+            let body = br#"{"id":"chatcmpl-paid","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"paid-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":250,"total_tokens":1250}}"#.to_vec();
+            Ok(UpstreamResponse {
+                status: 200,
+                body: UpstreamBody::Unary {
+                    body,
+                    actual_prompt_tokens: self.prompt_tokens,
+                    actual_output_tokens: self.output_tokens,
+                },
+            })
+        }
+    }
+
+    let clock_ref = Arc::clone(&virtual_clock);
+    let runtime = Arc::new(
+        GatewayRuntime::new(
+            test_server_config(),
+            router,
+            build_auth(),
+            Arc::new(ChaosBothOutageOnSettleUpstream {
+                store: store.clone(),
+                outbox: Arc::clone(&outbox),
+                prompt_tokens: 1_000,
+                output_tokens: 250,
+            }),
+        )
+        .with_clock(Arc::new(move || clock_ref.load(Ordering::SeqCst))),
+    );
+    assert!(runtime.outbox().is_some());
+
+    let server = GatewayHttpServer::bind(Arc::clone(&runtime))
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(server.serve(shutdown_rx));
+
+    // Initially healthy -> GET /readyz returns 200.
+    let ready_init = send_http(addr, b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(ready_init.status, 200);
+
+    // Paid request hits both Redis outage and outbox outage during settlement -> 503 + spill buffer + degraded!
+    let bearer = format!("Bearer {API_KEY}");
+    let resp = send_http(
+        addr,
+        &post_request(
+            "/v1/chat/completions",
+            Some(("Authorization", &bearer)),
+            br#"{"model":"gpt-4o","max_tokens":500,"messages":[{"role":"user","content":"bill me"}]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, 503);
+    assert!(runtime.router().router().is_outbox_degraded());
+    assert_eq!(runtime.router().router().outbox_spill_len(), 1);
+
+    // Even after Redis recovers, GET /readyz MUST stay 503 while router's outbox is unavailable!
+    store.set_unavailable(false);
+    let ready_outbox_down =
+        send_http(addr, b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(ready_outbox_down.status, 503);
+
+    // Recover outbox: background reconciler drains spill, reconciles 1_500 spent,
+    // and clears outbox_degraded automatically!
+    outbox.set_unavailable(false);
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if !runtime.router().router().is_outbox_degraded()
+                && runtime.router().router().outbox_spill_len() == 0
+                && outbox.pending_count(tenant_ns()) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("background reconciler must drain spill queue and clear degraded latch");
+
+    let ready_up = send_http(addr, b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(ready_up.status, 200);
+    let snap = store.budget_snapshot(tenant_ns()).await.unwrap();
+    assert_eq!(snap.spent_micro_usd, 1_500);
+    assert_eq!(snap.reserved_micro_usd, 0);
+
+    let _ = shutdown_tx.send(true);
+    timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("server exit")
+        .expect("join")
+        .expect("serve ok");
+}

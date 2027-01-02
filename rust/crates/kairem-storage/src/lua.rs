@@ -609,6 +609,9 @@ fn map_redis_error(err: &redis::RedisError) -> QuotaStoreError {
         if code == "ERR_DUPLICATE_LEASE" {
             return QuotaStoreError::DuplicateLease;
         }
+        if code == "ERR_CORRUPT_KEY_TYPE" || code == "ERR_SPENT_OVERFLOW" {
+            return QuotaStoreError::ProtocolError;
+        }
     }
     if let Some(detail) = err.detail() {
         if detail.contains("ERR_CROSS_TENANT_KEY") {
@@ -616,6 +619,9 @@ fn map_redis_error(err: &redis::RedisError) -> QuotaStoreError {
         }
         if detail.contains("ERR_DUPLICATE_LEASE") {
             return QuotaStoreError::DuplicateLease;
+        }
+        if detail.contains("ERR_CORRUPT_KEY_TYPE") || detail.contains("ERR_SPENT_OVERFLOW") {
+            return QuotaStoreError::ProtocolError;
         }
     }
     QuotaStoreError::StoreUnavailable
@@ -1510,6 +1516,15 @@ impl QuotaStore for InMemoryQuotaStore {
                     }
                 }
             });
+        }
+
+        // Pre-validate cumulative spent bound before ANY mutation (parity with record_outcome.lua ERR_SPENT_OVERFLOW).
+        let current_spent = guard
+            .budgets
+            .get(&req.tenant)
+            .map_or(0, |b| b.spent_micro_usd);
+        if MAX_LUA_SAFE_INT.saturating_sub(current_spent) < req.actual_micro_usd {
+            return Err(QuotaStoreError::ProtocolError);
         }
 
         // 1. Reconcile exact per-lease micro-USD reservation atomically.
@@ -2911,6 +2926,28 @@ mod tests {
         drop(dup_store);
         assert_eq!(dup_server.finish(), 1);
 
+        // 6b. ERR_CORRUPT_KEY_TYPE & ERR_SPENT_OVERFLOW replies (both code and detail) -> ProtocolError.
+        for reply in [
+            &b"-ERR_CORRUPT_KEY_TYPE\r\n"[..],
+            &b"-ERR ERR_CORRUPT_KEY_TYPE\r\n"[..],
+            &b"-ERR_SPENT_OVERFLOW\r\n"[..],
+            &b"-ERR ERR_SPENT_OVERFLOW\r\n"[..],
+        ] {
+            let corrupt_server = MockRedisServer::spawn(1, move |_| reply);
+            let corrupt_store = RedisQuotaStore::new(
+                client_for_tcp("127.0.0.1", corrupt_server.port(), None).unwrap(),
+                Duration::from_secs(1),
+            );
+            assert_eq!(
+                corrupt_store
+                    .record_outcome(&base_outcome(20, UpstreamOutcomeKind::Success))
+                    .await,
+                Err(QuotaStoreError::ProtocolError)
+            );
+            drop(corrupt_store);
+            assert_eq!(corrupt_server.finish(), 1);
+        }
+
         // 7. Valid EVALSHA (including NOSCRIPT -> EVAL reload), release_lease & HMGET replies parse cleanly.
         let ok_server = MockRedisServer::spawn(4, |args| {
             let cmd = args.first().map_or("", String::as_str);
@@ -4030,6 +4067,103 @@ mod tests {
             store.budget_snapshot(t).await,
             Ok(BudgetSnapshot {
                 spent_micro_usd: 100,
+                reserved_micro_usd: 0,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn in_memory_record_outcome_rejects_spent_overflow_before_mutating_reservation() {
+        let store = InMemoryQuotaStore::new();
+        let t_ov = tenant(99);
+        let ov_base = LeaseRequest {
+            tenant: t_ov,
+            provider_id: "openai".to_owned(),
+            key_id: "paid-ov".to_owned(),
+            lease_id: "ov-seed".to_owned(),
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+            now_ms: 1_700_000_000_000,
+            rpm_limit: Some(100),
+            tpm_limit: None,
+            rpd_limit: None,
+            estimated_tokens: 10,
+            preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
+            half_open_probes: 1,
+            is_paid: true,
+            budget_cap_micro_usd: Some(MAX_LUA_SAFE_INT),
+            reserve_micro_usd: 500,
+        };
+        assert_eq!(
+            store.lease_and_reserve(&ov_base).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 500
+            })
+        );
+        let seed_out = OutcomeRequest {
+            tenant: t_ov,
+            provider_id: "openai".to_owned(),
+            key_id: "paid-ov".to_owned(),
+            lease_id: "ov-seed".to_owned(),
+            now_ms: 1_700_000_000_000,
+            reserved_micro_usd: 500,
+            actual_micro_usd: MAX_LUA_SAFE_INT - 500,
+            budget_cap_micro_usd: Some(MAX_LUA_SAFE_INT),
+            estimated_tokens: 10,
+            actual_tokens: 10,
+            outcome: UpstreamOutcomeKind::Success,
+            failure_threshold: 3,
+            cooldown_ms: 10_000,
+        };
+        assert!(store.record_outcome(&seed_out).await.is_ok());
+
+        let mut ov_next = ov_base.clone();
+        ov_next.lease_id = "ov-trigger".to_owned();
+        assert_eq!(
+            store.lease_and_reserve(&ov_next).await,
+            Ok(LeaseOutcome::Leased {
+                reserved_micro_usd: 500
+            })
+        );
+
+        // Actual cost 501 pushes spent to MAX_LUA_SAFE_INT + 1 -> ProtocolError BEFORE any mutation.
+        let ov_fail = OutcomeRequest {
+            lease_id: "ov-trigger".to_owned(),
+            actual_micro_usd: 501,
+            ..seed_out.clone()
+        };
+        assert_eq!(
+            store.record_outcome(&ov_fail).await,
+            Err(QuotaStoreError::ProtocolError)
+        );
+        assert_eq!(
+            store.budget_snapshot(t_ov).await,
+            Ok(BudgetSnapshot {
+                spent_micro_usd: MAX_LUA_SAFE_INT - 500,
+                reserved_micro_usd: 500,
+            })
+        );
+
+        // Exact boundary (500 -> MAX_LUA_SAFE_INT) still settles cleanly on the intact lease!
+        let ov_exact = OutcomeRequest {
+            lease_id: "ov-trigger".to_owned(),
+            actual_micro_usd: 500,
+            ..seed_out
+        };
+        assert_eq!(
+            store.record_outcome(&ov_exact).await,
+            Ok(OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: false,
+                already_settled: false,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: MAX_LUA_SAFE_INT,
+            })
+        );
+        assert_eq!(
+            store.budget_snapshot(t_ov).await,
+            Ok(BudgetSnapshot {
+                spent_micro_usd: MAX_LUA_SAFE_INT,
                 reserved_micro_usd: 0,
             })
         );

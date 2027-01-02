@@ -91,6 +91,9 @@ BEGIN
     IF has_function_privilege('public', 'kairem.authenticate_gateway_key(bytea)', 'EXECUTE') THEN
         RAISE EXCEPTION 'PUBLIC must not have EXECUTE on authenticate_gateway_key';
     END IF;
+    IF has_function_privilege('public', 'kairem.list_pending_outbox_tenants(integer)', 'EXECUTE') THEN
+        RAISE EXCEPTION 'PUBLIC must not have EXECUTE on list_pending_outbox_tenants';
+    END IF;
     IF EXISTS (SELECT FROM kairem.tenants)
         OR EXISTS (SELECT FROM kairem.gateway_keys)
         OR EXISTS (SELECT FROM kairem.usage_ledger)
@@ -478,6 +481,19 @@ BEGIN
         RAISE EXCEPTION 'tenant_b should see only its own settlement_outbox row';
     END IF;
 
+    -- Restart-safe SECURITY DEFINER tenant discovery returns only pending tenant_ids
+    -- even with kairem.tenant_id unset, without exposing cross-tenant billing rows.
+    PERFORM set_config('kairem.tenant_id', '', true);
+    IF EXISTS (SELECT FROM kairem.settlement_outbox) THEN
+        RAISE EXCEPTION 'settlement_outbox readable without verified tenant context';
+    END IF;
+    IF (
+        SELECT array_agg(t.tenant_id ORDER BY t.tenant_id)
+        FROM kairem.list_pending_outbox_tenants(10) AS t
+    ) IS DISTINCT FROM ARRAY[tenant_a, tenant_b] THEN
+        RAISE EXCEPTION 'list_pending_outbox_tenants did not return expected pending tenants';
+    END IF;
+
     -- Tenant A cannot mutate immutable billing columns (column-scoped UPDATE grant),
     -- while transitioning status/reconciled_at succeeds.
     PERFORM set_config('kairem.tenant_id', tenant_a::text, true);
@@ -499,6 +515,12 @@ BEGIN
     WHERE tenant_id = tenant_a AND lease_id = 'lease-outbox-1';
     IF persisted_outbox_status <> 'reconciled' THEN
         RAISE EXCEPTION 'settlement_outbox status did not transition to reconciled';
+    END IF;
+    IF (
+        SELECT array_agg(t.tenant_id ORDER BY t.tenant_id)
+        FROM kairem.list_pending_outbox_tenants(10) AS t
+    ) IS DISTINCT FROM ARRAY[tenant_b] THEN
+        RAISE EXCEPTION 'list_pending_outbox_tenants still included reconciled tenant_a';
     END IF;
 
     UPDATE kairem.gateway_keys

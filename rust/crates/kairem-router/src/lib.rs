@@ -1673,7 +1673,7 @@ mod tests {
             assert_eq!(locked.spent_micro_usd, 0);
 
             // Durable outbox holds conservative pending settlement with actual == reserved (2_000).
-            let pending = outbox.list_pending(tenant_ns(TENANT_A)).unwrap();
+            let pending = outbox.list_pending(tenant_ns(TENANT_A), 16).await.unwrap();
             assert_eq!(pending.len(), 1);
             assert_eq!(pending[0].reserved_micro_usd, 2_000);
             assert_eq!(pending[0].actual_micro_usd, 2_000);
@@ -1748,7 +1748,7 @@ mod tests {
             assert_eq!(locked.reserved_micro_usd, 2_000);
             assert_eq!(locked.spent_micro_usd, 0);
 
-            let pending = outbox.list_pending(tenant_ns(TENANT_A)).unwrap();
+            let pending = outbox.list_pending(tenant_ns(TENANT_A), 16).await.unwrap();
             assert_eq!(pending.len(), 1);
             assert_eq!(pending[0].actual_micro_usd, 2_000);
             assert_eq!(
@@ -2838,6 +2838,447 @@ mod tests {
                 ordered_with_fp.iter().map(|ep| ep.tenant_owner).collect();
             assert_eq!(owners_with_fp, vec![None, Some(TENANT_A)]);
         }
+    }
+
+    #[tokio::test]
+    async fn unavailable_outbox_emits_alert_fails_closed_for_paid_and_preserves_free_tier() {
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint(
+            "groq",
+            "free-1",
+            CostTier::Tier1Free,
+            None,
+            100,
+        ))
+        .unwrap();
+        reg.register(make_endpoint(
+            "openai",
+            "paid-1",
+            CostTier::Tier2Paid,
+            None,
+            100,
+        ))
+        .unwrap();
+
+        let policy_paid =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(10_000))])
+                .unwrap();
+        let policy_mixed =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::FreeThenPaid, Some(10_000))])
+                .unwrap();
+        let handle = RouterHandle::new(RoutingSnapshot::new(policy_paid.clone(), reg.clone()));
+        let store = InMemoryQuotaStore::new();
+        let outbox = InMemorySettlementOutbox::new();
+        let router = Router::with_virtual_clock(handle.clone(), store.clone())
+            .with_settlement_outbox(outbox.clone());
+
+        assert!(!router.is_outbox_degraded());
+        assert_eq!(router.check_outbox_health().await, Ok(()));
+
+        // 1. Outbox is unavailable when Redis fails during paid settlement:
+        //    MUST NOT swallow enqueue error — emits OutboxUnavailable, returns
+        //    RouteError::SettlementOutboxUnavailable, and trips outbox_degraded!
+        outbox.set_unavailable(true);
+        let store_for_cb = store.clone();
+        let err = router
+            .dispatch(&make_req(TENANT_A), |target| {
+                assert_eq!(target.endpoint.cost_tier, CostTier::Tier2Paid);
+                store_for_cb.set_unavailable(true);
+                async {
+                    UpstreamOutcome::Success {
+                        value: "paid-response",
+                        actual_prompt_tokens: 1_000,
+                        actual_output_tokens: 250,
+                    }
+                }
+            })
+            .await
+            .expect_err("unavailable outbox during failed settlement must fail closed");
+
+        match err {
+            RouteError::SettlementOutboxUnavailable { ref alerts } => {
+                assert_eq!(alerts.len(), 1);
+                assert!(matches!(
+                    &alerts[0],
+                    OperatorAlert::OutboxUnavailable {
+                        tenant,
+                        provider_id,
+                        key_id,
+                        actual_micro_usd: 1_500,
+                        ..
+                    } if *tenant == tenant_ns(TENANT_A)
+                        && provider_id == "openai"
+                        && key_id == "paid-1"
+                ));
+                assert!(alerts[0].to_string().contains("outbox unavailable"));
+            }
+            other => panic!("expected SettlementOutboxUnavailable, got {other:?}"),
+        }
+        assert!(err.to_string().contains("outbox unavailable"));
+        assert!(router.is_outbox_degraded());
+        assert!(format!("{router:?}").contains("outbox_degraded: true"));
+
+        // 2. Even after Redis recovers, subsequent Tier2Paid requests MUST fail closed
+        //    immediately without leasing while outbox_degraded is true!
+        store.set_unavailable(false);
+        let blocked_paid = router
+            .dispatch::<(), _, _>(&make_req(TENANT_A), |_| async {
+                panic!("Tier2Paid must never be leased while outbox_degraded is true");
+            })
+            .await
+            .expect_err("paid routing must fail closed while outbox is degraded");
+        assert_eq!(
+            blocked_paid,
+            RouteError::SettlementOutboxUnavailable { alerts: Vec::new() }
+        );
+
+        // 3. Tier1Free requests remain completely unaffected while outbox is degraded!
+        handle.swap(RoutingSnapshot::new(policy_mixed, reg.clone()));
+        let free_ok = router
+            .dispatch(&make_req(TENANT_A), |target| {
+                assert_eq!(target.endpoint.cost_tier, CostTier::Tier1Free);
+                async {
+                    UpstreamOutcome::Success {
+                        value: "free-still-works",
+                        actual_prompt_tokens: 100,
+                        actual_output_tokens: 50,
+                    }
+                }
+            })
+            .await
+            .expect("Tier1Free must stay unaffected when outbox is degraded");
+        assert_eq!(free_ok.cost_tier, CostTier::Tier1Free);
+        assert_eq!(free_ok.value, "free-still-works");
+
+        // 4. Health check & reconcile fail while outbox is still unavailable (keeping latch tripped).
+        assert!(router.check_outbox_health().await.is_err());
+        assert!(router.reconcile_outbox(BASE_NOW_MS + 1_000).await.is_err());
+        assert!(router.is_outbox_degraded());
+
+        // 5. Once outbox recovers, check_outbox_health / reconcile_outbox clears outbox_degraded
+        //    and Tier2Paid resumes!
+        outbox.set_unavailable(false);
+        assert_eq!(router.check_outbox_health().await, Ok(()));
+        assert!(!router.is_outbox_degraded());
+
+        handle.swap(RoutingSnapshot::new(policy_paid, reg));
+        let paid_ok = router
+            .dispatch(&make_req(TENANT_A), |target| {
+                assert_eq!(target.endpoint.cost_tier, CostTier::Tier2Paid);
+                async {
+                    UpstreamOutcome::Success {
+                        value: "paid-recovered",
+                        actual_prompt_tokens: 1_000,
+                        actual_output_tokens: 250,
+                    }
+                }
+            })
+            .await
+            .expect("Tier2Paid resumes after outbox recovery");
+        assert_eq!(paid_ok.value, "paid-recovered");
+
+        // 6. Post-dispatch paid PricingOverflow (both Success and post-first-byte Failed) also
+        //    propagates OutboxUnavailable, buffers in spill queue, and trips outbox_degraded!
+        for (idx, is_success) in [true, false].into_iter().enumerate() {
+            router.clear_outbox_degraded();
+            outbox.set_unavailable(true);
+            let mut ov_req = make_req(TENANT_A);
+            ov_req.now_ms = BASE_NOW_MS + ((idx as u64) + 1) * 120_000;
+            let ov_err = router
+                .dispatch(&ov_req, |_| async move {
+                    if is_success {
+                        UpstreamOutcome::Success {
+                            value: "overflow",
+                            actual_prompt_tokens: u64::MAX,
+                            actual_output_tokens: u64::MAX,
+                        }
+                    } else {
+                        UpstreamOutcome::Failed {
+                            status: 502,
+                            first_byte_emitted: true,
+                            actual_prompt_tokens: u64::MAX,
+                            actual_output_tokens: u64::MAX,
+                        }
+                    }
+                })
+                .await
+                .expect_err("post-dispatch overflow with unavailable outbox must fail closed");
+            assert!(matches!(
+                ov_err,
+                RouteError::SettlementOutboxUnavailable { ref alerts }
+                    if matches!(alerts.first(), Some(OperatorAlert::OutboxUnavailable { actual_micro_usd: 2_000, .. }))
+            ));
+            assert!(router.is_outbox_degraded());
+            assert_eq!(router.outbox_spill_len(), 1);
+            outbox.set_unavailable(false);
+            let report = router
+                .reconcile_outbox(ov_req.now_ms + 2_000)
+                .await
+                .expect("reconcile clears degraded latch");
+            assert!(report.reconciled >= 1);
+            assert_eq!(report.failed, 0);
+            assert_eq!(router.outbox_spill_len(), 0);
+            assert!(!router.is_outbox_degraded());
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_spill_queue_and_reconcile_failed_guard_protect_paid_spend() {
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint(
+            "openai",
+            "paid-1",
+            CostTier::Tier2Paid,
+            None,
+            100,
+        ))
+        .unwrap();
+        let policy =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(10_000))])
+                .unwrap();
+        let store = InMemoryQuotaStore::new();
+        let outbox = InMemorySettlementOutbox::new();
+        let router = Router::with_virtual_clock(
+            RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+            store.clone(),
+        )
+        .with_settlement_outbox(outbox.clone());
+
+        // 1. Paid dispatch succeeds upstream, then BOTH Redis and outbox are unavailable:
+        //    failed record MUST be buffered in outbox_spill and trip degraded state!
+        outbox.set_unavailable(true);
+        let store_for_cb = store.clone();
+        let err = router
+            .dispatch(&make_req(TENANT_A), |_| {
+                store_for_cb.set_unavailable(true);
+                async {
+                    UpstreamOutcome::Success {
+                        value: "paid-spilled",
+                        actual_prompt_tokens: 1_000,
+                        actual_output_tokens: 250,
+                    }
+                }
+            })
+            .await
+            .expect_err("must fail closed with SettlementOutboxUnavailable");
+        assert!(matches!(
+            err,
+            RouteError::SettlementOutboxUnavailable { .. }
+        ));
+        assert!(router.is_outbox_degraded());
+        assert_eq!(router.outbox_spill_len(), 1);
+        assert_eq!(outbox.pending_count(tenant_ns(TENANT_A)), 0);
+
+        // 2. While outbox is still down, reconcile_outbox fails and preserves spill record intact!
+        assert!(router.reconcile_outbox(BASE_NOW_MS + 500).await.is_err());
+        assert_eq!(router.outbox_spill_len(), 1);
+        assert!(router.is_outbox_degraded());
+
+        // 3. Outbox recovers while Redis is STILL unavailable:
+        //    reconcile_outbox flushes spill into durable outbox, attempts reconciliation against
+        //    Redis (report.failed == 1), and MUST KEEP outbox_degraded == true because report.failed > 0!
+        outbox.set_unavailable(false);
+        let partial = router
+            .reconcile_outbox(BASE_NOW_MS + 1_000)
+            .await
+            .expect("outbox recovered so reconcile runs");
+        assert_eq!(partial.attempted, 1);
+        assert_eq!(partial.reconciled, 0);
+        assert_eq!(partial.failed, 1);
+        assert_eq!(router.outbox_spill_len(), 0);
+        assert_eq!(outbox.pending_count(tenant_ns(TENANT_A)), 1);
+        assert!(
+            router.is_outbox_degraded(),
+            "report.failed > 0 MUST keep outbox_degraded true"
+        );
+
+        // Tier2Paid remains blocked while degraded!
+        let still_blocked = router
+            .dispatch::<(), _, _>(&make_req(TENANT_A), |_| async {
+                panic!("Tier2Paid must remain blocked when report.failed > 0 kept degraded latch");
+            })
+            .await
+            .expect_err("still blocked");
+        assert_eq!(
+            still_blocked,
+            RouteError::SettlementOutboxUnavailable { alerts: Vec::new() }
+        );
+
+        // 4. Redis recovers -> reconcile_outbox reconciles the spilled record cleanly, clears
+        //    degraded latch via epoch CAS, records exact 1_500 spent, and unlocks Tier2Paid!
+        store.set_unavailable(false);
+        let ok_report = router
+            .reconcile_outbox(BASE_NOW_MS + 2_000)
+            .await
+            .expect("reconcile succeeds once both stores are healthy");
+        assert_eq!(ok_report.attempted, 1);
+        assert_eq!(ok_report.reconciled, 1);
+        assert_eq!(ok_report.failed, 0);
+        assert!(!router.is_outbox_degraded());
+        assert_eq!(outbox.pending_count(tenant_ns(TENANT_A)), 0);
+
+        let snap = store.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+        assert_eq!(snap.spent_micro_usd, 1_500);
+        assert_eq!(snap.reserved_micro_usd, 0);
+
+        // Subsequent Tier2Paid succeeds now that spill is flushed & reconciled!
+        let paid_ok = router
+            .dispatch(&make_req(TENANT_A), |_| async {
+                UpstreamOutcome::Success {
+                    value: "paid-unlocked",
+                    actual_prompt_tokens: 1_000,
+                    actual_output_tokens: 250,
+                }
+            })
+            .await
+            .expect("Tier2Paid resumes after full recovery");
+        assert_eq!(paid_ok.value, "paid-unlocked");
+    }
+
+    #[tokio::test]
+    async fn concurrent_outbox_failure_epoch_prevents_stale_recovery_from_clearing_degraded() {
+        use kairem_storage::outbox::{BoxFuture, PendingSettlementRecord, SettlementOutboxError};
+
+        struct RacingOutbox {
+            inner: InMemorySettlementOutbox,
+            pause_health: Arc<std::sync::atomic::AtomicBool>,
+            health_entered: Arc<tokio::sync::Notify>,
+            health_release: Arc<tokio::sync::Notify>,
+        }
+
+        impl SettlementOutbox for RacingOutbox {
+            fn enqueue_pending<'a>(
+                &'a self,
+                record: PendingSettlementRecord,
+            ) -> BoxFuture<'a, Result<bool, SettlementOutboxError>> {
+                self.inner.enqueue_pending(record)
+            }
+
+            fn list_pending<'a>(
+                &'a self,
+                tenant: TenantNamespace,
+                limit: usize,
+            ) -> BoxFuture<'a, Result<Vec<PendingSettlementRecord>, SettlementOutboxError>>
+            {
+                self.inner.list_pending(tenant, limit)
+            }
+
+            fn mark_reconciled<'a>(
+                &'a self,
+                tenant: TenantNamespace,
+                lease_id: &'a str,
+            ) -> BoxFuture<'a, Result<bool, SettlementOutboxError>> {
+                self.inner.mark_reconciled(tenant, lease_id)
+            }
+
+            fn list_tenants_with_pending<'a>(
+                &'a self,
+                limit: usize,
+            ) -> BoxFuture<'a, Result<Vec<TenantNamespace>, SettlementOutboxError>> {
+                self.inner.list_tenants_with_pending(limit)
+            }
+
+            fn health_check<'a>(&'a self) -> BoxFuture<'a, Result<(), SettlementOutboxError>> {
+                Box::pin(async move {
+                    if self.pause_health.swap(false, Ordering::AcqRel) {
+                        self.health_entered.notify_one();
+                        self.health_release.notified().await;
+                    }
+                    self.inner.health_check().await
+                })
+            }
+        }
+
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint(
+            "openai",
+            "paid-1",
+            CostTier::Tier2Paid,
+            None,
+            100,
+        ))
+        .unwrap();
+        let policy =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(20_000))])
+                .unwrap();
+        let store = InMemoryQuotaStore::new();
+        let inner_outbox = InMemorySettlementOutbox::new();
+        let pause_health = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let health_entered = Arc::new(tokio::sync::Notify::new());
+        let health_release = Arc::new(tokio::sync::Notify::new());
+
+        let racing_outbox = Arc::new(RacingOutbox {
+            inner: inner_outbox.clone(),
+            pause_health: Arc::clone(&pause_health),
+            health_entered: Arc::clone(&health_entered),
+            health_release: Arc::clone(&health_release),
+        });
+        let router = Router::with_virtual_clock(
+            RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+            store.clone(),
+        )
+        .with_settlement_outbox(Arc::clone(&racing_outbox));
+
+        // 1. Trigger initial outbox failure (epoch 1) via failed settlement.
+        inner_outbox.set_unavailable(true);
+        let store_cb = store.clone();
+        let _ = router
+            .dispatch(&make_req(TENANT_A), |_| {
+                store_cb.set_unavailable(true);
+                async {
+                    UpstreamOutcome::Success {
+                        value: "fail-1",
+                        actual_prompt_tokens: 1_000,
+                        actual_output_tokens: 250,
+                    }
+                }
+            })
+            .await
+            .expect_err("initial outbox failure");
+        assert!(router.is_outbox_degraded());
+
+        // 2. Recover stores and start reconcile_outbox (which snapshots epoch 1), pausing right
+        //    inside its final health_check() before the epoch CAS!
+        inner_outbox.set_unavailable(false);
+        store.set_unavailable(false);
+        pause_health.store(true, Ordering::Release);
+
+        let router_reconcile = router.clone();
+        let reconcile_task =
+            tokio::spawn(
+                async move { router_reconcile.reconcile_outbox(BASE_NOW_MS + 1_000).await },
+            );
+
+        health_entered.notified().await;
+
+        // 3. While the stale recovery is paused inside health_check(), a NEW concurrent outbox
+        //    failure occurs (bumping epoch 1 -> epoch 2)!
+        inner_outbox.set_unavailable(true);
+        assert!(router.check_outbox_health().await.is_err());
+
+        // Restore inner_outbox so the paused health_check returns Ok(()), attempting its stale CAS!
+        inner_outbox.set_unavailable(false);
+        health_release.notify_one();
+
+        let report = reconcile_task
+            .await
+            .expect("join reconcile task")
+            .expect("reconcile completed");
+        assert_eq!(report.reconciled, 1);
+
+        // Stale epoch-1 CAS MUST NOT have cleared epoch-2 degraded state!
+        assert!(
+            router.is_outbox_degraded(),
+            "stale recovery observing epoch 1 MUST NOT clear newer failure epoch 2"
+        );
+
+        // A fresh recovery pass observing epoch 2 clears degraded cleanly.
+        let clean = router
+            .reconcile_outbox(BASE_NOW_MS + 2_000)
+            .await
+            .expect("fresh reconcile succeeds");
+        assert_eq!(clean.failed, 0);
+        assert!(!router.is_outbox_degraded());
     }
 }
 

@@ -70,6 +70,27 @@ if outcome_code ~= 0 and outcome_code ~= 1 and outcome_code ~= 2 then
   return redis.error_reply("ERR_INVALID_OUTCOME")
 end
 
+local MAX_SAFE_INT = 9007199254740991
+
+-- Pre-validate Redis key types before ANY read/write mutation (I-17).
+local function key_type_ok(key, expected)
+  local reply = redis.call("TYPE", key)
+  local actual = type(reply) == "table" and reply.ok or reply
+  return actual == "none" or actual == expected
+end
+
+if not key_type_ok(KEYS[1], "hash")
+  or not key_type_ok(KEYS[2], "hash")
+  or not key_type_ok(KEYS[3], "string")
+  or not key_type_ok(KEYS[4], "hash")
+  or not key_type_ok(KEYS[5], "hash")
+  or not key_type_ok(KEYS[6], "string")
+  or not key_type_ok(KEYS[7], "zset")
+  or not key_type_ok(KEYS[8], "zset")
+then
+  return redis.error_reply("ERR_CORRUPT_KEY_TYPE")
+end
+
 -- 0. Idempotency check: if this lease_id was already settled or released, return preserved summary.
 local existing = redis.call("GET", KEYS[6])
 if existing then
@@ -89,6 +110,16 @@ if existing then
   end
   local current_spent = tonumber(redis.call("HGET", KEYS[1], "spent_micro_usd")) or 0
   return {0, 0, 0, 1, 0, current_spent}
+end
+
+-- Pre-validate cumulative spent bound before ANY mutation so HINCRBY cannot overflow halfway through (I-17).
+local current_spent = tonumber(redis.call("HGET", KEYS[1], "spent_micro_usd")) or 0
+if actual_micro_usd > MAX_SAFE_INT
+  or current_spent < 0
+  or current_spent > MAX_SAFE_INT
+  or (MAX_SAFE_INT - current_spent) < actual_micro_usd
+then
+  return redis.error_reply("ERR_SPENT_OVERFLOW")
 end
 
 -- 1. Reconcile exact per-lease micro-USD reservation atomically (never underflows or steals other leases).
@@ -111,7 +142,7 @@ if lease_reserved > 0 then
   end
 end
 
-local new_spent = tonumber(redis.call("HGET", KEYS[1], "spent_micro_usd")) or 0
+local new_spent = current_spent
 if actual_micro_usd > 0 then
   new_spent = tonumber(
     redis.call("HINCRBY", KEYS[1], "spent_micro_usd", string.format("%.0f", actual_micro_usd))

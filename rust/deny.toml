@@ -33,6 +33,14 @@ highlight = "all"
 skip = [
     { crate = "windows-sys@0.52.0", reason = "Pulled transitively by ring 0.17 while mio/socket2 use windows-sys 0.61" },
     { crate = "windows-link@0.2.1", reason = "Pulled transitively by windows-sys 0.61 while tokio 1.55 uses windows-link 0.101" },
+    { crate = "block-buffer@0.10.4", reason = "Pulled by aes-gcm 0.10 / tungstenite 0.25 while patched postgres-protocol >= 0.6.12 (RUSTSEC-2026-0180) uses digest 0.11 / block-buffer 0.12" },
+    { crate = "cpufeatures@0.2.17", reason = "Pulled by aes-gcm 0.10 / sha1 0.10 while patched postgres-protocol >= 0.6.12 uses cpufeatures 0.3" },
+    { crate = "crypto-common@0.1.7", reason = "Pulled by aes-gcm 0.10 / digest 0.10 while patched postgres-protocol >= 0.6.12 uses crypto-common 0.2" },
+    { crate = "digest@0.10.7", reason = "Pulled by aes-gcm 0.10 / tungstenite 0.25 while patched postgres-protocol >= 0.6.12 uses digest 0.11" },
+    { crate = "getrandom@0.2.17", reason = "Pulled by ring 0.17 / rand 0.8 while patched tokio-postgres 0.7.19 / rand 0.10 uses getrandom 0.4" },
+    { crate = "rand@0.8.8", reason = "Pulled by tungstenite 0.25 while patched tokio-postgres 0.7.19 / postgres-protocol >= 0.6.12 uses rand 0.10" },
+    { crate = "rand_core@0.6.4", reason = "Pulled by aes-gcm 0.10 / rand 0.8 while patched tokio-postgres 0.7.19 / rand 0.10 uses rand_core 0.10" },
+    { crate = "wasi@0.11.1+wasi-snapshot-preview1", reason = "WASM-only transitive from getrandom 0.2 while tokio-postgres 0.7.19 / whoami 2.1 uses wasi 0.14" },
 ]
 
 [sources]

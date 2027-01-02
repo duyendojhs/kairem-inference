@@ -3,7 +3,7 @@
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kairem_profiles::{DEFAULT_PREEMPTIVE_PCT, RetryPolicy, SpendMode};
@@ -12,7 +12,10 @@ use kairem_storage::lua::{
     LeaseOutcome, LeaseRequest, MAX_LUA_SAFE_INT, OutcomeRequest, OutcomeResult, QuotaStore,
     QuotaStoreError, ReleaseRequest, UpstreamOutcomeKind,
 };
-use kairem_storage::outbox::{PendingSettlementRecord, SettlementOutbox};
+use kairem_storage::outbox::{
+    PendingSettlementRecord, ReconcileReport, SettlementOutbox, SettlementOutboxError,
+    reconcile_pending_settlements,
+};
 use kairem_storage::redis::TenantNamespace;
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -88,6 +91,14 @@ pub enum OperatorAlert {
         lease_id: String,
         actual_micro_usd: u64,
     },
+    /// Durable settlement outbox failed to persist a pending paid settlement; paid routing tripped fail-closed (`I-17`).
+    OutboxUnavailable {
+        tenant: TenantNamespace,
+        provider_id: String,
+        key_id: String,
+        lease_id: String,
+        actual_micro_usd: u64,
+    },
 }
 
 impl fmt::Display for OperatorAlert {
@@ -121,6 +132,17 @@ impl fmt::Display for OperatorAlert {
             } => write!(
                 f,
                 "paid settlement pending reconciliation for tenant {} (provider={provider_id}, key_id={key_id}, lease_id={lease_id}, actual_micro_usd={actual_micro_usd})",
+                tenant.prefix()
+            ),
+            Self::OutboxUnavailable {
+                tenant,
+                provider_id,
+                key_id,
+                lease_id,
+                actual_micro_usd,
+            } => write!(
+                f,
+                "durable settlement outbox unavailable for tenant {} (provider={provider_id}, key_id={key_id}, lease_id={lease_id}, actual_micro_usd={actual_micro_usd})",
                 tenant.prefix()
             ),
         }
@@ -221,6 +243,9 @@ pub enum RouteError {
     SettlementFailed {
         alerts: Vec<OperatorAlert>,
     },
+    SettlementOutboxUnavailable {
+        alerts: Vec<OperatorAlert>,
+    },
     InvalidRequest,
     InvalidQuotaKey,
 }
@@ -266,6 +291,9 @@ impl fmt::Display for RouteError {
             ),
             Self::SettlementFailed { .. } => f.write_str(
                 "post-dispatch paid settlement failed; reservation kept fail-closed (I-17)",
+            ),
+            Self::SettlementOutboxUnavailable { .. } => f.write_str(
+                "durable settlement outbox unavailable; paid routing failed closed (I-17)",
             ),
             Self::InvalidRequest => f.write_str("invalid routing request parameters"),
             Self::InvalidQuotaKey => {
@@ -367,6 +395,8 @@ struct LeasedTarget<'a, S: QuotaStore + Clone + Send + Sync + 'static> {
     guard: LeaseGuard<S>,
 }
 
+const MAX_OUTBOX_SPILL_RECORDS: usize = 1_024;
+
 /// Quota-aware, fail-closed, deterministic LLM router backed by a wait-free [`RouterHandle`]
 /// and an atomic [`QuotaStore`].
 #[derive(Clone)]
@@ -374,6 +404,9 @@ pub struct Router<S: QuotaStore + Clone + Send + Sync + 'static> {
     handle: RouterHandle,
     store: S,
     outbox: Option<Arc<dyn SettlementOutbox>>,
+    outbox_failure_epoch: Arc<AtomicU64>,
+    outbox_next_epoch: Arc<AtomicU64>,
+    outbox_spill: Arc<Mutex<Vec<PendingSettlementRecord>>>,
     preemptive_pct: u8,
     max_request_timeout_ms: u64,
     use_system_clock: bool,
@@ -390,6 +423,9 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
             handle,
             store,
             outbox: None,
+            outbox_failure_epoch: Arc::new(AtomicU64::new(0)),
+            outbox_next_epoch: Arc::new(AtomicU64::new(0)),
+            outbox_spill: Arc::new(Mutex::new(Vec::new())),
             preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
             max_request_timeout_ms: DEFAULT_MAX_REQUEST_TIMEOUT_MS,
             use_system_clock: true,
@@ -405,6 +441,9 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
             handle,
             store,
             outbox: None,
+            outbox_failure_epoch: Arc::new(AtomicU64::new(0)),
+            outbox_next_epoch: Arc::new(AtomicU64::new(0)),
+            outbox_spill: Arc::new(Mutex::new(Vec::new())),
             preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
             max_request_timeout_ms: DEFAULT_MAX_REQUEST_TIMEOUT_MS,
             use_system_clock: false,
@@ -459,10 +498,177 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
         &self.store
     }
 
-    fn enqueue_pending_settlement(&self, record: PendingSettlementRecord) {
-        if let Some(ref outbox) = self.outbox {
-            let _ = outbox.enqueue_pending(record);
+    /// Returns a reference to the attached durable [`SettlementOutbox`], if configured.
+    #[must_use]
+    pub fn outbox(&self) -> Option<&Arc<dyn SettlementOutbox>> {
+        self.outbox.as_ref()
+    }
+
+    /// Returns the number of pending settlement records currently buffered in the in-memory
+    /// fail-closed spill queue awaiting durable persistence into [`SettlementOutbox`].
+    #[must_use]
+    pub fn outbox_spill_len(&self) -> usize {
+        self.outbox_spill
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Returns `true` if a prior settlement outbox persistence failure tripped paid fail-closed mode.
+    #[must_use]
+    pub fn is_outbox_degraded(&self) -> bool {
+        self.outbox_failure_epoch.load(Ordering::Acquire) != 0
+    }
+
+    /// Explicitly clears the outbox-degraded fail-closed latch (e.g. after operator recovery).
+    pub fn clear_outbox_degraded(&self) {
+        self.outbox_failure_epoch.store(0, Ordering::Release);
+    }
+
+    fn record_outbox_failure(&self) {
+        let epoch = self.outbox_next_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.outbox_failure_epoch.store(epoch, Ordering::Release);
+    }
+
+    fn push_outbox_spill(&self, record: PendingSettlementRecord) {
+        let mut spill = self.outbox_spill.lock().unwrap_or_else(|e| e.into_inner());
+        let already_present = spill.iter().any(|existing| {
+            existing.tenant == record.tenant && existing.lease_id == record.lease_id
+        });
+        if !already_present && spill.len() < MAX_OUTBOX_SPILL_RECORDS {
+            spill.push(record);
         }
+    }
+
+    fn requeue_outbox_spill(&self, records: Vec<PendingSettlementRecord>) {
+        if records.is_empty() {
+            return;
+        }
+        let mut spill = self.outbox_spill.lock().unwrap_or_else(|e| e.into_inner());
+        for record in records {
+            let already_present = spill.iter().any(|existing| {
+                existing.tenant == record.tenant && existing.lease_id == record.lease_id
+            });
+            if !already_present && spill.len() < MAX_OUTBOX_SPILL_RECORDS {
+                spill.push(record);
+            }
+        }
+    }
+
+    async fn flush_outbox_spill(
+        &self,
+        outbox: &Arc<dyn SettlementOutbox>,
+    ) -> Result<(), SettlementOutboxError> {
+        let drained = {
+            let mut spill = self.outbox_spill.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *spill)
+        };
+        let mut iter = drained.into_iter();
+        while let Some(record) = iter.next() {
+            if let Err(err) = outbox.enqueue_pending(record.clone()).await {
+                let mut remaining = Vec::with_capacity(1 + iter.len());
+                remaining.push(record);
+                remaining.extend(iter);
+                self.requeue_outbox_spill(remaining);
+                self.record_outbox_failure();
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Probes the attached [`SettlementOutbox::health_check`] after draining any spilled records
+    /// and clears `outbox_degraded` via epoch CAS only if no newer failure occurred and spill is empty.
+    pub async fn check_outbox_health(&self) -> Result<(), SettlementOutboxError> {
+        let observed_epoch = self.outbox_failure_epoch.load(Ordering::Acquire);
+        if let Some(ref outbox) = self.outbox {
+            self.flush_outbox_spill(outbox).await?;
+            match outbox.health_check().await {
+                Ok(()) => {
+                    if observed_epoch != 0 && self.outbox_spill_len() == 0 {
+                        let _ = self.outbox_failure_epoch.compare_exchange(
+                            observed_epoch,
+                            0,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    self.record_outbox_failure();
+                    Err(err)
+                }
+            }
+        } else {
+            if observed_epoch != 0 && self.outbox_spill_len() == 0 {
+                let _ = self.outbox_failure_epoch.compare_exchange(
+                    observed_epoch,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// Drains any spilled pending records into the durable [`SettlementOutbox`], reconciles pending
+    /// settlements against the [`QuotaStore`], and clears `outbox_degraded` via epoch CAS ONLY when
+    /// spill is empty, `report.failed == 0`, `outbox.health_check()` succeeds, and no concurrent
+    /// outbox failure bumped the failure epoch.
+    pub async fn reconcile_outbox(
+        &self,
+        now_ms: u64,
+    ) -> Result<ReconcileReport, SettlementOutboxError> {
+        let observed_epoch = self.outbox_failure_epoch.load(Ordering::Acquire);
+        let Some(ref outbox) = self.outbox else {
+            if observed_epoch != 0 && self.outbox_spill_len() == 0 {
+                let _ = self.outbox_failure_epoch.compare_exchange(
+                    observed_epoch,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            return Ok(ReconcileReport::default());
+        };
+        self.flush_outbox_spill(outbox).await?;
+        let report = match reconcile_pending_settlements(outbox.as_ref(), &self.store, now_ms).await
+        {
+            Ok(report) => report,
+            Err(err) => {
+                self.record_outbox_failure();
+                return Err(err);
+            }
+        };
+        if report.failed == 0
+            && self.outbox_spill_len() == 0
+            && outbox.health_check().await.is_ok()
+            && observed_epoch != 0
+        {
+            let _ = self.outbox_failure_epoch.compare_exchange(
+                observed_epoch,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        Ok(report)
+    }
+
+    async fn enqueue_pending_settlement(
+        &self,
+        record: PendingSettlementRecord,
+    ) -> Result<(), SettlementOutboxError> {
+        if let Some(ref outbox) = self.outbox
+            && let Err(err) = outbox.enqueue_pending(record.clone()).await
+        {
+            self.push_outbox_spill(record);
+            self.record_outbox_failure();
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn settle_outcome(
@@ -494,9 +700,24 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                 // Fail-closed (I-17): keep reservation locked and record durable pending settlement
                 // so budget cannot be double-spent even if the Redis lease TTL expires before recovery.
                 guard.disarm();
-                self.enqueue_pending_settlement(PendingSettlementRecord::from_outcome_request(
-                    outcome_req,
-                ));
+                if self
+                    .enqueue_pending_settlement(PendingSettlementRecord::from_outcome_request(
+                        outcome_req,
+                    ))
+                    .await
+                    .is_err()
+                {
+                    alerts.push(OperatorAlert::OutboxUnavailable {
+                        tenant: outcome_req.tenant,
+                        provider_id: outcome_req.provider_id.clone(),
+                        key_id: outcome_req.key_id.clone(),
+                        lease_id: outcome_req.lease_id.clone(),
+                        actual_micro_usd: outcome_req.actual_micro_usd,
+                    });
+                    return Err(RouteError::SettlementOutboxUnavailable {
+                        alerts: std::mem::take(alerts),
+                    });
+                }
                 alerts.push(OperatorAlert::SettlementPending {
                     tenant: outcome_req.tenant,
                     provider_id: outcome_req.provider_id.clone(),
@@ -579,11 +800,19 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
 
             let mut leased_target: Option<LeasedTarget<'_, S>> = None;
             let mut saw_budget_exceeded = false;
+            let mut saw_outbox_unavailable = false;
 
             for offset in 0..candidates.len() {
                 let idx = (start_idx + offset) % candidates.len();
                 let ep = candidates[idx];
                 let is_paid = ep.cost_tier == CostTier::Tier2Paid;
+
+                // Fail-closed paid guard (I-17): never lease a Tier2Paid endpoint while
+                // durable settlement persistence is degraded; Tier1Free remains unaffected.
+                if is_paid && self.is_outbox_degraded() {
+                    saw_outbox_unavailable = true;
+                    continue;
+                }
 
                 let reserve_micro_usd = if is_paid {
                     ep.pricing
@@ -666,6 +895,9 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                 mut guard,
             }) = leased_target
             else {
+                if saw_outbox_unavailable {
+                    return Err(RouteError::SettlementOutboxUnavailable { alerts });
+                }
                 if !alerts.is_empty()
                     && let Some(status) = last_status
                 {
@@ -732,23 +964,36 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                                 // never refund the reservation to $0 on post-dispatch pricing overflow
                                 // (including costs exceeding Lua 5.1 exact integer bounds).
                                 guard.disarm();
-                                self.enqueue_pending_settlement(PendingSettlementRecord {
-                                    tenant: req.tenant,
-                                    provider_id: ep.provider_id.clone(),
-                                    key_id: ep.key_id.clone(),
-                                    lease_id: lease_id.clone(),
-                                    occurred_at_ms: now_ms,
-                                    reserved_micro_usd,
-                                    actual_micro_usd: reserved_micro_usd,
-                                    budget_cap_micro_usd,
-                                    estimated_tokens: estimated_tokens.min(MAX_LUA_SAFE_INT),
-                                    actual_tokens: actual_prompt_tokens
-                                        .saturating_add(actual_output_tokens)
-                                        .min(MAX_LUA_SAFE_INT),
-                                    outcome: UpstreamOutcomeKind::Success,
-                                    failure_threshold: rule.breaker.failure_threshold,
-                                    cooldown_ms: rule.breaker.cooldown_ms,
-                                });
+                                if self
+                                    .enqueue_pending_settlement(PendingSettlementRecord {
+                                        tenant: req.tenant,
+                                        provider_id: ep.provider_id.clone(),
+                                        key_id: ep.key_id.clone(),
+                                        lease_id: lease_id.clone(),
+                                        occurred_at_ms: now_ms,
+                                        reserved_micro_usd,
+                                        actual_micro_usd: reserved_micro_usd,
+                                        budget_cap_micro_usd,
+                                        estimated_tokens: estimated_tokens.min(MAX_LUA_SAFE_INT),
+                                        actual_tokens: actual_prompt_tokens
+                                            .saturating_add(actual_output_tokens)
+                                            .min(MAX_LUA_SAFE_INT),
+                                        outcome: UpstreamOutcomeKind::Success,
+                                        failure_threshold: rule.breaker.failure_threshold,
+                                        cooldown_ms: rule.breaker.cooldown_ms,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    alerts.push(OperatorAlert::OutboxUnavailable {
+                                        tenant: req.tenant,
+                                        provider_id: ep.provider_id.clone(),
+                                        key_id: ep.key_id.clone(),
+                                        lease_id,
+                                        actual_micro_usd: reserved_micro_usd,
+                                    });
+                                    return Err(RouteError::SettlementOutboxUnavailable { alerts });
+                                }
                                 alerts.push(OperatorAlert::SettlementPending {
                                     tenant: req.tenant,
                                     provider_id: ep.provider_id.clone(),
@@ -830,23 +1075,39 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                                     // Fail-closed (I-17): paid bytes were already emitted upstream;
                                     // keep reservation locked and persist conservative pending settlement.
                                     guard.disarm();
-                                    self.enqueue_pending_settlement(PendingSettlementRecord {
-                                        tenant: req.tenant,
-                                        provider_id: ep.provider_id.clone(),
-                                        key_id: ep.key_id.clone(),
-                                        lease_id: lease_id.clone(),
-                                        occurred_at_ms: now_ms,
-                                        reserved_micro_usd,
-                                        actual_micro_usd: reserved_micro_usd,
-                                        budget_cap_micro_usd,
-                                        estimated_tokens: estimated_tokens.min(MAX_LUA_SAFE_INT),
-                                        actual_tokens: actual_prompt_tokens
-                                            .saturating_add(actual_output_tokens)
-                                            .min(MAX_LUA_SAFE_INT),
-                                        outcome: classify_failure_outcome(status),
-                                        failure_threshold: rule.breaker.failure_threshold,
-                                        cooldown_ms: rule.breaker.cooldown_ms,
-                                    });
+                                    if self
+                                        .enqueue_pending_settlement(PendingSettlementRecord {
+                                            tenant: req.tenant,
+                                            provider_id: ep.provider_id.clone(),
+                                            key_id: ep.key_id.clone(),
+                                            lease_id: lease_id.clone(),
+                                            occurred_at_ms: now_ms,
+                                            reserved_micro_usd,
+                                            actual_micro_usd: reserved_micro_usd,
+                                            budget_cap_micro_usd,
+                                            estimated_tokens: estimated_tokens
+                                                .min(MAX_LUA_SAFE_INT),
+                                            actual_tokens: actual_prompt_tokens
+                                                .saturating_add(actual_output_tokens)
+                                                .min(MAX_LUA_SAFE_INT),
+                                            outcome: classify_failure_outcome(status),
+                                            failure_threshold: rule.breaker.failure_threshold,
+                                            cooldown_ms: rule.breaker.cooldown_ms,
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        alerts.push(OperatorAlert::OutboxUnavailable {
+                                            tenant: req.tenant,
+                                            provider_id: ep.provider_id.clone(),
+                                            key_id: ep.key_id.clone(),
+                                            lease_id,
+                                            actual_micro_usd: reserved_micro_usd,
+                                        });
+                                        return Err(RouteError::SettlementOutboxUnavailable {
+                                            alerts,
+                                        });
+                                    }
                                     alerts.push(OperatorAlert::SettlementPending {
                                         tenant: req.tenant,
                                         provider_id: ep.provider_id.clone(),
@@ -955,6 +1216,7 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> fmt::Debug for Router<S> {
         f.debug_struct("Router")
             .field("handle", &self.handle)
             .field("has_settlement_outbox", &self.outbox.is_some())
+            .field("outbox_degraded", &self.is_outbox_degraded())
             .field("preemptive_pct", &self.preemptive_pct)
             .field("max_request_timeout_ms", &self.max_request_timeout_ms)
             .field("use_system_clock", &self.use_system_clock)

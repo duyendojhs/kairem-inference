@@ -88,6 +88,9 @@ pub enum GatewayRouteError {
     SettlementFailed {
         alerts: Vec<OperatorAlert>,
     },
+    SettlementOutboxUnavailable {
+        alerts: Vec<OperatorAlert>,
+    },
     PricingOverflow,
     InvalidRequest,
     InvalidTenant,
@@ -106,7 +109,8 @@ impl GatewayRouteError {
             | Self::BudgetStoreUnavailable
             | Self::NoEligibleCandidate
             | Self::RetriesExhausted { .. }
-            | Self::SettlementFailed { .. } => 503,
+            | Self::SettlementFailed { .. }
+            | Self::SettlementOutboxUnavailable { .. } => 503,
             Self::UpstreamFailedAfterFirstByte { .. } => 502,
             Self::UpstreamNonRetryable { status, .. } => *status,
             Self::PricingOverflow => 500,
@@ -120,7 +124,8 @@ impl GatewayRouteError {
             Self::RetriesExhausted { alerts, .. }
             | Self::UpstreamFailedAfterFirstByte { alerts, .. }
             | Self::UpstreamNonRetryable { alerts, .. }
-            | Self::SettlementFailed { alerts } => alerts.as_slice(),
+            | Self::SettlementFailed { alerts }
+            | Self::SettlementOutboxUnavailable { alerts } => alerts.as_slice(),
             Self::Unauthorized
             | Self::UnknownModel
             | Self::BudgetExceeded
@@ -159,6 +164,9 @@ impl From<RouteError> for GatewayRouteError {
                 alerts,
             },
             RouteError::SettlementFailed { alerts } => Self::SettlementFailed { alerts },
+            RouteError::SettlementOutboxUnavailable { alerts } => {
+                Self::SettlementOutboxUnavailable { alerts }
+            }
             RouteError::InvalidRequest => Self::InvalidRequest,
             RouteError::InvalidQuotaKey => Self::InvalidTenant,
         }
@@ -196,6 +204,9 @@ impl fmt::Display for GatewayRouteError {
             Self::SettlementFailed { .. } => {
                 f.write_str("post-dispatch paid settlement failed; reservation kept fail-closed")
             }
+            Self::SettlementOutboxUnavailable { .. } => f.write_str(
+                "durable settlement outbox unavailable; paid routing failed closed (I-17)",
+            ),
             Self::PricingOverflow => f.write_str("pricing calculation overflowed bounds"),
             Self::InvalidRequest => f.write_str("invalid routing request parameters"),
             Self::InvalidTenant => f.write_str("invalid verified tenant context"),
@@ -236,6 +247,10 @@ impl fmt::Debug for GatewayRouteError {
                 .finish(),
             Self::SettlementFailed { alerts } => f
                 .debug_struct("SettlementFailed")
+                .field("alert_count", &alerts.len())
+                .finish(),
+            Self::SettlementOutboxUnavailable { alerts } => f
+                .debug_struct("SettlementOutboxUnavailable")
                 .field("alert_count", &alerts.len())
                 .finish(),
             Self::PricingOverflow => f.write_str("GatewayRouteError::PricingOverflow"),
@@ -298,6 +313,13 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> GatewayRouter<S> {
     #[must_use]
     pub fn router(&self) -> &Router<S> {
         &self.router
+    }
+
+    /// Returns a reference to the durable [`kairem_storage::outbox::SettlementOutbox`] attached
+    /// to the underlying [`Router`], if any.
+    #[must_use]
+    pub fn outbox(&self) -> Option<&Arc<dyn kairem_storage::outbox::SettlementOutbox>> {
+        self.router.outbox()
     }
 
     /// Returns a reference to the redacted [`PrefixAffinityKey`].
@@ -666,8 +688,15 @@ mod tests {
             lease_id: "lease-1".to_owned(),
             actual_micro_usd: 500,
         };
+        let outbox_alert = OperatorAlert::OutboxUnavailable {
+            tenant: TenantNamespace::try_new(tenant_a().into_bytes()).expect("ns"),
+            provider_id: "openai".to_owned(),
+            key_id: "paid-1".to_owned(),
+            lease_id: "lease-2".to_owned(),
+            actual_micro_usd: 750,
+        };
 
-        let cases: [(GatewayRouteError, u16); 13] = [
+        let cases: [(GatewayRouteError, u16); 14] = [
             (GatewayRouteError::Unauthorized, 401),
             (GatewayRouteError::UnknownModel, 404),
             (GatewayRouteError::BudgetExceeded, 402),
@@ -702,6 +731,12 @@ mod tests {
                 },
                 503,
             ),
+            (
+                GatewayRouteError::SettlementOutboxUnavailable {
+                    alerts: vec![outbox_alert.clone()],
+                },
+                503,
+            ),
             (GatewayRouteError::PricingOverflow, 500),
             (GatewayRouteError::InvalidRequest, 400),
             (GatewayRouteError::InvalidTenant, 401),
@@ -716,6 +751,11 @@ mod tests {
         });
         assert_eq!(mapped_settlement.status_code(), 503);
         assert_eq!(mapped_settlement.alerts(), &[settle_alert]);
+        let mapped_outbox = GatewayRouteError::from(RouteError::SettlementOutboxUnavailable {
+            alerts: vec![outbox_alert.clone()],
+        });
+        assert_eq!(mapped_outbox.status_code(), 503);
+        assert_eq!(mapped_outbox.alerts(), &[outbox_alert]);
 
         for (err, expected_status) in cases {
             assert_eq!(err.status_code(), expected_status);
