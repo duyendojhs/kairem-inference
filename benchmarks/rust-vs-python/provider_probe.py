@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Deterministic 62-provider Kairem protocol conformance & optional live probe.
 
-Validates offline conformance invariants across 62 AI inference provider profiles
+Loads the single-source-of-truth provider catalog (`docs/04-quality/provider-catalog.json`)
+and validates offline conformance invariants across 62 AI inference provider profiles
 spanning all 4 canonical Kairem dialects (`openai`, `anthropic`, `gemini`, `ollama`):
-  - Catalog completeness (`>= 62` unique providers, all 4 dialects & 3 cost tiers)
+  - Catalog metadata (`schema_version == "1.0"`, `owner == "@duyendojhs"`) and
+    completeness (`>= 62` unique providers, all 4 dialects & 3 cost tiers)
+  - Explicit `verification_tier` honesty (`configured`, `contract_tested`, `live_verified`)
   - `I-04` SSRF hygiene (remote profiles strictly `https://` + public host; local
     engine profiles strictly `local_loopback=True` + loopback host)
   - `I-01` ZPR hygiene (explicit zero-prompt-retention opt-out or local-only isolation)
@@ -22,6 +25,7 @@ import argparse
 from dataclasses import dataclass, replace
 import http.client
 import ipaddress
+import json
 from pathlib import Path
 import re
 import socket
@@ -35,11 +39,27 @@ import xml.etree.ElementTree as ET
 
 MIN_PROVIDER_COUNT = 62
 SUITE_NAME = "provider-conformance-probe"
+DEFAULT_CATALOG_REL = Path("docs/04-quality/provider-catalog.json")
+EXPECTED_SCHEMA_VERSION = "1.0"
+EXPECTED_OWNER = "@duyendojhs"
 VALID_DIALECTS = frozenset({"openai", "anthropic", "gemini", "ollama"})
 VALID_COST_TIERS = frozenset({"tier1_free", "tier2_paid", "local_node"})
+VALID_VERIFICATION_TIERS = frozenset({"configured", "contract_tested", "live_verified"})
 REMOTE_ZPR_MODES = frozenset({"api_opt_out", "enterprise_zero_retention"})
 LOCAL_ZPR_MODE = "local_loopback_only"
 REQUIRED_CAPABILITIES = ("streaming", "tools", "vision", "structured_json")
+REQUIRED_STR_FIELDS = (
+    "provider_id",
+    "display_name",
+    "category",
+    "dialect",
+    "base_url",
+    "endpoint_path",
+    "cost_tier",
+    "zpr_isolation_mode",
+    "zpr_policy_ref",
+    "verification_tier",
+)
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 FORBIDDEN_REMOTE_TLDS = (".local", ".localhost", ".internal", ".lan", ".home", ".arpa")
 PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$")
@@ -68,741 +88,74 @@ class ProviderProfile:
     zpr_isolation_mode: str
     zpr_policy_ref: str
     capabilities: dict[str, Any]
+    verification_tier: str
 
 
-def _caps(
-    *,
-    streaming: bool = True,
-    tools: bool = True,
-    vision: bool = True,
-    structured_json: bool = True,
-) -> dict[str, bool]:
+def default_catalog_path() -> Path:
+    """Resolve default path to docs/04-quality/provider-catalog.json."""
+    candidate = Path(__file__).resolve().parents[2] / DEFAULT_CATALOG_REL
+    return candidate if candidate.is_file() else Path.cwd() / DEFAULT_CATALOG_REL
+
+
+def load_catalog_file(path: Path) -> tuple[list[str], tuple[ProviderProfile, ...]]:
+    """Load and validate the SSOT provider-catalog.json envelope and entries."""
+    if not path.is_file():
+        return [f"catalog file not found: {path}"], ()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        return [f"invalid catalog JSON in {path}: {exc}"], ()
+    if not isinstance(raw, dict):
+        return ["catalog root must be a JSON object"], ()
+
+    errs: list[str] = []
+    if raw.get("schema_version") != EXPECTED_SCHEMA_VERSION:
+        errs.append(
+            f"invalid schema_version {raw.get('schema_version')!r} (expected {EXPECTED_SCHEMA_VERSION!r})"
+        )
+    if raw.get("owner") != EXPECTED_OWNER:
+        errs.append(f"invalid owner {raw.get('owner')!r} (expected {EXPECTED_OWNER!r})")
+
+    providers_raw = raw.get("providers")
+    if not isinstance(providers_raw, list):
+        errs.append("catalog 'providers' must be a list")
+        return errs, ()
+
+    profiles: list[ProviderProfile] = []
+    for idx, item in enumerate(providers_raw):
+        if not isinstance(item, dict):
+            errs.append(f"provider entry at index {idx} must be a JSON object")
+            continue
+        bad_fields = [f for f in REQUIRED_STR_FIELDS if not isinstance(item.get(f), str)]
+        if bad_fields:
+            errs.append(f"provider entry at index {idx} has non-string field(s): {', '.join(bad_fields)}")
+            continue
+        profiles.append(
+            ProviderProfile(
+                provider_id=item["provider_id"],
+                display_name=item["display_name"],
+                category=item["category"],
+                dialect=item["dialect"],
+                base_url=item["base_url"],
+                endpoint_path=item["endpoint_path"],
+                cost_tier=item["cost_tier"],
+                local_loopback=item.get("local_loopback"),  # type: ignore[arg-type]
+                zpr_opt_out_supported=item.get("zpr_opt_out_supported"),  # type: ignore[arg-type]
+                zpr_isolation_mode=item["zpr_isolation_mode"],
+                zpr_policy_ref=item["zpr_policy_ref"],
+                capabilities=item.get("capabilities"),  # type: ignore[arg-type]
+                verification_tier=item["verification_tier"],
+            )
+        )
+    return errs, tuple(profiles)
+
+
+def summarize_tiers(catalog: tuple[ProviderProfile, ...] | list[ProviderProfile]) -> dict[str, int]:
+    """Count providers per honest verification tier."""
     return {
-        "streaming": streaming,
-        "tools": tools,
-        "vision": vision,
-        "structured_json": structured_json,
+        tier: sum(1 for p in catalog if p.verification_tier == tier)
+        for tier in ("contract_tested", "configured", "live_verified")
     }
-
-
-def _profile(
-    provider_id: str,
-    display_name: str,
-    category: str,
-    dialect: str,
-    base_url: str,
-    endpoint_path: str,
-    cost_tier: str,
-    *,
-    local_loopback: bool = False,
-    zpr_opt_out_supported: bool = True,
-    zpr_isolation_mode: str = "api_opt_out",
-    zpr_policy_ref: str = "provider-api-zero-retention",
-    capabilities: dict[str, bool] | None = None,
-) -> ProviderProfile:
-    return ProviderProfile(
-        provider_id=provider_id,
-        display_name=display_name,
-        category=category,
-        dialect=dialect,
-        base_url=base_url,
-        endpoint_path=endpoint_path,
-        cost_tier=cost_tier,
-        local_loopback=local_loopback,
-        zpr_opt_out_supported=zpr_opt_out_supported,
-        zpr_isolation_mode=zpr_isolation_mode,
-        zpr_policy_ref=zpr_policy_ref,
-        capabilities=capabilities if capabilities is not None else _caps(),
-    )
-
-
-def build_provider_catalog() -> tuple[ProviderProfile, ...]:
-    """Return the deterministic catalog of 62 AI inference provider profiles."""
-    return (
-        # --- Group 1: Tier-1 Free Pools (12) ---
-        _profile(
-            "gemini-ai-studio-free",
-            "Google AI Studio (Free Pool)",
-            "tier1_free_pool",
-            "gemini",
-            "https://generativelanguage.googleapis.com",
-            "/v1beta/models/{model}:generateContent",
-            "tier1_free",
-            zpr_opt_out_supported=False,
-            zpr_isolation_mode="api_opt_out",
-            zpr_policy_ref="google-ai-studio-free-zpr-warning",
-        ),
-        _profile(
-            "groq-free",
-            "Groq Cloud (Free Pool)",
-            "tier1_free_pool",
-            "openai",
-            "https://api.groq.com",
-            "/openai/v1/chat/completions",
-            "tier1_free",
-            zpr_policy_ref="groq-zdr-account-toggle",
-        ),
-        _profile(
-            "cerebras-free",
-            "Cerebras Inference (Free Pool)",
-            "tier1_free_pool",
-            "openai",
-            "https://api.cerebras.ai",
-            "/v1/chat/completions",
-            "tier1_free",
-            zpr_policy_ref="cerebras-zero-training-api",
-            capabilities=_caps(vision=False),
-        ),
-        _profile(
-            "sambanova-free",
-            "SambaNova Cloud (Free Pool)",
-            "tier1_free_pool",
-            "openai",
-            "https://api.sambanova.ai",
-            "/v1/chat/completions",
-            "tier1_free",
-            zpr_policy_ref="sambanova-api-zpr",
-        ),
-        _profile(
-            "github-models-free",
-            "GitHub Models (Free Pool)",
-            "tier1_free_pool",
-            "openai",
-            "https://models.inference.ai.azure.com",
-            "/v1/chat/completions",
-            "tier1_free",
-            zpr_policy_ref="github-models-azure-privacy",
-        ),
-        _profile(
-            "openrouter-free",
-            "OpenRouter Free Routes",
-            "tier1_free_pool",
-            "openai",
-            "https://openrouter.ai",
-            "/api/v1/chat/completions",
-            "tier1_free",
-            zpr_policy_ref="openrouter-zdr-provider-filter",
-        ),
-        _profile(
-            "cloudflare-workers-ai-free",
-            "Cloudflare Workers AI (Free Allocation)",
-            "tier1_free_pool",
-            "openai",
-            "https://api.cloudflare.com",
-            "/client/v4/accounts/{account_id}/ai/v1/chat/completions",
-            "tier1_free",
-            zpr_policy_ref="cloudflare-workers-ai-no-train",
-        ),
-        _profile(
-            "huggingface-inference-free",
-            "Hugging Face Inference Router (Free)",
-            "tier1_free_pool",
-            "openai",
-            "https://router.huggingface.co",
-            "/v1/chat/completions",
-            "tier1_free",
-            zpr_policy_ref="hf-router-no-logging-header",
-        ),
-        _profile(
-            "mistral-experiment-free",
-            "Mistral La Plateforme (Experiment Free)",
-            "tier1_free_pool",
-            "openai",
-            "https://api.mistral.ai",
-            "/v1/chat/completions",
-            "tier1_free",
-            zpr_opt_out_supported=False,
-            zpr_isolation_mode="api_opt_out",
-            zpr_policy_ref="mistral-experiment-tier-zpr-warning",
-        ),
-        _profile(
-            "cohere-trial-free",
-            "Cohere Trial API (Free)",
-            "tier1_free_pool",
-            "openai",
-            "https://api.cohere.com",
-            "/compatibility/v1/chat/completions",
-            "tier1_free",
-            zpr_policy_ref="cohere-trial-zpr-opt-out",
-            capabilities=_caps(vision=False),
-        ),
-        _profile(
-            "nvidia-nim-free",
-            "NVIDIA NIM Build (Free Credits)",
-            "tier1_free_pool",
-            "openai",
-            "https://integrate.api.nvidia.com",
-            "/v1/chat/completions",
-            "tier1_free",
-            zpr_policy_ref="nvidia-nim-no-training",
-        ),
-        _profile(
-            "chutes-free",
-            "Chutes Serverless (Free Pool)",
-            "tier1_free_pool",
-            "openai",
-            "https://llm.chutes.ai",
-            "/v1/chat/completions",
-            "tier1_free",
-            zpr_policy_ref="chutes-ephemeral-inference",
-            capabilities=_caps(vision=False),
-        ),
-        # --- Group 2: Tier-2 Frontier & Direct Cloud Providers (14) ---
-        _profile(
-            "openai-direct",
-            "OpenAI API",
-            "tier2_frontier_cloud",
-            "openai",
-            "https://api.openai.com",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="openai-api-zdr-no-train",
-        ),
-        _profile(
-            "anthropic-direct",
-            "Anthropic Messages API",
-            "tier2_frontier_cloud",
-            "anthropic",
-            "https://api.anthropic.com",
-            "/v1/messages",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="anthropic-commercial-zdr",
-        ),
-        _profile(
-            "google-gemini-paid",
-            "Google Gemini Developer API (Paid)",
-            "tier2_frontier_cloud",
-            "gemini",
-            "https://generativelanguage.googleapis.com",
-            "/v1beta/models/{model}:generateContent",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="google-gemini-paid-no-train",
-        ),
-        _profile(
-            "google-vertex-gemini",
-            "Google Cloud Vertex AI (Gemini)",
-            "tier2_frontier_cloud",
-            "gemini",
-            "https://us-central1-aiplatform.googleapis.com",
-            "/v1/projects/{project}/locations/us-central1/publishers/google/models/{model}:generateContent",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="gcp-vertex-zero-data-retention",
-        ),
-        _profile(
-            "google-vertex-anthropic",
-            "Google Cloud Vertex AI (Anthropic)",
-            "tier2_frontier_cloud",
-            "anthropic",
-            "https://us-east5-aiplatform.googleapis.com",
-            "/v1/messages",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="gcp-vertex-anthropic-zdr",
-        ),
-        _profile(
-            "aws-bedrock-anthropic",
-            "AWS Bedrock (Anthropic Messages)",
-            "tier2_frontier_cloud",
-            "anthropic",
-            "https://bedrock-runtime.us-east-1.amazonaws.com",
-            "/v1/messages",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="aws-bedrock-zero-retention",
-        ),
-        _profile(
-            "azure-openai",
-            "Azure OpenAI Service",
-            "tier2_frontier_cloud",
-            "openai",
-            "https://openai-gateway.openai.azure.com",
-            "/openai/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="azure-openai-abuse-monitoring-opt-out",
-        ),
-        _profile(
-            "azure-ai-foundry-anthropic",
-            "Azure AI Foundry (Anthropic)",
-            "tier2_frontier_cloud",
-            "anthropic",
-            "https://models.services.ai.azure.com",
-            "/v1/messages",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="azure-foundry-zdr",
-        ),
-        _profile(
-            "xai-grok",
-            "xAI Grok API",
-            "tier2_frontier_cloud",
-            "openai",
-            "https://api.x.ai",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="xai-enterprise-zdr",
-        ),
-        _profile(
-            "deepseek-direct",
-            "DeepSeek API",
-            "tier2_frontier_cloud",
-            "openai",
-            "https://api.deepseek.com",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="deepseek-api-privacy-policy",
-            capabilities=_caps(vision=False),
-        ),
-        _profile(
-            "mistral-la-plateforme",
-            "Mistral La Plateforme (Paid)",
-            "tier2_frontier_cloud",
-            "openai",
-            "https://api.mistral.ai",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="mistral-paid-zdr",
-        ),
-        _profile(
-            "cohere-production",
-            "Cohere Production API",
-            "tier2_frontier_cloud",
-            "openai",
-            "https://api.cohere.com",
-            "/compatibility/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="cohere-production-zdr",
-        ),
-        _profile(
-            "perplexity-sonar",
-            "Perplexity Sonar API",
-            "tier2_frontier_cloud",
-            "openai",
-            "https://api.perplexity.ai",
-            "/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="perplexity-api-zero-retention",
-            capabilities=_caps(tools=False),
-        ),
-        _profile(
-            "ai21-studio",
-            "AI21 Studio Jamba API",
-            "tier2_frontier_cloud",
-            "openai",
-            "https://api.ai21.com",
-            "/studio/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="ai21-enterprise-zdr",
-            capabilities=_caps(vision=False),
-        ),
-        # --- Group 3: OpenAI-Compatible Inference Clouds (20) ---
-        _profile(
-            "together-ai",
-            "Together AI",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.together.xyz",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="together-zdr-endpoint",
-        ),
-        _profile(
-            "fireworks-ai",
-            "Fireworks AI",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.fireworks.ai",
-            "/inference/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="fireworks-zero-retention",
-        ),
-        _profile(
-            "deepinfra",
-            "DeepInfra",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.deepinfra.com",
-            "/v1/openai/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="deepinfra-no-prompt-storage",
-        ),
-        _profile(
-            "openrouter-paid",
-            "OpenRouter (Paid ZDR)",
-            "openai_compat_cloud",
-            "openai",
-            "https://openrouter.ai",
-            "/api/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="openrouter-zdr-enforce",
-        ),
-        _profile(
-            "groq-paid",
-            "Groq Cloud (Paid)",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.groq.com",
-            "/openai/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="groq-enterprise-zdr",
-        ),
-        _profile(
-            "cerebras-paid",
-            "Cerebras Inference (Paid)",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.cerebras.ai",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="cerebras-enterprise-zdr",
-            capabilities=_caps(vision=False),
-        ),
-        _profile(
-            "sambanova-paid",
-            "SambaNova Cloud (Paid)",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.sambanova.ai",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="sambanova-enterprise-zdr",
-        ),
-        _profile(
-            "replicate-openai",
-            "Replicate Inference",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.replicate.com",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="replicate-private-deployment-zpr",
-        ),
-        _profile(
-            "baseten-inference",
-            "Baseten Model APIs",
-            "openai_compat_cloud",
-            "openai",
-            "https://inference.baseten.co",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="baseten-hipaa-zdr",
-        ),
-        _profile(
-            "novita-ai",
-            "Novita AI",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.novita.ai",
-            "/v3/openai/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="novita-no-training-api",
-        ),
-        _profile(
-            "hyperbolic-labs",
-            "Hyperbolic Inference",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.hyperbolic.xyz",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="hyperbolic-stateless-api",
-        ),
-        _profile(
-            "nebius-studio",
-            "Nebius AI Studio",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.studio.nebius.com",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="nebius-eu-zdr",
-        ),
-        _profile(
-            "lambda-inference",
-            "Lambda Inference API",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.lambda.ai",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="lambda-zero-retention",
-        ),
-        _profile(
-            "parasail-ai",
-            "Parasail Serverless",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.parasail.io",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="parasail-stateless-zpr",
-        ),
-        _profile(
-            "featherless-ai",
-            "Featherless AI",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.featherless.ai",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="featherless-no-logging",
-            capabilities=_caps(vision=False),
-        ),
-        _profile(
-            "kluster-ai",
-            "Kluster AI",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.kluster.ai",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="kluster-zero-retention",
-        ),
-        _profile(
-            "friendli-ai",
-            "FriendliAI Serverless",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.friendli.ai",
-            "/serverless/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="friendli-enterprise-zdr",
-        ),
-        _profile(
-            "lepton-ai",
-            "Lepton AI",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.lepton.ai",
-            "/api/v1/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="lepton-api-zpr",
-        ),
-        _profile(
-            "inference-net",
-            "Inference.net",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.inference.net",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="inference-net-zpr",
-        ),
-        _profile(
-            "venice-ai",
-            "Venice AI Private API",
-            "openai_compat_cloud",
-            "openai",
-            "https://api.venice.ai",
-            "/api/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="venice-zero-retention",
-        ),
-        # --- Group 4: Regional & Sovereign Gateways (10) ---
-        _profile(
-            "scaleway-eu",
-            "Scaleway Generative APIs (EU)",
-            "regional_sovereign",
-            "openai",
-            "https://api.scaleway.ai",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="scaleway-eu-gdpr-zdr",
-        ),
-        _profile(
-            "ovhcloud-eu",
-            "OVHcloud AI Endpoints (EU)",
-            "regional_sovereign",
-            "openai",
-            "https://oai.endpoints.kepler.ai.cloud.ovh.net",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="ovhcloud-secnumcloud-zdr",
-        ),
-        _profile(
-            "ionos-de",
-            "IONOS AI Model Hub (DE)",
-            "regional_sovereign",
-            "openai",
-            "https://openai.inference.de-txl.ionos.com",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="ionos-germany-gdpr-zdr",
-        ),
-        _profile(
-            "aleph-alpha-eu",
-            "Aleph Alpha Pharia (EU)",
-            "regional_sovereign",
-            "openai",
-            "https://api.aleph-alpha.com",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_isolation_mode="enterprise_zero_retention",
-            zpr_policy_ref="aleph-alpha-sovereign-zdr",
-            capabilities=_caps(vision=False),
-        ),
-        _profile(
-            "alibaba-dashscope-intl",
-            "Alibaba Cloud Model Studio (Intl)",
-            "regional_sovereign",
-            "openai",
-            "https://dashscope-intl.aliyuncs.com",
-            "/compatible-mode/v1/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="dashscope-intl-api-no-train",
-        ),
-        _profile(
-            "moonshot-kimi",
-            "Moonshot AI Kimi",
-            "regional_sovereign",
-            "openai",
-            "https://api.moonshot.ai",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="moonshot-api-zpr",
-        ),
-        _profile(
-            "zhipu-glm",
-            "Zhipu AI GLM",
-            "regional_sovereign",
-            "openai",
-            "https://open.bigmodel.cn",
-            "/api/paas/v4/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="zhipu-api-opt-out",
-        ),
-        _profile(
-            "minimax-global",
-            "MiniMax Global API",
-            "regional_sovereign",
-            "openai",
-            "https://api.minimax.io",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="minimax-api-no-train",
-        ),
-        _profile(
-            "stepfun-ai",
-            "StepFun API",
-            "regional_sovereign",
-            "openai",
-            "https://api.stepfun.com",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="stepfun-api-opt-out",
-        ),
-        _profile(
-            "siliconflow-global",
-            "SiliconFlow Global",
-            "regional_sovereign",
-            "openai",
-            "https://api.siliconflow.com",
-            "/v1/chat/completions",
-            "tier2_paid",
-            zpr_policy_ref="siliconflow-api-opt-out",
-        ),
-        # --- Group 5: Local Loopback Engines via Outbound mTLS Node (6) ---
-        _profile(
-            "ollama",
-            "Ollama Local Engine",
-            "local_loopback_engine",
-            "ollama",
-            "http://127.0.0.1:11434",
-            "/api/chat",
-            "local_node",
-            local_loopback=True,
-            zpr_opt_out_supported=True,
-            zpr_isolation_mode=LOCAL_ZPR_MODE,
-            zpr_policy_ref="local-loopback-zero-egress",
-        ),
-        _profile(
-            "vllm",
-            "vLLM Local Server",
-            "local_loopback_engine",
-            "openai",
-            "http://127.0.0.1:8000",
-            "/v1/chat/completions",
-            "local_node",
-            local_loopback=True,
-            zpr_opt_out_supported=True,
-            zpr_isolation_mode=LOCAL_ZPR_MODE,
-            zpr_policy_ref="local-loopback-zero-egress",
-        ),
-        _profile(
-            "lmstudio",
-            "LM Studio Local Server",
-            "local_loopback_engine",
-            "openai",
-            "http://127.0.0.1:1234",
-            "/v1/chat/completions",
-            "local_node",
-            local_loopback=True,
-            zpr_opt_out_supported=True,
-            zpr_isolation_mode=LOCAL_ZPR_MODE,
-            zpr_policy_ref="local-loopback-zero-egress",
-        ),
-        _profile(
-            "llamacpp",
-            "llama.cpp Server",
-            "local_loopback_engine",
-            "openai",
-            "http://127.0.0.1:8080",
-            "/v1/chat/completions",
-            "local_node",
-            local_loopback=True,
-            zpr_opt_out_supported=True,
-            zpr_isolation_mode=LOCAL_ZPR_MODE,
-            zpr_policy_ref="local-loopback-zero-egress",
-        ),
-        _profile(
-            "sglang",
-            "SGLang Local Runtime",
-            "local_loopback_engine",
-            "openai",
-            "http://127.0.0.1:30000",
-            "/v1/chat/completions",
-            "local_node",
-            local_loopback=True,
-            zpr_opt_out_supported=True,
-            zpr_isolation_mode=LOCAL_ZPR_MODE,
-            zpr_policy_ref="local-loopback-zero-egress",
-        ),
-        _profile(
-            "mlx",
-            "MLX LM Local Server",
-            "local_loopback_engine",
-            "openai",
-            "http://127.0.0.1:8081",
-            "/v1/chat/completions",
-            "local_node",
-            local_loopback=True,
-            zpr_opt_out_supported=True,
-            zpr_isolation_mode=LOCAL_ZPR_MODE,
-            zpr_policy_ref="local-loopback-zero-egress",
-        ),
-    )
 
 
 def _is_forbidden_remote_ip(host: str) -> bool:
@@ -835,6 +188,8 @@ def validate_profile(profile: ProviderProfile) -> list[str]:
         errs.append(f"{pid}: unknown dialect {profile.dialect!r}")
     if profile.cost_tier not in VALID_COST_TIERS:
         errs.append(f"{pid}: invalid cost_tier {profile.cost_tier!r}")
+    if profile.verification_tier not in VALID_VERIFICATION_TIERS:
+        errs.append(f"{pid}: invalid verification_tier {profile.verification_tier!r}")
     if type(profile.local_loopback) is not bool:
         errs.append(f"{pid}: local_loopback must be bool")
 
@@ -1034,7 +389,8 @@ def probe_live_remote(profile: ProviderProfile, timeout_s: float = 5.0) -> tuple
         if _is_forbidden_remote_ip(resolved_ip):
             return False, f"ssrf_blocked_resolved_ip:{resolved_ip}"
         validated_ips.append(resolved_ip)
-    host_header = host if port == 443 else f"{host}:{port}"
+    host_fmt = f"[{host}]" if ":" in host else host
+    host_header = host_fmt if port == 443 else f"{host_fmt}:{port}"
     conn = PinnedHTTPSConnection(
         host,
         pinned_ip=validated_ips[0],
@@ -1059,7 +415,11 @@ def probe_live_remote(profile: ProviderProfile, timeout_s: float = 5.0) -> tuple
 
 def run_self_tests() -> int:
     """Run fault-detecting self-tests proving offline conformance & mutation rejection."""
-    base = list(build_provider_catalog())
+    load_errs, loaded = load_catalog_file(default_catalog_path())
+    if load_errs or not loaded:
+        print(f"[self-test] FAIL: unable to load SSOT catalog: {load_errs}")
+        return 1
+    base = list(loaded)
     remote_sample = base[1]
     local_profiles = [p for p in base if p.local_loopback]
     local_sample = local_profiles[0]
@@ -1072,8 +432,63 @@ def run_self_tests() -> int:
     def with_replaced(target: ProviderProfile, mutated: ProviderProfile) -> list[ProviderProfile]:
         return [mutated if p.provider_id == target.provider_id else p for p in base]
 
+    # SSOT JSON loader negative & edge checks
+    loader_cases: list[tuple[str, list[str], str | None]] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        missing_errs, _ = load_catalog_file(td / "missing.json")
+        loader_cases.append(("neg_catalog_file_missing", missing_errs, "catalog file not found"))
+
+        bad_json = td / "bad.json"
+        bad_json.write_text("{broken", encoding="utf-8")
+        bad_json_errs, _ = load_catalog_file(bad_json)
+        loader_cases.append(("neg_catalog_invalid_json", bad_json_errs, "invalid catalog JSON"))
+
+        root_list = td / "list.json"
+        root_list.write_text("[]", encoding="utf-8")
+        root_list_errs, _ = load_catalog_file(root_list)
+        loader_cases.append(("neg_catalog_non_object_root", root_list_errs, "catalog root must be a JSON object"))
+
+        bad_ver = td / "ver.json"
+        bad_ver.write_text(json.dumps({"schema_version": "2.0", "owner": "@duyendojhs", "providers": []}), encoding="utf-8")
+        bad_ver_errs, _ = load_catalog_file(bad_ver)
+        loader_cases.append(("neg_catalog_bad_schema_version", bad_ver_errs, "invalid schema_version"))
+
+        bad_owner = td / "owner.json"
+        bad_owner.write_text(json.dumps({"schema_version": "1.0", "owner": "@outsider", "providers": []}), encoding="utf-8")
+        bad_owner_errs, _ = load_catalog_file(bad_owner)
+        loader_cases.append(("neg_catalog_bad_owner", bad_owner_errs, "invalid owner"))
+
+        bad_provs = td / "provs.json"
+        bad_provs.write_text(json.dumps({"schema_version": "1.0", "owner": "@duyendojhs", "providers": {}}), encoding="utf-8")
+        bad_provs_errs, _ = load_catalog_file(bad_provs)
+        loader_cases.append(("neg_catalog_providers_not_list", bad_provs_errs, "catalog 'providers' must be a list"))
+
+        bad_entry = td / "entry.json"
+        bad_entry.write_text(json.dumps({"schema_version": "1.0", "owner": "@duyendojhs", "providers": ["nope"]}), encoding="utf-8")
+        bad_entry_errs, _ = load_catalog_file(bad_entry)
+        loader_cases.append(("neg_catalog_entry_not_object", bad_entry_errs, "must be a JSON object"))
+
+        bad_str = td / "bad_str.json"
+        bad_str.write_text(
+            json.dumps({"schema_version": "1.0", "owner": "@duyendojhs", "providers": [{"provider_id": 123, "base_url": ["bad"]}]}),
+            encoding="utf-8",
+        )
+        bad_str_errs, _ = load_catalog_file(bad_str)
+        loader_cases.append(("neg_catalog_non_string_fields", bad_str_errs, "has non-string field(s):"))
+
+    # Tier summary checks
+    tier_errs: list[str] = []
+    actual_tiers = summarize_tiers(base)
+    if actual_tiers != {"contract_tested": 5, "configured": 57, "live_verified": 0}:
+        tier_errs.append(f"unexpected tier summary: {actual_tiers}")
+    live_tiers = summarize_tiers([replace(remote_sample, verification_tier="live_verified")])
+    if live_tiers != {"contract_tested": 0, "configured": 0, "live_verified": 1}:
+        tier_errs.append(f"unexpected live_verified tier summary: {live_tiers}")
+
     # Direct validate_profile & _is_forbidden_remote_ip edge checks
     public_ip_profile = replace(remote_sample, base_url="https://1.1.1.1")
+    live_verified_profile = replace(remote_sample, verification_tier="live_verified")
     ip_helper_errs: list[str] = []
     if _is_forbidden_remote_ip("1.1.1.1"):
         ip_helper_errs.append("public IPv4 1.1.1.1 falsely blocked")
@@ -1192,6 +607,17 @@ def run_self_tests() -> int:
         if not ok_port or msg_port != "http_200" or captured.get("headers", {}).get("Host") != "api.groq.com:8443":
             live_errs.append(f"custom port Host header failed: {(ok_port, msg_port, captured)}")
 
+        socket.getaddrinfo = lambda *_a, **_kw: [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700:4700::1111", 443, 0, 0))]  # type: ignore[assignment]
+        ok_v6, msg_v6 = probe_live_remote(replace(remote_sample, base_url="https://[2606:4700:4700::1111]"))
+        if not ok_v6 or msg_v6 != "http_200" or captured.get("headers", {}).get("Host") != "[2606:4700:4700::1111]":
+            live_errs.append(f"IPv6 default port Host header failed: {(ok_v6, msg_v6, captured)}")
+
+        ok_v6p, msg_v6p = probe_live_remote(replace(remote_sample, base_url="https://[2606:4700:4700::1111]:8443"))
+        if not ok_v6p or msg_v6p != "http_200" or captured.get("headers", {}).get("Host") != "[2606:4700:4700::1111]:8443":
+            live_errs.append(f"IPv6 custom port Host header failed: {(ok_v6p, msg_v6p, captured)}")
+
+        socket.getaddrinfo = lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]  # type: ignore[assignment]
+
         for exc in (http.client.BadStatusLine("garbled"), OSError("reset")):
             captured["raise_exc"] = exc
             ok_err, msg_err = probe_live_remote(remote_sample)
@@ -1202,14 +628,17 @@ def run_self_tests() -> int:
         globals()["PinnedHTTPSConnection"] = orig_conn_cls
 
     cases: list[tuple[str, list[str], str | None]] = [
-        ("pos_valid_62_provider_catalog", collect_errs(base) + ip_helper_errs + junit_errs + live_errs, None),
+        ("pos_valid_62_provider_catalog", collect_errs(base) + tier_errs + ip_helper_errs + junit_errs + live_errs, None),
         ("pos_public_literal_ipv4_allowed", validate_profile(public_ip_profile), None),
+        ("pos_live_verified_tier_allowed", validate_profile(live_verified_profile), None),
+        *loader_cases,
         ("neg_duplicate_provider_id", collect_errs([*base, base[0]]), "duplicate provider_id"),
         ("neg_catalog_count_below_62", collect_errs(base[:-1]), "below required minimum 62"),
         ("neg_missing_canonical_dialect", collect_errs([p for p in base if p.dialect != "gemini"]), "missing canonical dialect"),
         ("neg_missing_cost_tier", collect_errs([p for p in base if p.cost_tier != "local_node"]), "missing cost tier"),
         ("neg_invalid_provider_id", validate_profile(replace(remote_sample, provider_id="Bad_ID")), "invalid provider_id"),
         ("neg_empty_display_name", validate_profile(replace(remote_sample, display_name="   ")), "empty display_name"),
+        ("neg_invalid_verification_tier", validate_profile(replace(remote_sample, verification_tier="unverified")), "invalid verification_tier"),
         ("neg_non_bool_local_loopback", validate_profile(replace(remote_sample, local_loopback=1)), "local_loopback must be bool"),  # type: ignore[arg-type]
         ("neg_empty_host_url", validate_profile(replace(remote_sample, base_url="https://")), "malformed base_url"),
         ("neg_userinfo_in_url", validate_profile(replace(remote_sample, base_url="https://user@api.groq.com")), "malformed base_url"),
@@ -1253,6 +682,12 @@ def run_self_tests() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Kairem 62-provider protocol conformance probe.")
     parser.add_argument("--self-test", action="store_true", help="Run fault-detecting self-tests.")
+    parser.add_argument(
+        "--catalog",
+        type=Path,
+        default=None,
+        help="Path to provider-catalog.json SSOT (defaults to docs/04-quality/provider-catalog.json).",
+    )
     parser.add_argument("--junit", type=Path, default=None, help="Write zero-skip JUnit XML report to path.")
     parser.add_argument(
         "--live",
@@ -1266,8 +701,10 @@ def main() -> int:
         return run_self_tests()
 
     start = time.perf_counter()
-    catalog = build_provider_catalog()
-    global_errs, per_provider = validate_catalog(catalog)
+    catalog_path = args.catalog if args.catalog is not None else default_catalog_path()
+    load_errs, catalog = load_catalog_file(catalog_path)
+    cat_global_errs, per_provider = validate_catalog(catalog)
+    global_errs = [*load_errs, *cat_global_errs]
     elapsed_s = time.perf_counter() - start
 
     if args.junit is not None:
@@ -1281,9 +718,12 @@ def main() -> int:
 
     remote_count = sum(1 for p in catalog if not p.local_loopback)
     local_count = sum(1 for p in catalog if p.local_loopback)
+    tiers = summarize_tiers(catalog)
     print(
         f"OK: {len(catalog)}/{MIN_PROVIDER_COUNT} provider conformance profiles verified offline "
-        f"(remote={remote_count}, local_loopback={local_count}, elapsed={elapsed_s * 1000:.2f}ms)."
+        f"(remote={remote_count}, local_loopback={local_count}, "
+        f"contract_tested={tiers['contract_tested']}, configured={tiers['configured']}, "
+        f"live_verified={tiers['live_verified']}, elapsed={elapsed_s * 1000:.2f}ms)."
     )
 
     if args.live:

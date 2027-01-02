@@ -1,0 +1,1246 @@
+{
+  "schema_version": "1.0",
+  "owner": "@duyendojhs",
+  "providers": [
+    {
+      "provider_id": "gemini-ai-studio-free",
+      "display_name": "Google AI Studio (Free Pool)",
+      "category": "tier1_free_pool",
+      "dialect": "gemini",
+      "base_url": "https://generativelanguage.googleapis.com",
+      "endpoint_path": "/v1beta/models/{model}:generateContent",
+      "cost_tier": "tier1_free",
+      "local_loopback": false,
+      "zpr_opt_out_supported": false,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "google-ai-studio-free-zpr-warning",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "groq-free",
+      "display_name": "Groq Cloud (Free Pool)",
+      "category": "tier1_free_pool",
+      "dialect": "openai",
+      "base_url": "https://api.groq.com",
+      "endpoint_path": "/openai/v1/chat/completions",
+      "cost_tier": "tier1_free",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "groq-zdr-account-toggle",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "cerebras-free",
+      "display_name": "Cerebras Inference (Free Pool)",
+      "category": "tier1_free_pool",
+      "dialect": "openai",
+      "base_url": "https://api.cerebras.ai",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier1_free",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "cerebras-zero-training-api",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": false,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "sambanova-free",
+      "display_name": "SambaNova Cloud (Free Pool)",
+      "category": "tier1_free_pool",
+      "dialect": "openai",
+      "base_url": "https://api.sambanova.ai",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier1_free",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "sambanova-api-zpr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "github-models-free",
+      "display_name": "GitHub Models (Free Pool)",
+      "category": "tier1_free_pool",
+      "dialect": "openai",
+      "base_url": "https://models.inference.ai.azure.com",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier1_free",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "github-models-azure-privacy",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "openrouter-free",
+      "display_name": "OpenRouter Free Routes",
+      "category": "tier1_free_pool",
+      "dialect": "openai",
+      "base_url": "https://openrouter.ai",
+      "endpoint_path": "/api/v1/chat/completions",
+      "cost_tier": "tier1_free",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "openrouter-zdr-provider-filter",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "cloudflare-workers-ai-free",
+      "display_name": "Cloudflare Workers AI (Free Allocation)",
+      "category": "tier1_free_pool",
+      "dialect": "openai",
+      "base_url": "https://api.cloudflare.com",
+      "endpoint_path": "/client/v4/accounts/{account_id}/ai/v1/chat/completions",
+      "cost_tier": "tier1_free",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "cloudflare-workers-ai-no-train",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "huggingface-inference-free",
+      "display_name": "Hugging Face Inference Router (Free)",
+      "category": "tier1_free_pool",
+      "dialect": "openai",
+      "base_url": "https://router.huggingface.co",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier1_free",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "hf-router-no-logging-header",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "mistral-experiment-free",
+      "display_name": "Mistral La Plateforme (Experiment Free)",
+      "category": "tier1_free_pool",
+      "dialect": "openai",
+      "base_url": "https://api.mistral.ai",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier1_free",
+      "local_loopback": false,
+      "zpr_opt_out_supported": false,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "mistral-experiment-tier-zpr-warning",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "cohere-trial-free",
+      "display_name": "Cohere Trial API (Free)",
+      "category": "tier1_free_pool",
+      "dialect": "openai",
+      "base_url": "https://api.cohere.com",
+      "endpoint_path": "/compatibility/v1/chat/completions",
+      "cost_tier": "tier1_free",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "cohere-trial-zpr-opt-out",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": false,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "nvidia-nim-free",
+      "display_name": "NVIDIA NIM Build (Free Credits)",
+      "category": "tier1_free_pool",
+      "dialect": "openai",
+      "base_url": "https://integrate.api.nvidia.com",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier1_free",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "nvidia-nim-no-training",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "chutes-free",
+      "display_name": "Chutes Serverless (Free Pool)",
+      "category": "tier1_free_pool",
+      "dialect": "openai",
+      "base_url": "https://llm.chutes.ai",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier1_free",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "chutes-ephemeral-inference",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": false,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "openai-direct",
+      "display_name": "OpenAI API",
+      "category": "tier2_frontier_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.openai.com",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "openai-api-zdr-no-train",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "contract_tested"
+    },
+    {
+      "provider_id": "anthropic-direct",
+      "display_name": "Anthropic Messages API",
+      "category": "tier2_frontier_cloud",
+      "dialect": "anthropic",
+      "base_url": "https://api.anthropic.com",
+      "endpoint_path": "/v1/messages",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "anthropic-commercial-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "contract_tested"
+    },
+    {
+      "provider_id": "google-gemini-paid",
+      "display_name": "Google Gemini Developer API (Paid)",
+      "category": "tier2_frontier_cloud",
+      "dialect": "gemini",
+      "base_url": "https://generativelanguage.googleapis.com",
+      "endpoint_path": "/v1beta/models/{model}:generateContent",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "google-gemini-paid-no-train",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "contract_tested"
+    },
+    {
+      "provider_id": "google-vertex-gemini",
+      "display_name": "Google Cloud Vertex AI (Gemini)",
+      "category": "tier2_frontier_cloud",
+      "dialect": "gemini",
+      "base_url": "https://us-central1-aiplatform.googleapis.com",
+      "endpoint_path": "/v1/projects/{project}/locations/us-central1/publishers/google/models/{model}:generateContent",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "gcp-vertex-zero-data-retention",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "google-vertex-anthropic",
+      "display_name": "Google Cloud Vertex AI (Anthropic)",
+      "category": "tier2_frontier_cloud",
+      "dialect": "anthropic",
+      "base_url": "https://us-east5-aiplatform.googleapis.com",
+      "endpoint_path": "/v1/messages",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "gcp-vertex-anthropic-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "aws-bedrock-anthropic",
+      "display_name": "AWS Bedrock (Anthropic Messages)",
+      "category": "tier2_frontier_cloud",
+      "dialect": "anthropic",
+      "base_url": "https://bedrock-runtime.us-east-1.amazonaws.com",
+      "endpoint_path": "/v1/messages",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "aws-bedrock-zero-retention",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "azure-openai",
+      "display_name": "Azure OpenAI Service",
+      "category": "tier2_frontier_cloud",
+      "dialect": "openai",
+      "base_url": "https://openai-gateway.openai.azure.com",
+      "endpoint_path": "/openai/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "azure-openai-abuse-monitoring-opt-out",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "azure-ai-foundry-anthropic",
+      "display_name": "Azure AI Foundry (Anthropic)",
+      "category": "tier2_frontier_cloud",
+      "dialect": "anthropic",
+      "base_url": "https://models.services.ai.azure.com",
+      "endpoint_path": "/v1/messages",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "azure-foundry-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "xai-grok",
+      "display_name": "xAI Grok API",
+      "category": "tier2_frontier_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.x.ai",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "xai-enterprise-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "deepseek-direct",
+      "display_name": "DeepSeek API",
+      "category": "tier2_frontier_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.deepseek.com",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "deepseek-api-privacy-policy",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": false,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "mistral-la-plateforme",
+      "display_name": "Mistral La Plateforme (Paid)",
+      "category": "tier2_frontier_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.mistral.ai",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "mistral-paid-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "cohere-production",
+      "display_name": "Cohere Production API",
+      "category": "tier2_frontier_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.cohere.com",
+      "endpoint_path": "/compatibility/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "cohere-production-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "perplexity-sonar",
+      "display_name": "Perplexity Sonar API",
+      "category": "tier2_frontier_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.perplexity.ai",
+      "endpoint_path": "/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "perplexity-api-zero-retention",
+      "capabilities": {
+        "streaming": true,
+        "tools": false,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "ai21-studio",
+      "display_name": "AI21 Studio Jamba API",
+      "category": "tier2_frontier_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.ai21.com",
+      "endpoint_path": "/studio/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "ai21-enterprise-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": false,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "together-ai",
+      "display_name": "Together AI",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.together.xyz",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "together-zdr-endpoint",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "fireworks-ai",
+      "display_name": "Fireworks AI",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.fireworks.ai",
+      "endpoint_path": "/inference/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "fireworks-zero-retention",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "deepinfra",
+      "display_name": "DeepInfra",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.deepinfra.com",
+      "endpoint_path": "/v1/openai/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "deepinfra-no-prompt-storage",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "openrouter-paid",
+      "display_name": "OpenRouter (Paid ZDR)",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://openrouter.ai",
+      "endpoint_path": "/api/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "openrouter-zdr-enforce",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "groq-paid",
+      "display_name": "Groq Cloud (Paid)",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.groq.com",
+      "endpoint_path": "/openai/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "groq-enterprise-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "cerebras-paid",
+      "display_name": "Cerebras Inference (Paid)",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.cerebras.ai",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "cerebras-enterprise-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": false,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "sambanova-paid",
+      "display_name": "SambaNova Cloud (Paid)",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.sambanova.ai",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "sambanova-enterprise-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "replicate-openai",
+      "display_name": "Replicate Inference",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.replicate.com",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "replicate-private-deployment-zpr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "baseten-inference",
+      "display_name": "Baseten Model APIs",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://inference.baseten.co",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "baseten-hipaa-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "novita-ai",
+      "display_name": "Novita AI",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.novita.ai",
+      "endpoint_path": "/v3/openai/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "novita-no-training-api",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "hyperbolic-labs",
+      "display_name": "Hyperbolic Inference",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.hyperbolic.xyz",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "hyperbolic-stateless-api",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "nebius-studio",
+      "display_name": "Nebius AI Studio",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.studio.nebius.com",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "nebius-eu-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "lambda-inference",
+      "display_name": "Lambda Inference API",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.lambda.ai",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "lambda-zero-retention",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "parasail-ai",
+      "display_name": "Parasail Serverless",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.parasail.io",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "parasail-stateless-zpr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "featherless-ai",
+      "display_name": "Featherless AI",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.featherless.ai",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "featherless-no-logging",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": false,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "kluster-ai",
+      "display_name": "Kluster AI",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.kluster.ai",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "kluster-zero-retention",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "friendli-ai",
+      "display_name": "FriendliAI Serverless",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.friendli.ai",
+      "endpoint_path": "/serverless/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "friendli-enterprise-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "lepton-ai",
+      "display_name": "Lepton AI",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.lepton.ai",
+      "endpoint_path": "/api/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "lepton-api-zpr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "inference-net",
+      "display_name": "Inference.net",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.inference.net",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "inference-net-zpr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "venice-ai",
+      "display_name": "Venice AI Private API",
+      "category": "openai_compat_cloud",
+      "dialect": "openai",
+      "base_url": "https://api.venice.ai",
+      "endpoint_path": "/api/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "venice-zero-retention",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "scaleway-eu",
+      "display_name": "Scaleway Generative APIs (EU)",
+      "category": "regional_sovereign",
+      "dialect": "openai",
+      "base_url": "https://api.scaleway.ai",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "scaleway-eu-gdpr-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "ovhcloud-eu",
+      "display_name": "OVHcloud AI Endpoints (EU)",
+      "category": "regional_sovereign",
+      "dialect": "openai",
+      "base_url": "https://oai.endpoints.kepler.ai.cloud.ovh.net",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "ovhcloud-secnumcloud-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "ionos-de",
+      "display_name": "IONOS AI Model Hub (DE)",
+      "category": "regional_sovereign",
+      "dialect": "openai",
+      "base_url": "https://openai.inference.de-txl.ionos.com",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "ionos-germany-gdpr-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "aleph-alpha-eu",
+      "display_name": "Aleph Alpha Pharia (EU)",
+      "category": "regional_sovereign",
+      "dialect": "openai",
+      "base_url": "https://api.aleph-alpha.com",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "enterprise_zero_retention",
+      "zpr_policy_ref": "aleph-alpha-sovereign-zdr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": false,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "alibaba-dashscope-intl",
+      "display_name": "Alibaba Cloud Model Studio (Intl)",
+      "category": "regional_sovereign",
+      "dialect": "openai",
+      "base_url": "https://dashscope-intl.aliyuncs.com",
+      "endpoint_path": "/compatible-mode/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "dashscope-intl-api-no-train",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "moonshot-kimi",
+      "display_name": "Moonshot AI Kimi",
+      "category": "regional_sovereign",
+      "dialect": "openai",
+      "base_url": "https://api.moonshot.ai",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "moonshot-api-zpr",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "zhipu-glm",
+      "display_name": "Zhipu AI GLM",
+      "category": "regional_sovereign",
+      "dialect": "openai",
+      "base_url": "https://open.bigmodel.cn",
+      "endpoint_path": "/api/paas/v4/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "zhipu-api-opt-out",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "minimax-global",
+      "display_name": "MiniMax Global API",
+      "category": "regional_sovereign",
+      "dialect": "openai",
+      "base_url": "https://api.minimax.io",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "minimax-api-no-train",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "stepfun-ai",
+      "display_name": "StepFun API",
+      "category": "regional_sovereign",
+      "dialect": "openai",
+      "base_url": "https://api.stepfun.com",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "stepfun-api-opt-out",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "siliconflow-global",
+      "display_name": "SiliconFlow Global",
+      "category": "regional_sovereign",
+      "dialect": "openai",
+      "base_url": "https://api.siliconflow.com",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "tier2_paid",
+      "local_loopback": false,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "api_opt_out",
+      "zpr_policy_ref": "siliconflow-api-opt-out",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "ollama",
+      "display_name": "Ollama Local Engine",
+      "category": "local_loopback_engine",
+      "dialect": "ollama",
+      "base_url": "http://127.0.0.1:11434",
+      "endpoint_path": "/api/chat",
+      "cost_tier": "local_node",
+      "local_loopback": true,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "local_loopback_only",
+      "zpr_policy_ref": "local-loopback-zero-egress",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "contract_tested"
+    },
+    {
+      "provider_id": "vllm",
+      "display_name": "vLLM Local Server",
+      "category": "local_loopback_engine",
+      "dialect": "openai",
+      "base_url": "http://127.0.0.1:8000",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "local_node",
+      "local_loopback": true,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "local_loopback_only",
+      "zpr_policy_ref": "local-loopback-zero-egress",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "contract_tested"
+    },
+    {
+      "provider_id": "lmstudio",
+      "display_name": "LM Studio Local Server",
+      "category": "local_loopback_engine",
+      "dialect": "openai",
+      "base_url": "http://127.0.0.1:1234",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "local_node",
+      "local_loopback": true,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "local_loopback_only",
+      "zpr_policy_ref": "local-loopback-zero-egress",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "llamacpp",
+      "display_name": "llama.cpp Server",
+      "category": "local_loopback_engine",
+      "dialect": "openai",
+      "base_url": "http://127.0.0.1:8080",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "local_node",
+      "local_loopback": true,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "local_loopback_only",
+      "zpr_policy_ref": "local-loopback-zero-egress",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "sglang",
+      "display_name": "SGLang Local Runtime",
+      "category": "local_loopback_engine",
+      "dialect": "openai",
+      "base_url": "http://127.0.0.1:30000",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "local_node",
+      "local_loopback": true,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "local_loopback_only",
+      "zpr_policy_ref": "local-loopback-zero-egress",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    },
+    {
+      "provider_id": "mlx",
+      "display_name": "MLX LM Local Server",
+      "category": "local_loopback_engine",
+      "dialect": "openai",
+      "base_url": "http://127.0.0.1:8081",
+      "endpoint_path": "/v1/chat/completions",
+      "cost_tier": "local_node",
+      "local_loopback": true,
+      "zpr_opt_out_supported": true,
+      "zpr_isolation_mode": "local_loopback_only",
+      "zpr_policy_ref": "local-loopback-zero-egress",
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "vision": true,
+        "structured_json": true
+      },
+      "verification_tier": "configured"
+    }
+  ]
+}

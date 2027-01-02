@@ -82,10 +82,12 @@ openssl rand -hex 32      # -> KAIREM_AUDIT_HMAC_SECRET (64-char hex)
 openssl rand -hex 24      # -> POSTGRES_PASSWORD
 openssl rand -hex 24      # -> REDIS_PASSWORD
 ```
-Set internal container connection strings in `/opt/kairem/.env`:
+Set internal container connection strings and runtime web settings in `/opt/kairem/.env`:
 - `DATABASE_URL=postgres://kairem:<POSTGRES_PASSWORD>@postgres:5432/kairem`
 - `REDIS_URL=redis://:<REDIS_PASSWORD>@redis:6379/0`
 - `KAIREM_IMAGE_TAG=<pinned-release-tag>` (never `:latest`)
+- `KAIREM_PUBLIC_API_BASE_URL=https://api.kairem.com` (read at runtime by `kairem-web` `/api/config` so the same GHCR image works across staging/production without rebuilding; `KAIREM_DEMO_MODE` stays hard-pinned to `"false"` in `compose.prod.yml`)
+- Optional `KAIREM_TUNNEL_BIND_ADDR` when isolating `kairem-node` WSS ingress onto a dedicated bind address (`KAIREM_MODE=production` is set by `compose.prod.yml`)
 
 ### 3.2 Secret Rotation Procedure
 - **`POSTGRES_PASSWORD` / `REDIS_PASSWORD`:** Update the database/Redis credential first, update `.env`, and recreate `kairem-gateway` (`docker compose --env-file .env -f compose.prod.yml up -d --no-deps --force-recreate kairem-gateway`).
@@ -95,7 +97,13 @@ Set internal container connection strings in `/opt/kairem/.env`:
 
 ---
 
-## 4. Initial Deploy & PostgreSQL 16 Migrations
+## 4. Image Publishing (GHCR), Initial Deploy & PostgreSQL 16 Migrations
+
+### 4.0 Building & Publishing Pinned GHCR Images
+Release images (`ghcr.io/duyendojhs/kairem-gateway` and `ghcr.io/duyendojhs/kairem-web`) are built and attested by [`.github/workflows/release-images.yml`](../../.github/workflows/release-images.yml):
+- **Automatic release publish:** Pushing a semver tag (`v*`, e.g. `v0.1.0`) builds `linux/amd64` images from `infra/docker/gateway.Dockerfile` and `infra/docker/frontend.Dockerfile`, publishes semver + `sha-*` tags to GHCR, and attaches SLSA provenance (`mode=max`) and SBOM attestations.
+- **Manual dry-run or controlled publish:** Trigger `workflow_dispatch` with `publish: false` (default) to verify Docker builds without pushing, or set `publish: true` (with optional `image_tag` override) to push a pinned release tag.
+- On the VPS, pin `KAIREM_IMAGE_TAG` in `/opt/kairem/.env` to the published tag (never `:latest`) before pulling images.
 
 ### 4.1 Pre-Flight Validation
 Validate Compose syntax, strict `:?` secret contracts, and non-root hardening before starting containers:
@@ -144,7 +152,7 @@ docker compose --env-file /opt/kairem/.env -f compose.prod.yml --profile tunnel 
 ## 5. Health Checks, Monitoring & Backup/Restore
 
 ### 5.1 Health Endpoints & Container Readiness
-Verify every service reports `healthy` without opening any host port:
+`compose.prod.yml` wires `kairem-gateway`'s Docker `healthcheck` directly to `/readyz` (never `/healthz`) so `kairem-web` (`depends_on: kairem-gateway: condition: service_healthy`) waits until PostgreSQL 16 and Redis 7 readiness probes succeed before serving traffic. Verify liveness, readiness, and runtime web config without opening any host port:
 ```bash
 docker compose --env-file /opt/kairem/.env -f compose.prod.yml exec -T kairem-gateway \
   curl -fsS http://127.0.0.1:8080/healthz
@@ -152,6 +160,8 @@ docker compose --env-file /opt/kairem/.env -f compose.prod.yml exec -T kairem-ga
   curl -fsS http://127.0.0.1:8080/readyz
 docker compose --env-file /opt/kairem/.env -f compose.prod.yml exec -T kairem-web \
   node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1))"
+docker compose --env-file /opt/kairem/.env -f compose.prod.yml exec -T kairem-web \
+  node -e "fetch('http://127.0.0.1:3000/api/config').then(r=>r.json()).then(c=>{console.log(c);process.exit(c.apiBaseUrl?0:1)})"
 ```
 Monitor container health status, restart counts, `kairem-gateway` latency/error rates, `kairem.settlement_outbox` pending row depth, and Cloudflare Tunnel connector status.
 
