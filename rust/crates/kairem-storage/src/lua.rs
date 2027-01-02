@@ -662,13 +662,11 @@ fn sha1_hex(data: &[u8]) -> String {
     let mut h4: u32 = 0xc3d2_e1f0;
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
+    let total_len = (data.len() + 9).div_ceil(64) * 64;
+    let mut padded = vec![0_u8; total_len];
+    padded[..data.len()].copy_from_slice(data);
+    padded[data.len()] = 0x80;
+    padded[total_len - 8..].copy_from_slice(&bit_len.to_be_bytes());
 
     for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0_u32; 80];
