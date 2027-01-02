@@ -1,0 +1,119 @@
+name: Release Container Images
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Push built images to GHCR (false = dry-run build only)"
+        type: boolean
+        required: false
+        default: false
+      image_tag:
+        description: "Optional explicit image tag override (e.g. 0.1.0-rc.1)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-images:
+    name: Build & Publish (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [kairem-gateway, kairem-web]
+        include:
+          - service: kairem-gateway
+            dockerfile: infra/docker/gateway.Dockerfile
+            build_args: ""
+          - service: kairem-web
+            dockerfile: infra/docker/frontend.Dockerfile
+            build_args: "NEXT_PUBLIC_API_BASE_URL=https://api.kairem.com"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Determine publish mode and tag override
+        id: publish-flag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          should_push="false"
+          if [[ "$EVENT_NAME" == "push" || "$INPUT_PUBLISH" == "true" ]]; then
+            should_push="true"
+          fi
+          if [[ -n "$INPUT_IMAGE_TAG" ]]; then
+            if [[ ! "$INPUT_IMAGE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ || "${INPUT_IMAGE_TAG,,}" == "latest" ]]; then
+              echo "ERROR: invalid or forbidden image_tag '$INPUT_IMAGE_TAG'" >&2
+              exit 1
+            fi
+          fi
+          if [[ "$should_push" == "true" ]]; then
+            provenance="mode=max"
+            sbom="true"
+          else
+            provenance="false"
+            sbom="false"
+          fi
+          {
+            echo "should_push=${should_push}"
+            echo "image_tag=${INPUT_IMAGE_TAG}"
+            echo "provenance=${provenance}"
+            echo "sbom=${sbom}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        if: steps.publish-flag.outputs.should_push == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata and OCI labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/duyendojhs/${{ matrix.service }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=${{ steps.publish-flag.outputs.image_tag }},enable=${{ steps.publish-flag.outputs.image_tag != '' }}
+
+      - name: Build and optionally push container image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: ${{ steps.publish-flag.outputs.should_push }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ matrix.build_args }}
+          provenance: ${{ steps.publish-flag.outputs.provenance }}
+          sbom: ${{ steps.publish-flag.outputs.sbom }}

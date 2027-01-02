@@ -22,7 +22,10 @@ REQUIRED_ENV_VARS = (
     "CLOUDFLARE_TUNNEL_TOKEN",
     "KAIREM_IMAGE_TAG",
     "KAIREM_GATEWAY_BIND_ADDR",
+    "KAIREM_TUNNEL_BIND_ADDR",
     "KAIREM_WEB_PORT",
+    "KAIREM_PUBLIC_API_BASE_URL",
+    "KAIREM_DEMO_MODE",
     "NEXT_PUBLIC_API_BASE_URL",
 )
 STRICT_REQUIRED_VARS = frozenset(
@@ -43,8 +46,9 @@ REQUIRED_TMPFS = {
     "kairem-gateway": (CONTAINER_TMP_MOUNT,),
     "kairem-web": (CONTAINER_TMP_MOUNT, "/app/.next/cache"),
 }
-NO_PORTS_PROD_SERVICES = frozenset({"postgres", "redis", *HARDENED_PROD_SERVICES})
+NO_PORTS_PROD_SERVICES = frozenset({"postgres", "redis", "cloudflared", *HARDENED_PROD_SERVICES})
 ROOT_USER_RE = re.compile(r"^(?:0|root)(?::|$)|:(?:0|root)$", re.IGNORECASE)
+DEMO_MODE_KEY_RE = re.compile(r"^KAIREM_DEMO_MODE\s*[:=]\s*(.+?)\s*$")
 FLOW_ITEM_RE = re.compile(r"""'[^']*'|"[^"]*"|[^,\s][^,]*""")
 SECRET_TOKEN_PATTERNS = (
     re.compile(r"\bsk-live-[A-Za-z0-9_-]+\b"),
@@ -149,6 +153,22 @@ def _service_scalars(svc_lines: list[tuple[int, str]]) -> dict[str, str]:
     return scalars
 
 
+def _section_lines(svc_lines: list[tuple[int, str]], key: str) -> tuple[bool, list[str]]:
+    base = min((i for i, _ in svc_lines), default=-1)
+    found, in_sec, lines = False, False, []
+    prefix = f"{key}:"
+    for indent, stripped in svc_lines:
+        if indent == base:
+            in_sec = stripped == prefix or stripped.startswith(prefix + " ")
+            if in_sec:
+                found = True
+                if rest := stripped[len(prefix):].strip():
+                    lines.append(rest)
+        elif in_sec:
+            lines.append(stripped)
+    return found, lines
+
+
 def _validate_hardened_prod_services(
     label: str, services: dict[str, list[tuple[int, str]]], errors: list[str]
 ) -> None:
@@ -178,6 +198,20 @@ def _validate_hardened_prod_services(
         for req_mount in REQUIRED_TMPFS[svc]:
             if req_mount not in tmpfs_targets:
                 errors.append(f"{label}: service '{svc}' must mount tmpfs at {req_mount}")
+        if svc == "kairem-gateway":
+            has_hc, hc_lines = _section_lines(svc_lines, "healthcheck")
+            hc_text = "\n".join(hc_lines)
+            if not has_hc or "/readyz" not in hc_text or "/healthz" in hc_text:
+                errors.append(f"{label}: service 'kairem-gateway' must define healthcheck referencing /readyz (never /healthz)")
+        if svc == "kairem-web":
+            _, env_lines = _section_lines(svc_lines, "environment")
+            demo_vals = [
+                _unquote(m.group(1)).lower()
+                for raw_env in env_lines
+                if (m := DEMO_MODE_KEY_RE.match(_unquote(raw_env[1:].lstrip() if raw_env.startswith("-") else raw_env)))
+            ]
+            if not demo_vals or any(v != "false" for v in demo_vals):
+                errors.append(f"{label}: service 'kairem-web' must explicitly pin KAIREM_DEMO_MODE to literal false")
 
 
 def _check_secret_tokens(label: str, text: str, errors: list[str]) -> None:
@@ -280,16 +314,22 @@ def run_self_tests() -> int:
         "    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n"
         "    tmpfs:\n      - /tmp:rw,noexec,nosuid,size=64m\n"
         "    environment:\n"
+        "      KAIREM_MODE: production\n"
+        "      KAIREM_TUNNEL_BIND_ADDR: ${KAIREM_TUNNEL_BIND_ADDR:-}\n"
         "      DATABASE_URL: ${DATABASE_URL:?set db}\n"
         "      REDIS_URL: ${REDIS_URL:?set redis}\n"
         "      KAIREM_MASTER_ENCRYPTION_KEY: ${KAIREM_MASTER_ENCRYPTION_KEY:?set key}\n"
         "      KAIREM_API_KEY_HMAC_SECRET: ${KAIREM_API_KEY_HMAC_SECRET:?set api}\n"
         "      KAIREM_AUDIT_HMAC_SECRET: ${KAIREM_AUDIT_HMAC_SECRET:?set audit}\n"
+        "    healthcheck:\n"
+        "      test: [\"CMD\", \"curl\", \"-fsS\", \"http://127.0.0.1:8080/readyz\"]\n"
         "  kairem-web:\n    image: ghcr.io/duyendojhs/kairem-web:${KAIREM_IMAGE_TAG:-0.1.0}\n"
         "    user: \"10001:10001\"\n    read_only: true\n    mem_limit: 512m\n    cpus: 1.0\n"
         "    cap_drop: [\"ALL\"]\n    security_opt: [\"no-new-privileges:true\"]\n"
         "    tmpfs: [\"/tmp:rw,noexec,nosuid,size=64m\", \"/app/.next/cache:rw,noexec,nosuid,size=64m\"]\n"
         "    environment:\n"
+        "      KAIREM_PUBLIC_API_BASE_URL: ${KAIREM_PUBLIC_API_BASE_URL:-https://api.kairem.com}\n"
+        "      KAIREM_DEMO_MODE: \"false\"\n"
         "      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-https://api.kairem.com}\n"
         "  cloudflared:\n    image: cloudflare/cloudflared:2025.11.1\n    environment:\n"
         "      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN}\n"
@@ -317,6 +357,7 @@ def run_self_tests() -> int:
         ("unit_comment_nested_quotes", _strip_inline_comment('k: "a\'b" # c') == 'k: "a\'b"' and _strip_inline_comment("k: 'a\"b' # c") == "k: 'a\"b'"),
         ("unit_unquote_empty", _unquote('""') == "" and _unquote("''") == ""),
         ("unit_parse_services_boundaries", _parse_services(["services:", "  - stray", "  app:", "    image: x:1", "  ignored: {}"]) == {"app": [(4, "image: x:1")]}),
+        ("unit_section_lines_inline_and_block", _section_lines([(4, "healthcheck: {test: /readyz}"), (4, "image: x:1")], "healthcheck") == (True, ["{test: /readyz}"]) and _section_lines([(4, "healthcheck:"), (6, "test: /readyz"), (4, "image: x:1")], "healthcheck") == (True, ["test: /readyz"])),
     ]
 
     cases = [
@@ -335,6 +376,17 @@ def run_self_tests() -> int:
         ("neg_prod_db_non_db_port", check(env, dev, prod.replace("postgres:16.6-alpine\n", 'postgres:16.6-alpine\n    ports: ["8080:8080"]\n')), "must not declare ports"),
         ("neg_prod_gateway_ports", check(env, dev, prod.replace("kairem-gateway:\n", 'kairem-gateway:\n    ports: ["8080:8080"]\n')), "service 'kairem-gateway' must not declare ports"),
         ("neg_prod_web_ports", check(env, dev, prod.replace("kairem-web:\n", 'kairem-web:\n    ports:\n      - "3000:3000"\n')), "service 'kairem-web' must not declare ports"),
+        ("neg_prod_cloudflared_ports", check(env, dev, prod.replace("cloudflared:\n", 'cloudflared:\n    ports: ["8080:8080"]\n')), "service 'cloudflared' must not declare ports"),
+        ("neg_prod_gateway_missing_healthcheck", check(env, dev, prod.replace('    healthcheck:\n      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]\n', "")), "must define healthcheck referencing /readyz"),
+        ("neg_prod_gateway_healthz_only", check(env, dev, prod.replace("http://127.0.0.1:8080/readyz", "http://127.0.0.1:8080/healthz")), "must define healthcheck referencing /readyz"),
+        ("neg_prod_gateway_healthz_and_readyz", check(env, dev, prod.replace("http://127.0.0.1:8080/readyz", "http://127.0.0.1:8080/readyz || http://127.0.0.1:8080/healthz")), "must define healthcheck referencing /readyz"),
+        ("neg_prod_web_demo_mode_missing", check(env, dev, prod.replace('      KAIREM_DEMO_MODE: "false"\n', "")), "must explicitly pin KAIREM_DEMO_MODE to literal false"),
+        ("neg_prod_web_demo_mode_map_true", check(env, dev, prod.replace('KAIREM_DEMO_MODE: "false"', 'KAIREM_DEMO_MODE: "true"')), "must explicitly pin KAIREM_DEMO_MODE to literal false"),
+        ("neg_prod_web_demo_mode_one", check(env, dev, prod.replace('KAIREM_DEMO_MODE: "false"', 'KAIREM_DEMO_MODE: "1"')), "must explicitly pin KAIREM_DEMO_MODE to literal false"),
+        ("neg_prod_web_demo_mode_yes", check(env, dev, prod.replace('KAIREM_DEMO_MODE: "false"', 'KAIREM_DEMO_MODE: "yes"')), "must explicitly pin KAIREM_DEMO_MODE to literal false"),
+        ("neg_prod_web_demo_mode_list_true", check(env, dev, prod.replace('      KAIREM_DEMO_MODE: "false"', '      - "KAIREM_DEMO_MODE=true"')), "must explicitly pin KAIREM_DEMO_MODE to literal false"),
+        ("neg_prod_web_demo_mode_unpinned_var", check(env, dev, prod.replace('KAIREM_DEMO_MODE: "false"', "KAIREM_DEMO_MODE: ${KAIREM_DEMO_MODE}")), "must explicitly pin KAIREM_DEMO_MODE to literal false"),
+        ("neg_prod_web_demo_mode_fallback_false", check(env, dev, prod.replace('KAIREM_DEMO_MODE: "false"', "KAIREM_DEMO_MODE: ${KAIREM_DEMO_MODE:-false}")), "must explicitly pin KAIREM_DEMO_MODE to literal false"),
         ("neg_missing_hardened_web", check(env, dev, prod.replace("  kairem-web:", "  other-web:")), "missing required hardened service 'kairem-web'"),
         ("neg_prod_read_only_false", check(env, dev, prod.replace("read_only: true", "read_only: false", 1)), "service 'kairem-gateway' must set read_only: true"),
         ("neg_prod_nested_read_only_spoof", check(env, dev, prod.replace("    read_only: true\n", "", 1).replace("    environment:\n", "    environment:\n      read_only: true\n", 1)), "service 'kairem-gateway' must set read_only: true"),

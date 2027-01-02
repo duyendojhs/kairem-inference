@@ -87,6 +87,7 @@ jobs:
             oracle:
               - 'ml/**'
               - 'benchmarks/**'
+              - 'docs/04-quality/provider-catalog.json'
               - 'rust/crates/kairem-ir/**'
               - 'rust/crates/kairem-sse/**'
               - 'rust/crates/kairem-security/**'

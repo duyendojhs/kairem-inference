@@ -59,7 +59,9 @@ services:
     mem_limit: 512m
     cpus: 2.0
     environment:
+      KAIREM_MODE: production
       KAIREM_GATEWAY_BIND_ADDR: ${KAIREM_GATEWAY_BIND_ADDR:-0.0.0.0:8080}
+      KAIREM_TUNNEL_BIND_ADDR: ${KAIREM_TUNNEL_BIND_ADDR:-}
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
       REDIS_URL: ${REDIS_URL:?set REDIS_URL}
       KAIREM_MASTER_ENCRYPTION_KEY: ${KAIREM_MASTER_ENCRYPTION_KEY:?set KAIREM_MASTER_ENCRYPTION_KEY}
@@ -74,7 +76,7 @@ services:
       - kairem_internal
       - kairem_edge
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
       interval: 15s
       timeout: 3s
       retries: 5
@@ -99,6 +101,8 @@ services:
       PORT: ${KAIREM_WEB_PORT:-3000}
       HOSTNAME: 0.0.0.0
       NEXT_TELEMETRY_DISABLED: "1"
+      KAIREM_PUBLIC_API_BASE_URL: ${KAIREM_PUBLIC_API_BASE_URL:-https://api.kairem.com}
+      KAIREM_DEMO_MODE: "false"
       NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-https://api.kairem.com}
     depends_on:
       kairem-gateway:

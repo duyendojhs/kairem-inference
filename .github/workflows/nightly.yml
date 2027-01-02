@@ -72,7 +72,7 @@ jobs:
             --rust-bin target/release/examples/oracle_harness \
             --concurrencies 1,8,32 \
             --requests 120
-      - name: Run 62-provider protocol conformance probe & zero-skip JUnit check
+      - name: Run offline 62-provider catalog conformance probe & I-13 JUnit zero-skip
         run: |
           set -euo pipefail
           python3 benchmarks/rust-vs-python/provider_probe.py --self-test
