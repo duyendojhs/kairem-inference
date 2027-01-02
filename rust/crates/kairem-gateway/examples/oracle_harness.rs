@@ -1035,10 +1035,10 @@ fn run_bench(case: BenchCase, samples: usize) -> Result<(), String> {
                 .build()
                 .map_err(|err| format!("failed to build tokio runtime: {err}"))?;
 
-            let run_once = || -> Result<B4Output, String> {
-                let store = InMemoryQuotaStore::new();
-                let router = Router::with_virtual_clock(handle.clone(), store.clone());
-                rt.block_on(async {
+            let (last, elapsed_total) = rt.block_on(async {
+                let run_once = || async {
+                    let store = InMemoryQuotaStore::new();
+                    let router = Router::with_virtual_clock(handle.clone(), store.clone());
                     let call1 = run_b4_call(&router, tenant, &fixture.call1, FIXED_NOW_MS).await?;
                     let call2 =
                         run_b4_call(&router, tenant, &fixture.call2, FIXED_NOW_MS + 1).await?;
@@ -1046,24 +1046,26 @@ fn run_bench(case: BenchCase, samples: usize) -> Result<(), String> {
                         .budget_snapshot(tenant)
                         .await
                         .map_err(|err| format!("B4 snapshot failed: {err}"))?;
-                    Ok(B4Output {
+                    Ok::<B4Output, String>(B4Output {
                         call1,
                         call2,
                         spent_micro_usd: snap.spent_micro_usd,
                     })
-                })
-            };
+                };
 
-            let mut last = run_once()?;
+                let mut last = run_once().await?;
 
-            let start = Instant::now();
-            for _ in 0..samples {
-                let iter_start = Instant::now();
-                last = black_box(run_once()?);
-                let elapsed = u64::try_from(iter_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                latencies.push(elapsed);
-            }
-            total_ns = start.elapsed().as_nanos().max(1);
+                let start = Instant::now();
+                for _ in 0..samples {
+                    let iter_start = Instant::now();
+                    last = black_box(run_once().await?);
+                    let elapsed =
+                        u64::try_from(iter_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    latencies.push(elapsed);
+                }
+                Ok::<(B4Output, u128), String>((last, start.elapsed().as_nanos().max(1)))
+            })?;
+            total_ns = elapsed_total;
             let mut encoded = serde_json::to_vec(&last)
                 .map_err(|err| format!("failed to serialize B4 output: {err}"))?;
             encoded.push(b'\n');
