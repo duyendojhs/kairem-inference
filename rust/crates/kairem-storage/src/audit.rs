@@ -429,15 +429,22 @@ mod tests {
         let e1 = store
             .append(&ctx_a, "byok.create", Uuid::from_u128(10), 100)
             .unwrap();
+        assert_eq!(e1.hmac_key_version(), 1);
         store
             .rotate_key(AuditHmacKey::new(2, Zeroizing::new([0x7Fu8; 32])).unwrap())
             .unwrap();
+        assert_eq!(
+            store.rotate_key(AuditHmacKey::new(2, Zeroizing::new([0x8Fu8; 32])).unwrap()),
+            Err(AuditError::DuplicateKeyVersion)
+        );
         let e2 = store
             .append(&ctx_b, "byok.create", Uuid::from_u128(20), 200)
             .unwrap();
         let e3 = store
             .append(&ctx_a, "byok.revoke", Uuid::from_u128(10), 300)
             .unwrap();
+        assert_eq!(e2.hmac_key_version(), 2);
+        assert_eq!(e3.hmac_key_version(), 2);
 
         assert_eq!(
             store.read_only_snapshot(),
@@ -498,12 +505,30 @@ mod tests {
 
         // Regressing seq_no is rejected.
         assert_eq!(
-            anchor_store.persist_anchor(a1),
+            anchor_store.persist_anchor(a1.clone()),
             Err(AuditError::AnchorRegression {
                 prev_seq: 2,
                 next_seq: 1,
             })
         );
+
+        // Anchor seq_no bounds: 0 and > MAX_PG_BIGINT fail, exact MAX_PG_BIGINT succeeds.
+        let boundary_store = InMemoryAnchorStore::new();
+        let mut zero_seq = a1.clone();
+        zero_seq.seq_no = 0;
+        assert_eq!(
+            boundary_store.persist_anchor(zero_seq),
+            Err(AuditError::InvalidSeqNo)
+        );
+        let mut over_max = a1.clone();
+        over_max.seq_no = MAX_PG_BIGINT + 1;
+        assert_eq!(
+            boundary_store.persist_anchor(over_max),
+            Err(AuditError::InvalidSeqNo)
+        );
+        let mut exact_max = a1;
+        exact_max.seq_no = MAX_PG_BIGINT;
+        assert_eq!(boundary_store.persist_anchor(exact_max), Ok(()));
 
         let verifier_ring = AnchorVerifierRing::new(signer.verifying_key());
         let snapshot = chain.read_only_snapshot();

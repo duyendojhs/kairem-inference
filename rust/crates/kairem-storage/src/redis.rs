@@ -181,9 +181,13 @@ pub async fn ready(client: &Client, deadline: Duration) -> bool {
 mod tests {
     use super::*;
 
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::collections::HashSet;
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
     use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
+    use std::time::Instant;
     use tokio::net::TcpListener;
 
     fn read_resp_command(reader: &mut BufReader<StdTcpStream>) -> Option<Vec<String>> {
@@ -206,32 +210,76 @@ mod tests {
         Some(args)
     }
 
-    fn spawn_mock_redis(
-        handler: impl Fn(&[String]) -> &'static [u8] + Send + 'static,
-    ) -> (u16, thread::JoinHandle<()>) {
-        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            let Ok(reader_stream) = stream.try_clone() else {
-                return;
-            };
-            let mut reader = BufReader::new(reader_stream);
-            while let Some(args) = read_resp_command(&mut reader) {
-                let is_ping = matches!(args.first(), Some(cmd) if cmd.eq_ignore_ascii_case("PING"));
-                let reply = handler(&args);
-                if stream.write_all(reply).is_err() || stream.flush().is_err() {
-                    break;
+    struct MockRedisServer {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<usize>>,
+    }
+
+    impl MockRedisServer {
+        fn spawn(handler: impl Fn(&[String]) -> &'static [u8] + Send + 'static) -> Self {
+            let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            if thread_stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                                return 0;
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => return 0,
+                    }
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let Ok(reader_stream) = stream.try_clone() else {
+                    return 1;
+                };
+                let mut reader = BufReader::new(reader_stream);
+                while let Some(args) = read_resp_command(&mut reader) {
+                    let is_ping =
+                        matches!(args.first(), Some(cmd) if cmd.eq_ignore_ascii_case("PING"));
+                    let reply = handler(&args);
+                    if stream.write_all(reply).is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                    if is_ping {
+                        break;
+                    }
                 }
-                if is_ping {
-                    break;
-                }
+                1
+            });
+            Self {
+                port,
+                stop,
+                handle: Some(handle),
             }
-        });
-        (port, handle)
+        }
+
+        fn port(&self) -> u16 {
+            self.port
+        }
+
+        fn finish(mut self) -> usize {
+            self.stop.store(true, Ordering::SeqCst);
+            self.handle.take().map_or(0, |h| h.join().unwrap())
+        }
+    }
+
+    impl Drop for MockRedisServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
     }
 
     #[test]
@@ -313,6 +361,23 @@ mod tests {
         assert_eq!(format!("{password}"), "[redacted]");
     }
 
+    #[test]
+    fn key_error_display_messages_are_non_empty_and_distinct() {
+        let errors = [
+            KeyError::NilTenantId,
+            KeyError::EmptyResource,
+            KeyError::ResourceTooLong,
+            KeyError::InvalidResourceCharacter,
+            KeyError::InvalidResourceDelimiter,
+        ];
+        let mut rendered = HashSet::new();
+        for error in errors {
+            let msg = error.to_string();
+            assert!(!msg.is_empty());
+            assert!(rendered.insert(msg));
+        }
+    }
+
     #[tokio::test]
     async fn stalled_or_unavailable_service_fails_readiness() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -325,26 +390,26 @@ mod tests {
 
     #[tokio::test]
     async fn noauth_reply_fails_readiness() {
-        let (port, handle) = spawn_mock_redis(|_| b"-NOAUTH Authentication required.\r\n");
-        let client = client_for_tcp("127.0.0.1", port, None).unwrap();
+        let server = MockRedisServer::spawn(|_| b"-NOAUTH Authentication required.\r\n");
+        let client = client_for_tcp("127.0.0.1", server.port(), None).unwrap();
         assert!(!ready(&client, Duration::from_secs(1)).await);
         tokio::task::yield_now().await;
-        handle.join().unwrap();
+        assert_eq!(server.finish(), 1);
     }
 
     #[tokio::test]
     async fn non_pong_reply_fails_readiness() {
-        let (port, handle) = spawn_mock_redis(|_| b"+OK\r\n");
-        let client = client_for_tcp("127.0.0.1", port, None).unwrap();
+        let server = MockRedisServer::spawn(|_| b"+OK\r\n");
+        let client = client_for_tcp("127.0.0.1", server.port(), None).unwrap();
         assert!(!ready(&client, Duration::from_secs(1)).await);
         tokio::task::yield_now().await;
-        handle.join().unwrap();
+        assert_eq!(server.finish(), 1);
     }
 
     #[tokio::test]
     async fn special_character_password_authenticates_without_url_parsing() {
         let expected = "p@ss:w/o?r#d%";
-        let (port, handle) = spawn_mock_redis(move |args| {
+        let server = MockRedisServer::spawn(move |args| {
             let cmd = args.first().map_or("", String::as_str);
             if cmd.eq_ignore_ascii_case("AUTH") {
                 if args.last().map(String::as_str) == Some(expected) {
@@ -359,9 +424,9 @@ mod tests {
             }
         });
         let password = RedisPassword::new(expected);
-        let client = client_for_tcp("127.0.0.1", port, Some(&password)).unwrap();
+        let client = client_for_tcp("127.0.0.1", server.port(), Some(&password)).unwrap();
         assert!(ready(&client, Duration::from_secs(1)).await);
         tokio::task::yield_now().await;
-        handle.join().unwrap();
+        assert_eq!(server.finish(), 1);
     }
 }
