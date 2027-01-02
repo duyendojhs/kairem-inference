@@ -166,6 +166,20 @@ kairem-node \\
         </div>
       </div>
 
+      {/* Honest Local-Session Preview Notice */}
+      <div
+        role="note"
+        aria-label="Local session preview notice"
+        className="flex items-start gap-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200"
+      >
+        <AlertTriangleIcon className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+        <span>
+          <strong className="font-semibold">Local-session preview:</strong> Node inventory, token
+          rotation previews, and revocations run in local browser session state until tenant
+          control-plane CRUD APIs are enabled. Changes are not persisted to Postgres.
+        </span>
+      </div>
+
       {/* Outbound Enrollment Generator */}
       <section
         aria-labelledby="enroll-heading"

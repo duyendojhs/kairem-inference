@@ -1,7 +1,13 @@
 "use client";
 
-import { useRef, useState } from "react";
-import { getDialectEndpoint, streamChatCompletion } from "@/lib/gateway";
+import { useEffect, useRef, useState } from "react";
+import {
+  fetchRuntimeGatewayConfig,
+  getDialectEndpoint,
+  getGatewayBaseUrl,
+  isDemoModeEnabled,
+  streamChatCompletion,
+} from "@/lib/gateway";
 import { redactSecrets } from "@/lib/redaction";
 import type { Dialect, SpendMode } from "@/lib/routing";
 import {
@@ -25,6 +31,10 @@ const DIALECT_MODELS: Readonly<Record<Dialect, string[]>> = {
 };
 
 export function ChatPlayground() {
+  const [connectionMode, setConnectionMode] = useState<"live" | "demo">(() =>
+    isDemoModeEnabled() ? "demo" : "live"
+  );
+  const [gatewayBaseUrl, setGatewayBaseUrl] = useState<string>(() => getGatewayBaseUrl());
   const [dialect, setDialect] = useState<Dialect>("openai");
   const [spendMode, setSpendMode] = useState<SpendMode>("strict-free");
   const [model, setModel] = useState<string>(DIALECT_MODELS.openai[0] ?? "gpt-4.1-mini");
@@ -41,8 +51,45 @@ export function ChatPlayground() {
   const [statusMessage, setStatusMessage] = useState<string>("Idle · Ready to stream");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  // I-02: Uncontrolled ref keeps optional API key strictly in DOM memory, never React state/localStorage
+  const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const userOverrodeModeRef = useRef<boolean>(false);
   const abortHandleRef = useRef<AbortableStreamHandle | null>(null);
   const requestSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchRuntimeGatewayConfig(controller.signal).then((config) => {
+      if (controller.signal.aborted) {
+        return;
+      }
+      setGatewayBaseUrl(config.apiBaseUrl);
+      if (!userOverrodeModeRef.current) {
+        setConnectionMode(config.demoMode ? "demo" : "live");
+      }
+    });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      abortHandleRef.current?.abort("ChatPlayground unmounted (I-08)");
+    };
+  }, []);
+
+  function handleConnectionModeChange(nextMode: "live" | "demo") {
+    if (isStreaming) {
+      return;
+    }
+    userOverrodeModeRef.current = true;
+    setConnectionMode(nextMode);
+    setErrorMessage(null);
+    setStatusMessage(
+      nextMode === "live"
+        ? `Live Gateway ready · ${gatewayBaseUrl}`
+        : "Offline Demo (Explicit) ready · deterministic local frames"
+    );
+  }
 
   function handleDialectChange(nextDialect: Dialect) {
     setDialect(nextDialect);
@@ -83,13 +130,18 @@ export function ChatPlayground() {
     setErrorMessage(null);
     setStatusMessage(`Streaming ${dialect.toUpperCase()} -> ${endpointPath}`);
 
+    const useLiveGateway = connectionMode === "live";
+    const apiKey = useLiveGateway ? apiKeyInputRef.current?.value : undefined;
+
     const result = await streamChatCompletion({
       dialect,
       spendMode,
       model,
       prompt: trimmed,
       signal: handle.signal,
-      useLiveGateway: false,
+      apiKey,
+      baseUrl: gatewayBaseUrl,
+      useLiveGateway,
       onChunk(chunk) {
         if (requestSeqRef.current !== seq) {
           return;
@@ -128,12 +180,12 @@ export function ChatPlayground() {
     }
 
     setIsStreaming(false);
-    if (result.errorMessage) {
-      setErrorMessage(redactSecrets(result.errorMessage));
-      setStatusMessage("Request failed (redacted per I-02)");
-    } else if (result.aborted || handle.isAborted()) {
+    if (result.aborted || handle.isAborted()) {
       setAborted(true);
       setStatusMessage("Aborted immediately via AbortController (I-08 < 50ms)");
+    } else if (result.errorMessage) {
+      setErrorMessage(redactSecrets(result.errorMessage));
+      setStatusMessage("Request failed (redacted per I-02)");
     } else {
       setStatusMessage(`Completed (${result.transport}) · ZPR strict enforced`);
     }
@@ -151,9 +203,28 @@ export function ChatPlayground() {
           </h1>
         </div>
 
-        <div className="inline-flex items-center gap-2 rounded-md border border-[var(--color-accent)]/40 bg-[var(--color-card)] px-3 py-1.5 font-mono text-xs text-[var(--color-accent)]">
-          <ShieldCheckIcon className="h-4 w-4" />
-          <span>X-Kairem-ZPR: strict (0 prompt persistence)</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            data-testid="connection-mode-badge"
+            className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 font-mono text-xs ${
+              connectionMode === "live"
+                ? "border-[var(--color-accent)]/40 bg-[var(--color-card)] text-[var(--color-accent)]"
+                : "border-amber-500/40 bg-[var(--color-card)] text-amber-300"
+            }`}
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                connectionMode === "live" ? "bg-[var(--color-accent)]" : "bg-amber-400"
+              }`}
+              aria-hidden="true"
+            />
+            <span>{connectionMode === "live" ? "Live Gateway" : "Offline Demo (Explicit)"}</span>
+          </span>
+
+          <div className="inline-flex items-center gap-2 rounded-md border border-[var(--color-accent)]/40 bg-[var(--color-card)] px-3 py-1.5 font-mono text-xs text-[var(--color-accent)]">
+            <ShieldCheckIcon className="h-4 w-4" />
+            <span>X-Kairem-ZPR: strict (0 prompt persistence)</span>
+          </div>
         </div>
       </div>
 
@@ -162,6 +233,68 @@ export function ChatPlayground() {
         onSubmit={(e) => void handleSubmit(e)}
         className="space-y-4 rounded-lg border border-[var(--color-border)] bg-[var(--color-card)] p-5"
       >
+        <div className="grid grid-cols-1 gap-4 border-b border-[var(--color-border)] pb-4 md:grid-cols-2">
+          <div>
+            <span className="block font-mono text-xs uppercase tracking-wider text-[var(--color-muted-foreground)]">
+              Connection Mode
+            </span>
+            <div
+              role="group"
+              aria-label="Connection Mode"
+              className="mt-1.5 inline-flex rounded-md border border-[var(--color-border)] bg-[var(--color-primary)] p-0.5 font-mono text-xs"
+            >
+              <button
+                type="button"
+                disabled={isStreaming}
+                aria-pressed={connectionMode === "live"}
+                onClick={() => handleConnectionModeChange("live")}
+                className={`rounded px-3 py-1.5 transition-colors disabled:opacity-50 ${
+                  connectionMode === "live"
+                    ? "bg-[var(--color-accent)] font-semibold text-[var(--color-on-accent)]"
+                    : "text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)]"
+                }`}
+              >
+                Live Gateway
+              </button>
+              <button
+                type="button"
+                disabled={isStreaming}
+                aria-pressed={connectionMode === "demo"}
+                onClick={() => handleConnectionModeChange("demo")}
+                className={`rounded px-3 py-1.5 transition-colors disabled:opacity-50 ${
+                  connectionMode === "demo"
+                    ? "bg-amber-500/20 font-semibold text-amber-200"
+                    : "text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)]"
+                }`}
+              >
+                Offline Demo
+              </button>
+            </div>
+            <p className="mt-1 truncate font-mono text-[11px] text-[var(--color-muted-foreground)]">
+              Target: {connectionMode === "live" ? gatewayBaseUrl : "local deterministic demo stream"}
+            </p>
+          </div>
+
+          <div>
+            <label
+              htmlFor="chat-api-key"
+              className="block font-mono text-xs uppercase tracking-wider text-[var(--color-muted-foreground)]"
+            >
+              Gateway API Key (Optional · In-Memory Only)
+            </label>
+            <input
+              ref={apiKeyInputRef}
+              id="chat-api-key"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              defaultValue=""
+              disabled={connectionMode === "demo"}
+              placeholder="km_... (never persisted or stored in React state)"
+              className="mt-1.5 w-full rounded-md border border-[var(--color-border)] bg-[var(--color-primary)] px-3 py-2 font-mono text-xs text-[var(--color-foreground)] placeholder:text-[var(--color-muted-foreground)] disabled:opacity-50"
+            />
+          </div>
+        </div>
         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
           <div>
             <label
@@ -341,9 +474,11 @@ export function ChatPlayground() {
                 className="inline-flex flex-wrap items-center gap-2 rounded-md border border-[var(--color-accent)]/40 bg-[var(--color-primary)] px-3 py-1.5 font-mono text-xs"
               >
                 <span className="font-semibold text-[var(--color-accent)]">
-                  tool_call: {tc.name || "function"}
+                  tool_call: {redactSecrets(tc.name || "function")}
                 </span>
-                <span className="text-[var(--color-muted-foreground)]">id={tc.id}</span>
+                <span className="text-[var(--color-muted-foreground)]">
+                  id={redactSecrets(tc.id)}
+                </span>
                 {tc.argumentsDelta && (
                   <code className="text-[11px] text-[var(--color-foreground)]">
                     {redactSecrets(tc.argumentsDelta)}
