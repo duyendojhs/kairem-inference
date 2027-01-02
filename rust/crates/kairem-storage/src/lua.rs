@@ -1748,7 +1748,7 @@ mod tests {
                         }
                     };
                     let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
                     let Ok(reader_stream) = stream.try_clone() else {
                         return handled;
                     };
@@ -2710,7 +2710,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let client = client_for_tcp("127.0.0.1", port, None).unwrap();
-        let store = RedisQuotaStore::new(client, Duration::from_millis(50));
+        let store = RedisQuotaStore::new(client, Duration::from_millis(30));
         assert_eq!(
             store.lease_and_reserve(&base_lease(20)).await,
             Err(QuotaStoreError::StoreUnavailable)
