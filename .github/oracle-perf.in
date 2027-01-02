@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+uvloop
+orjson
+httpx
+# httpcore 1.0.x imports sniffio in current_async_library() on every request if absent (anyio>=4.17 dropped it)
+sniffio

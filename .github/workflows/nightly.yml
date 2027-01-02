@@ -28,6 +28,8 @@ jobs:
           python-version: "3.12"
       - name: Install hash-verified CI quality tools
         run: python -m pip install --no-cache-dir --no-deps --require-hashes -r .github/requirements-ci-quality.txt
+      - name: Install hash-verified Tier-2 oracle performance deps
+        run: python -m pip install --no-cache-dir --no-deps --require-hashes -r .github/requirements-oracle-perf.txt
       - name: Run full governance, meta-test, quality, mutation, and compose verification
         run: |
           set -euo pipefail
@@ -37,6 +39,7 @@ jobs:
           python3 benchmarks/rust-vs-python/mutation_gate.py --self-test
           python3 benchmarks/rust-vs-python/smoke.py --self-test
           python3 benchmarks/rust-vs-python/bench_suite.py --self-test
+          python3 benchmarks/rust-vs-python/bench_http_b5.py --self-test
           coverage erase
           coverage run --branch --source=ml/oracle ml/oracle/verify_parity.py --self-test
           coverage report --show-missing --fail-under=80
@@ -65,6 +68,10 @@ jobs:
             --samples 400 \
             --junit "$RUNNER_TEMP/nightly-oracle-junit.xml"
           python3 ../scripts/ci/check_no_skips.py --junit "$RUNNER_TEMP/nightly-oracle-junit.xml"
+          python3 ../benchmarks/rust-vs-python/bench_http_b5.py \
+            --rust-bin target/release/examples/oracle_harness \
+            --concurrencies 1,8,32 \
+            --requests 120
       # Sprint S6 plug-in: Scheduled 62-provider live health and protocol conformance probe.
 
   rust-mutation:

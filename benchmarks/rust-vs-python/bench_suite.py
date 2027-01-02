@@ -1094,6 +1094,21 @@ async def _execute_b4_unit_async(fixture: dict[str, object]) -> bytes:
     return _compact_json(out).encode("utf-8") + b"\n"
 
 
+async def _run_b4_bench_async(
+    fixture: dict[str, object], samples: int
+) -> tuple[bytes, list[int], int]:
+    """Run B4 warmup and timed loop inside a single event-loop entry (mirrors Rust rt.block_on)."""
+    result = await _execute_b4_unit_async(fixture)
+    latencies: list[int] = []
+    start = time.perf_counter_ns()
+    for _ in range(samples):
+        t0 = time.perf_counter_ns()
+        result = await _execute_b4_unit_async(fixture)
+        latencies.append(time.perf_counter_ns() - t0)
+    total_ns = max(time.perf_counter_ns() - start, 1)
+    return result, latencies, total_ns
+
+
 def execute_b4_unit(
     fixture: dict[str, object], loop: asyncio.AbstractEventLoop | None = None
 ) -> bytes:
@@ -1294,13 +1309,9 @@ def run_oracle(case: str, samples: int) -> int:
         fixture: dict[str, object] = json.loads(payload)
         loop = asyncio.new_event_loop()
         try:
-            result = execute_b4_unit(fixture, loop=loop)
-            start = time.perf_counter_ns()
-            for _ in range(samples):
-                t0 = time.perf_counter_ns()
-                result = execute_b4_unit(fixture, loop=loop)
-                latencies.append(time.perf_counter_ns() - t0)
-            total_ns = max(time.perf_counter_ns() - start, 1)
+            result, latencies, total_ns = loop.run_until_complete(
+                _run_b4_bench_async(fixture, samples)
+            )
         finally:
             loop.close()
 
@@ -1569,6 +1580,17 @@ def run_self_tests() -> int:
         and b4_obj["spent_micro_usd"] == 1200
     )
 
+    # Verify B4 single-entry async benchmark loop parity & timing collection
+    b4_bench_out, b4_bench_lats, b4_bench_total = asyncio.run(
+        _run_b4_bench_async(json.loads(fixtures["B4"][0]), 3)
+    )
+    b4_bench_async_ok = (
+        b4_bench_out == fixtures["B4"][1]
+        and len(b4_bench_lats) == 3
+        and all(lat >= 0 for lat in b4_bench_lats)
+        and b4_bench_total >= 1
+    )
+
     # Verify B4 strict-free never spills to paid and paid-only without cap fails closed
     strict_free_ok = not _is_tier_allowed("strict-free", "paid", 100_000)
     paid_unset_cap_ok = not _is_tier_allowed("paid-only", "paid", None)
@@ -1658,6 +1680,7 @@ def run_self_tests() -> int:
         ("pos_peak_rss_kib_non_negative", _non_neg_int(peak_rss_kib())),
         ("pos_b3_1byte_utf8_counts", b3_counts_ok),
         ("pos_b4_semantic_routing_and_reconciliation", b4_semantic_ok),
+        ("pos_b4_single_entry_async_bench_loop", b4_bench_async_ok),
         ("pos_b4_strict_free_and_unset_cap_guards", strict_free_ok and paid_unset_cap_ok),
         ("pos_oracle_subprocess_b1_b2_b3_b4", oracle_all_ok),
     ]

@@ -7,6 +7,7 @@
 //! - `oracle_harness parity-router`
 //! - `oracle_harness parity-errors`
 //! - `oracle_harness bench <B1|B2|B3|B4> <samples>`
+//! - `oracle_harness serve-b5 <port> <upstream_url>`
 
 #![forbid(unsafe_code)]
 
@@ -16,6 +17,7 @@ use std::fs;
 use std::hint::black_box;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -36,6 +38,9 @@ use kairem_sse::{FrameTap, SseDecoder};
 use kairem_storage::lua::{InMemoryQuotaStore, QuotaStore};
 use kairem_storage::redis::TenantNamespace;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 
 const FIXED_TENANT_ID: [u8; 16] = [0xAA; 16];
 const FIXED_NOW_MS: u64 = 1_700_000_000_000;
@@ -1046,11 +1051,15 @@ fn run_bench(case: BenchCase, samples: usize) -> Result<(), String> {
                         .budget_snapshot(tenant)
                         .await
                         .map_err(|err| format!("B4 snapshot failed: {err}"))?;
-                    Ok::<B4Output, String>(B4Output {
+                    let out = B4Output {
                         call1,
                         call2,
                         spent_micro_usd: snap.spent_micro_usd,
-                    })
+                    };
+                    let mut encoded = serde_json::to_vec(&out)
+                        .map_err(|err| format!("failed to serialize B4 output: {err}"))?;
+                    encoded.push(b'\n');
+                    Ok::<Vec<u8>, String>(encoded)
                 };
 
                 let mut last = run_once().await?;
@@ -1063,13 +1072,10 @@ fn run_bench(case: BenchCase, samples: usize) -> Result<(), String> {
                         u64::try_from(iter_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     latencies.push(elapsed);
                 }
-                Ok::<(B4Output, u128), String>((last, start.elapsed().as_nanos().max(1)))
+                Ok::<(Vec<u8>, u128), String>((last, start.elapsed().as_nanos().max(1)))
             })?;
             total_ns = elapsed_total;
-            let mut encoded = serde_json::to_vec(&last)
-                .map_err(|err| format!("failed to serialize B4 output: {err}"))?;
-            encoded.push(b'\n');
-            output_bytes = encoded;
+            output_bytes = last;
         }
     }
 
@@ -1085,11 +1091,680 @@ fn run_bench(case: BenchCase, samples: usize) -> Result<(), String> {
     write_stdout_bytes(&output_bytes)
 }
 
+// ---------------------------------------------------------------------------
+// B5: serve-b5 <port> <upstream_url> (Concurrent HTTP/1.1 SSE Proxy, ADR-012)
+// ---------------------------------------------------------------------------
+
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_UPSTREAM_POOL_IDLE: usize = 64;
+
+struct UpstreamPool {
+    addr: String,
+    path: String,
+    idle: Mutex<Vec<TcpStream>>,
+}
+
+impl UpstreamPool {
+    fn new(addr: String, path: String) -> Self {
+        Self {
+            addr,
+            path,
+            idle: Mutex::new(Vec::with_capacity(MAX_UPSTREAM_POOL_IDLE)),
+        }
+    }
+
+    async fn acquire(&self) -> Result<(TcpStream, bool), String> {
+        {
+            let mut guard = self.idle.lock().await;
+            if let Some(stream) = guard.pop() {
+                return Ok((stream, true));
+            }
+        }
+        let stream = TcpStream::connect(&self.addr)
+            .await
+            .map_err(|err| format!("failed to connect upstream {}: {err}", self.addr))?;
+        let _ = stream.set_nodelay(true);
+        Ok((stream, false))
+    }
+
+    async fn release(&self, stream: TcpStream) {
+        let mut guard = self.idle.lock().await;
+        if guard.len() < MAX_UPSTREAM_POOL_IDLE {
+            guard.push(stream);
+        }
+    }
+}
+
+fn parse_upstream_url(raw: &str) -> Result<(String, String), String> {
+    let rest = raw
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("upstream_url must start with http:// (got '{raw}')"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => {
+            let p = &rest[idx..];
+            let target = if p == "/" { "/v1/messages" } else { p };
+            (&rest[..idx], target.to_owned())
+        }
+        None => (rest, String::from("/v1/messages")),
+    };
+    if authority.is_empty() || !authority.contains(':') {
+        return Err(format!(
+            "upstream_url must specify host:port (got '{authority}')"
+        ));
+    }
+    Ok((authority.to_owned(), path))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\r\n")
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+    keep_alive: bool,
+}
+
+async fn read_exact_from_buf(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    needed: usize,
+) -> Result<(), String> {
+    let mut tmp = [0u8; 4096];
+    while buf.len() < needed {
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|err| format!("socket read error: {err}"))?;
+        if n == 0 {
+            return Err(String::from("unexpected EOF while reading body"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    Ok(())
+}
+
+async fn read_chunked_body_full(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let crlf = loop {
+            if let Some(pos) = find_crlf(buf) {
+                break pos;
+            }
+            if buf.len() > MAX_HTTP_HEADER_BYTES {
+                return Err(String::from("chunk size line too large"));
+            }
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|err| format!("chunked read error: {err}"))?;
+            if n == 0 {
+                return Err(String::from("unexpected EOF in chunked request"));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let line = std::str::from_utf8(&buf[..crlf])
+            .map_err(|_| String::from("non-UTF8 chunk size"))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size =
+            usize::from_str_radix(line, 16).map_err(|_| String::from("invalid hex chunk size"))?;
+        buf.drain(..crlf + 2);
+        if size == 0 {
+            read_exact_from_buf(stream, buf, 2).await?;
+            buf.drain(..2);
+            return Ok(body);
+        }
+        if body.len().saturating_add(size) > MAX_HTTP_BODY_BYTES {
+            return Err(String::from("chunked request body exceeds limit"));
+        }
+        read_exact_from_buf(stream, buf, size + 2).await?;
+        body.extend_from_slice(&buf[..size]);
+        buf.drain(..size + 2);
+    }
+}
+
+async fn read_http_request(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+) -> Result<Option<HttpRequest>, String> {
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(end) = find_header_end(buf) {
+            break end;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err(String::from("HTTP headers exceed maximum size"));
+        }
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|err| format!("client read error: {err}"))?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(String::from("unexpected EOF in client HTTP headers"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let header_text = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| String::from("non-UTF8 HTTP request headers"))?;
+    let mut lines = header_text.split("\r\n");
+    let req_line = lines
+        .next()
+        .ok_or_else(|| String::from("empty HTTP request line"))?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| String::from("missing HTTP method"))?
+        .to_owned();
+    let path = parts
+        .next()
+        .ok_or_else(|| String::from("missing HTTP target"))?
+        .to_owned();
+    let version = parts.next().unwrap_or("HTTP/1.1");
+
+    let mut content_length: usize = 0;
+    let mut is_chunked = false;
+    let mut keep_alive = !version.eq_ignore_ascii_case("HTTP/1.0");
+
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let v = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = v
+                    .parse::<usize>()
+                    .map_err(|_| String::from("invalid Content-Length"))?;
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                if v.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                }
+            } else if name.eq_ignore_ascii_case("connection") {
+                let lower = v.to_ascii_lowercase();
+                if lower.contains("close") {
+                    keep_alive = false;
+                } else if lower.contains("keep-alive") {
+                    keep_alive = true;
+                }
+            }
+        }
+    }
+
+    buf.drain(..header_end);
+    let body = if is_chunked {
+        read_chunked_body_full(stream, buf).await?
+    } else if content_length > 0 {
+        if content_length > MAX_HTTP_BODY_BYTES {
+            return Err(String::from("request body exceeds maximum size"));
+        }
+        read_exact_from_buf(stream, buf, content_length).await?;
+        let data = buf[..content_length].to_vec();
+        buf.drain(..content_length);
+        data
+    } else {
+        Vec::new()
+    };
+
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        body,
+        keep_alive,
+    }))
+}
+
+async fn write_simple_response(
+    client: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    keep_alive: bool,
+) -> Result<(), String> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
+        body.len()
+    );
+    let mut wire = Vec::with_capacity(head.len() + body.len());
+    wire.extend_from_slice(head.as_bytes());
+    wire.extend_from_slice(body);
+    client
+        .write_all(&wire)
+        .await
+        .map_err(|err| format!("client write error: {err}"))
+}
+
+async fn write_http_chunk(
+    client: &mut TcpStream,
+    chunk_buf: &mut Vec<u8>,
+    payload: &[u8],
+) -> Result<(), String> {
+    if payload.is_empty() {
+        return Ok(());
+    }
+    chunk_buf.clear();
+    let _ = std::fmt::Write::write_fmt(
+        &mut HexLineWriter(chunk_buf),
+        format_args!("{:x}\r\n", payload.len()),
+    );
+    chunk_buf.extend_from_slice(payload);
+    chunk_buf.extend_from_slice(b"\r\n");
+    client
+        .write_all(chunk_buf)
+        .await
+        .map_err(|err| format!("client chunk write error: {err}"))
+}
+
+struct HexLineWriter<'a>(&'a mut Vec<u8>);
+
+impl std::fmt::Write for HexLineWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+struct UpstreamResponseHead {
+    status: u16,
+    content_length: Option<usize>,
+    is_chunked: bool,
+    close: bool,
+}
+
+fn parse_upstream_head(raw: &[u8]) -> Result<UpstreamResponseHead, String> {
+    let text =
+        std::str::from_utf8(raw).map_err(|_| String::from("non-UTF8 upstream response headers"))?;
+    let mut lines = text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| String::from("empty upstream status line"))?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| String::from("invalid upstream HTTP status"))?;
+
+    let mut content_length = None;
+    let mut is_chunked = false;
+    let mut close = false;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let v = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = v.parse::<usize>().ok();
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                if v.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                }
+            } else if name.eq_ignore_ascii_case("connection")
+                && v.to_ascii_lowercase().contains("close")
+            {
+                close = true;
+            }
+        }
+    }
+    Ok(UpstreamResponseHead {
+        status,
+        content_length,
+        is_chunked,
+        close,
+    })
+}
+
+async fn send_upstream_and_read_head(
+    pool: &UpstreamPool,
+    req_wire: &[u8],
+) -> Result<(TcpStream, UpstreamResponseHead, Vec<u8>), String> {
+    for attempt in 0..2 {
+        let (mut upstream, reused) = pool.acquire().await?;
+        if upstream.write_all(req_wire).await.is_err() {
+            if reused && attempt == 0 {
+                continue;
+            }
+            return Err(String::from("failed to write request to upstream"));
+        }
+
+        let mut up_buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        let mut stale_eof = false;
+        let header_end = loop {
+            if let Some(end) = find_header_end(&up_buf) {
+                break end;
+            }
+            if up_buf.len() >= MAX_HTTP_HEADER_BYTES {
+                return Err(String::from("upstream response headers too large"));
+            }
+            match upstream.read(&mut tmp).await {
+                Ok(0) => {
+                    if up_buf.is_empty() && reused && attempt == 0 {
+                        stale_eof = true;
+                        break 0;
+                    }
+                    return Err(String::from("upstream closed before sending headers"));
+                }
+                Ok(n) => up_buf.extend_from_slice(&tmp[..n]),
+                Err(err) => {
+                    if up_buf.is_empty() && reused && attempt == 0 {
+                        stale_eof = true;
+                        break 0;
+                    }
+                    return Err(format!("upstream read error: {err}"));
+                }
+            }
+        };
+        if stale_eof {
+            continue;
+        }
+        let head = parse_upstream_head(&up_buf[..header_end])?;
+        up_buf.drain(..header_end);
+        return Ok((upstream, head, up_buf));
+    }
+    Err(String::from("upstream connection retry exhausted"))
+}
+
+async fn proxy_chat_completions(
+    client: &mut TcpStream,
+    pool: &UpstreamPool,
+    req_body: &[u8],
+    keep_alive: bool,
+) -> Result<(), String> {
+    let req_route = GatewayRoute::direct(Dialect::OpenAi, Dialect::Anthropic);
+    let translated_req = match translate_request(&req_route, req_body) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let msg = format!(r#"{{"error":"{}"}}"#, map_protocol_error_kind(&err));
+            return write_simple_response(
+                client,
+                "400 Bad Request",
+                "application/json",
+                msg.as_bytes(),
+                keep_alive,
+            )
+            .await;
+        }
+    };
+
+    let req_head = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n",
+        pool.path,
+        pool.addr,
+        translated_req.len()
+    );
+    let mut req_wire = Vec::with_capacity(req_head.len() + translated_req.len());
+    req_wire.extend_from_slice(req_head.as_bytes());
+    req_wire.extend_from_slice(&translated_req);
+
+    let (mut upstream, head, mut up_buf) = match send_upstream_and_read_head(pool, &req_wire).await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            return write_simple_response(
+                client,
+                "502 Bad Gateway",
+                "application/json",
+                br#"{"error":"upstream_error"}"#,
+                keep_alive,
+            )
+            .await;
+        }
+    };
+
+    if head.status != 200 {
+        return write_simple_response(
+            client,
+            "502 Bad Gateway",
+            "application/json",
+            br#"{"error":"upstream_status"}"#,
+            keep_alive,
+        )
+        .await;
+    }
+
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let resp_head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: {conn}\r\n\r\n"
+    );
+    client
+        .write_all(resp_head.as_bytes())
+        .await
+        .map_err(|err| format!("failed to write SSE headers: {err}"))?;
+
+    let mut translator =
+        StreamTranslator::new(GatewayRoute::direct(Dialect::Anthropic, Dialect::OpenAi));
+    let mut chunk_buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let mut reusable = !head.close;
+
+    if head.is_chunked {
+        loop {
+            let crlf = loop {
+                if let Some(pos) = find_crlf(&up_buf) {
+                    break pos;
+                }
+                let n = upstream
+                    .read(&mut tmp)
+                    .await
+                    .map_err(|err| format!("upstream chunked header read: {err}"))?;
+                if n == 0 {
+                    return Err(String::from("unexpected EOF in upstream chunked stream"));
+                }
+                up_buf.extend_from_slice(&tmp[..n]);
+            };
+            let line = std::str::from_utf8(&up_buf[..crlf])
+                .map_err(|_| String::from("non-UTF8 upstream chunk size"))?
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let mut remaining = usize::from_str_radix(line, 16)
+                .map_err(|_| String::from("invalid upstream chunk size"))?;
+            up_buf.drain(..crlf + 2);
+            if remaining == 0 {
+                // Consume trailing empty line after terminal 0-chunk.
+                while find_crlf(&up_buf).is_none() {
+                    let n = upstream
+                        .read(&mut tmp)
+                        .await
+                        .map_err(|err| format!("upstream trailer read: {err}"))?;
+                    if n == 0 {
+                        reusable = false;
+                        break;
+                    }
+                    up_buf.extend_from_slice(&tmp[..n]);
+                }
+                if let Some(pos) = find_crlf(&up_buf) {
+                    up_buf.drain(..pos + 2);
+                }
+                break;
+            }
+            while remaining > 0 {
+                if up_buf.is_empty() {
+                    let n = upstream
+                        .read(&mut tmp)
+                        .await
+                        .map_err(|err| format!("upstream chunk data read: {err}"))?;
+                    if n == 0 {
+                        return Err(String::from("unexpected EOF in upstream chunk body"));
+                    }
+                    let take = remaining.min(n);
+                    let translated = translator
+                        .feed(&tmp[..take])
+                        .map_err(|err| format!("B5 stream translate error: {err}"))?;
+                    write_http_chunk(client, &mut chunk_buf, &translated).await?;
+                    remaining -= take;
+                    if take < n {
+                        up_buf.extend_from_slice(&tmp[take..n]);
+                    }
+                } else {
+                    let take = remaining.min(up_buf.len());
+                    let translated = translator
+                        .feed(&up_buf[..take])
+                        .map_err(|err| format!("B5 stream translate error: {err}"))?;
+                    write_http_chunk(client, &mut chunk_buf, &translated).await?;
+                    up_buf.drain(..take);
+                    remaining -= take;
+                }
+            }
+            read_exact_from_buf(&mut upstream, &mut up_buf, 2).await?;
+            up_buf.drain(..2);
+        }
+    } else if let Some(mut remaining) = head.content_length {
+        if !up_buf.is_empty() {
+            let take = remaining.min(up_buf.len());
+            let translated = translator
+                .feed(&up_buf[..take])
+                .map_err(|err| format!("B5 stream translate error: {err}"))?;
+            write_http_chunk(client, &mut chunk_buf, &translated).await?;
+            remaining -= take;
+        }
+        while remaining > 0 {
+            let n = upstream
+                .read(&mut tmp)
+                .await
+                .map_err(|err| format!("upstream body read error: {err}"))?;
+            if n == 0 {
+                return Err(String::from(
+                    "unexpected EOF before upstream Content-Length",
+                ));
+            }
+            let take = remaining.min(n);
+            let translated = translator
+                .feed(&tmp[..take])
+                .map_err(|err| format!("B5 stream translate error: {err}"))?;
+            write_http_chunk(client, &mut chunk_buf, &translated).await?;
+            remaining -= take;
+        }
+    } else {
+        reusable = false;
+        if !up_buf.is_empty() {
+            let translated = translator
+                .feed(&up_buf)
+                .map_err(|err| format!("B5 stream translate error: {err}"))?;
+            write_http_chunk(client, &mut chunk_buf, &translated).await?;
+        }
+        loop {
+            let n = upstream
+                .read(&mut tmp)
+                .await
+                .map_err(|err| format!("upstream EOF-body read error: {err}"))?;
+            if n == 0 {
+                break;
+            }
+            let translated = translator
+                .feed(&tmp[..n])
+                .map_err(|err| format!("B5 stream translate error: {err}"))?;
+            write_http_chunk(client, &mut chunk_buf, &translated).await?;
+        }
+    }
+
+    let tail = translator
+        .finish()
+        .map_err(|err| format!("B5 stream finish error: {err}"))?;
+    write_http_chunk(client, &mut chunk_buf, &tail).await?;
+    client
+        .write_all(b"0\r\n\r\n")
+        .await
+        .map_err(|err| format!("client terminal chunk error: {err}"))?;
+
+    if reusable {
+        pool.release(upstream).await;
+    }
+    Ok(())
+}
+
+async fn handle_b5_connection(mut client: TcpStream, pool: Arc<UpstreamPool>) {
+    let _ = client.set_nodelay(true);
+    let mut read_buf = Vec::with_capacity(4096);
+    loop {
+        let req = match read_http_request(&mut client, &mut read_buf).await {
+            Ok(Some(r)) => r,
+            Ok(None) | Err(_) => return,
+        };
+        let path_only = req.path.split('?').next().unwrap_or(req.path.as_str());
+        let outcome = match (req.method.as_str(), path_only) {
+            ("GET", "/healthz") => {
+                write_simple_response(
+                    &mut client,
+                    "200 OK",
+                    "application/json",
+                    br#"{"status":"ok"}"#,
+                    req.keep_alive,
+                )
+                .await
+            }
+            ("POST", "/v1/chat/completions") => {
+                proxy_chat_completions(&mut client, &pool, &req.body, req.keep_alive).await
+            }
+            _ => {
+                write_simple_response(
+                    &mut client,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"error":"not_found"}"#,
+                    req.keep_alive,
+                )
+                .await
+            }
+        };
+        if outcome.is_err() || !req.keep_alive {
+            return;
+        }
+    }
+}
+
+fn run_serve_b5(port: u16, upstream_url: &str) -> Result<(), String> {
+    let (addr, path) = parse_upstream_url(upstream_url)?;
+    let pool = Arc::new(UpstreamPool::new(addr, path));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("failed to build tokio runtime: {err}"))?;
+
+    rt.block_on(async move {
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .await
+            .map_err(|err| format!("failed to bind 127.0.0.1:{port}: {err}"))?;
+        let local = listener
+            .local_addr()
+            .map_err(|err| format!("failed to read local_addr: {err}"))?;
+        eprintln!(r#"{{"status":"ready","listen":"{local}"}}"#);
+        loop {
+            let (stream, _) = listener
+                .accept()
+                .await
+                .map_err(|err| format!("accept failed: {err}"))?;
+            let pool_clone = Arc::clone(&pool);
+            tokio::spawn(handle_b5_connection(stream, pool_clone));
+        }
+    })
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "ERROR: usage: oracle_harness <parity-ir|parity-stream|parity-router|parity-errors|bench <B1|B2|B3|B4> <samples>>"
+            "ERROR: usage: oracle_harness <parity-ir|parity-stream|parity-router|parity-errors|bench <B1|B2|B3|B4> <samples>|serve-b5 <port> <upstream_url>>"
         );
         return ExitCode::FAILURE;
     }
@@ -1120,9 +1795,16 @@ fn main() -> ExitCode {
             }
             run_bench(case, samples)
         }
+        "serve-b5" if args.len() == 4 => {
+            let Ok(port) = args[2].parse::<u16>() else {
+                eprintln!("ERROR: invalid port '{}'; expected u16", args[2]);
+                return ExitCode::FAILURE;
+            };
+            run_serve_b5(port, &args[3])
+        }
         _ => {
             eprintln!(
-                "ERROR: invalid arguments; expected parity-ir, parity-stream, parity-router, parity-errors, or bench <B1|B2|B3|B4> <samples>"
+                "ERROR: invalid arguments; expected parity-ir, parity-stream, parity-router, parity-errors, bench <B1|B2|B3|B4> <samples>, or serve-b5 <port> <upstream_url>"
             );
             return ExitCode::FAILURE;
         }
