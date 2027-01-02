@@ -108,6 +108,9 @@ jobs:
               - 'benchmarks/**'
             frontend:
               - 'frontend/**'
+              - '.github/workflows/ci.yml'
+              - 'scripts/ci/check_ci_gate_logic.py'
+              - 'scripts/ci/check_no_skips.py'
 
   governance-and-meta:
     name: Governance & Meta-Tests
@@ -436,6 +439,8 @@ jobs:
           coverage run --branch --source=ml/oracle ml/oracle/verify_parity.py --self-test
           coverage report --show-missing --fail-under=80
           python3 benchmarks/rust-vs-python/bench_suite.py --self-test
+          python3 benchmarks/rust-vs-python/provider_probe.py --self-test
+          python3 benchmarks/rust-vs-python/provider_probe.py
       - name: Load pinned Rust toolchain
         working-directory: rust
         run: rustc -Vv
@@ -459,9 +464,44 @@ jobs:
             --junit "$RUNNER_TEMP/oracle-junit.xml"
           python3 scripts/ci/check_no_skips.py --junit "$RUNNER_TEMP/oracle-junit.xml"
 
+  frontend:
+    name: Frontend Lint, Typecheck, Zero-Skip JUnit & Build
+    needs: [detect-changes]
+    if: github.event_name == 'push' || github.event_name == 'merge_group' || needs.detect-changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'frontend/package-lock.json'
+      - name: Install locked frontend dependencies
+        working-directory: frontend
+        run: npm ci --ignore-scripts
+      - name: Lint, typecheck, run zero-skip Vitest JUnit, and build standalone app
+        working-directory: frontend
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: |
+          set -euo pipefail
+          npm run lint
+          npm run typecheck
+          npm test
+          python3 ../scripts/ci/check_no_skips.py --junit junit.xml
+          rm -f junit.xml
+          npm run build
+
   ci-gate:
     name: CI Gate
-    needs: [detect-changes, governance-and-meta, workflow-lint, python-quality, windows-verify, compose-validate, rust, sdk-compat, python-oracle]
+    needs: [detect-changes, governance-and-meta, workflow-lint, python-quality, windows-verify, compose-validate, rust, sdk-compat, python-oracle, frontend]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -482,6 +522,7 @@ jobs:
           RES_RUST: ${{ needs.rust.result }}
           RES_SDK: ${{ needs.sdk-compat.result }}
           RES_ORACLE: ${{ needs.python-oracle.result }}
+          RES_FRONTEND: ${{ needs.frontend.result }}
           RUST_CHANGED: ${{ needs.detect-changes.outputs.rust }}
         run: |
           set -euo pipefail
@@ -497,4 +538,5 @@ jobs:
               "compose=$RES_COMPOSE" \
               "rust=$RES_RUST" \
               "sdk_compat=$RES_SDK" \
-              "python_oracle=$RES_ORACLE"
+              "python_oracle=$RES_ORACLE" \
+              "frontend=$RES_FRONTEND"
