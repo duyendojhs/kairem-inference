@@ -33,6 +33,7 @@ highlight = "all"
 skip = [
     { crate = "windows-sys@0.52.0", reason = "Pulled transitively by ring 0.17 while mio/socket2 use windows-sys 0.61" },
     { crate = "windows-link@0.2.1", reason = "Pulled transitively by windows-sys 0.61 while tokio 1.55 uses windows-link 0.101" },
+    { crate = "socket2@0.5.10", reason = "Pulled transitively by tokio-postgres 0.7.12 while tokio 1.55 and redis 1.8.6 use socket2 0.6" },
 ]
 
 [sources]

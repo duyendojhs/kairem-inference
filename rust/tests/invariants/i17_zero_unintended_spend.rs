@@ -849,7 +849,8 @@ async fn durable_outbox_reconciles_paid_spend_after_redis_outage_and_lease_ttl_e
 
     // Durable outbox captured the exact pending settlement record.
     let pending = outbox
-        .list_pending(tenant_a_ns())
+        .list_pending(tenant_a_ns(), 16)
+        .await
         .expect("list pending outbox records");
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].lease_id, pending_lease_id);
@@ -1007,4 +1008,135 @@ async fn post_dispatch_paid_pricing_overflow_never_releases_reservation_and_emit
             .expect_err("locked reservation blocks over-cap spend");
         assert_eq!(blocked, RouteError::BudgetExceeded);
     }
+}
+
+#[tokio::test]
+async fn unavailable_settlement_outbox_never_swallows_errors_and_blocks_subsequent_paid_spend() {
+    let mut reg = ModelRegistry::new();
+    reg.register(make_endpoint("groq", "free-1", CostTier::Tier1Free, 100))
+        .expect("free");
+    reg.register(make_endpoint("openai", "paid-1", CostTier::Tier2Paid, 100))
+        .expect("paid");
+
+    let policy_paid =
+        CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(10_000))])
+            .expect("paid policy");
+    let policy_mixed =
+        CompiledPolicy::compile_rules(vec![make_rule(SpendMode::FreeThenPaid, Some(10_000))])
+            .expect("mixed policy");
+    let handle = RouterHandle::new(RoutingSnapshot::new(policy_paid.clone(), reg.clone()));
+    let store = InMemoryQuotaStore::new();
+    let outbox = InMemorySettlementOutbox::new();
+    let router = Router::with_virtual_clock(handle.clone(), store.clone())
+        .with_settlement_outbox(outbox.clone());
+    let gw = GatewayRouter::new(router.clone(), PrefixAffinityKey::new([0x79; 32]));
+    let auth = build_auth();
+    let http_req = authed_request();
+
+    // Outbox is unavailable when Redis fails during paid settlement: must NOT swallow error!
+    outbox.set_unavailable(true);
+    let store_for_cb = store.clone();
+    let err = gw
+        .dispatch_http(&auth, &http_req, &make_input(BASE_NOW_MS), |target, _| {
+            assert_eq!(target.endpoint.cost_tier, CostTier::Tier2Paid);
+            store_for_cb.set_unavailable(true);
+            async {
+                UpstreamOutcome::Success {
+                    value: "paid-ok",
+                    actual_prompt_tokens: 1_000,
+                    actual_output_tokens: 250,
+                }
+            }
+        })
+        .await
+        .expect_err("unavailable outbox during failed settlement must fail closed");
+
+    assert_eq!(err.status_code(), 503);
+    assert!(matches!(
+        err,
+        GatewayRouteError::SettlementOutboxUnavailable { ref alerts }
+            if alerts.iter().any(|alert| matches!(
+                alert,
+                OperatorAlert::OutboxUnavailable {
+                    tenant,
+                    provider_id,
+                    key_id,
+                    actual_micro_usd: 1_500,
+                    ..
+                } if *tenant == tenant_a_ns()
+                    && provider_id == "openai"
+                    && key_id == "paid-1"
+            ))
+    ));
+    assert!(router.is_outbox_degraded());
+
+    // Redis heals, but outbox is still degraded: subsequent Tier2Paid requests MUST fail closed!
+    store.set_unavailable(false);
+    let blocked_paid = gw
+        .dispatch_http::<(), (), _, _>(
+            &auth,
+            &http_req,
+            &make_input(BASE_NOW_MS + 100),
+            |_, _| async {
+                panic!("Tier2Paid must be blocked while durable settlement outbox is degraded");
+            },
+        )
+        .await
+        .expect_err("degraded outbox must block subsequent paid requests");
+    assert_eq!(
+        blocked_paid,
+        GatewayRouteError::SettlementOutboxUnavailable { alerts: Vec::new() }
+    );
+    assert_eq!(blocked_paid.status_code(), 503);
+
+    // Tier1Free remains unaffected while paid routing is fail-closed.
+    handle.swap(RoutingSnapshot::new(policy_mixed, reg.clone()));
+    let free_res = gw
+        .dispatch_http(
+            &auth,
+            &http_req,
+            &make_input(BASE_NOW_MS + 200),
+            |target, _| {
+                assert_eq!(target.endpoint.cost_tier, CostTier::Tier1Free);
+                async {
+                    UpstreamOutcome::Success {
+                        value: "free-ok",
+                        actual_prompt_tokens: 100,
+                        actual_output_tokens: 50,
+                    }
+                }
+            },
+        )
+        .await
+        .expect("Tier1Free must stay available when outbox is degraded");
+    assert_eq!(free_res.cost_tier, CostTier::Tier1Free);
+
+    // Outbox recovers -> health check clears degraded latch -> Tier2Paid resumes cleanly!
+    outbox.set_unavailable(false);
+    router
+        .check_outbox_health()
+        .await
+        .expect("outbox health check succeeds after recovery");
+    assert!(!router.is_outbox_degraded());
+
+    handle.swap(RoutingSnapshot::new(policy_paid, reg));
+    let paid_recovered = gw
+        .dispatch_http(
+            &auth,
+            &http_req,
+            &make_input(BASE_NOW_MS + 300),
+            |target, _| {
+                assert_eq!(target.endpoint.cost_tier, CostTier::Tier2Paid);
+                async {
+                    UpstreamOutcome::Success {
+                        value: "paid-recovered",
+                        actual_prompt_tokens: 1_000,
+                        actual_output_tokens: 250,
+                    }
+                }
+            },
+        )
+        .await
+        .expect("Tier2Paid resumes after outbox recovery");
+    assert_eq!(paid_recovered.value, "paid-recovered");
 }

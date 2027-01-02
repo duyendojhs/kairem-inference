@@ -2,9 +2,10 @@
 
 use kairem_storage::lua::{
     BudgetSnapshot, DEFAULT_LEASE_TTL_MS, DEFAULT_PREEMPTIVE_PCT, LEASE_AND_RESERVE_LUA, LeaseKeys,
-    LeaseOutcome, LeaseRequest, LuaScript, MAX_REAP_PER_CALL, OutcomeKeys, OutcomeRequest,
-    OutcomeResult, QuotaStore, QuotaStoreError, RECORD_OUTCOME_LUA, RELEASE_LEASE_LUA,
-    RedisQuotaStore, ReleaseKeys, ReleaseRequest, ReleaseResult, UpstreamOutcomeKind,
+    LeaseOutcome, LeaseRequest, LuaScript, MAX_LUA_SAFE_INT, MAX_REAP_PER_CALL, OutcomeKeys,
+    OutcomeRequest, OutcomeResult, QuotaStore, QuotaStoreError, RECORD_OUTCOME_LUA,
+    RELEASE_LEASE_LUA, RedisQuotaStore, ReleaseKeys, ReleaseRequest, ReleaseResult,
+    UpstreamOutcomeKind,
 };
 use kairem_storage::redis::{
     RedisPassword, TenantNamespace, client_for_tcp, client_for_tcp_with_user, ready,
@@ -38,6 +39,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Verify Issue #172 per-lease tracking, replay idempotency, release_lease, TTL lazy reaping, and over-cap detection.
     assert_live_lease_lifecycle(&client, deadline).await?;
+
+    // Verify Issue #226 record_outcome.lua pre-validation (ERR_CORRUPT_KEY_TYPE & ERR_SPENT_OVERFLOW) before any mutation.
+    assert_record_outcome_prevalidation(&client, deadline).await?;
 
     if let Some(container) = std::env::var("TEST_REDIS_CONTAINER")
         .ok()
@@ -145,6 +149,7 @@ async fn assert_acl_tenant_isolation(
             .arg(&pass_rule)
             .arg(&key_pattern)
             .arg("+ping")
+            .arg("+type")
             .arg("+get")
             .arg("+set")
             .arg("+del")
@@ -1488,5 +1493,252 @@ async fn assert_live_lease_lifecycle(
     for t in [t_idem, t_release, t_reap, t_overcap, t_stress] {
         delete_tenant_keys(client, t).await?;
     }
+    test_result
+}
+
+async fn assert_record_outcome_prevalidation(
+    client: &redis::Client,
+    deadline: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let store = RedisQuotaStore::new(client.clone(), deadline);
+    let tenant_corrupt = TenantNamespace::try_new([0xEA; 16])?;
+    let tenant_overflow = TenantNamespace::try_new([0xEB; 16])?;
+    let now_ms = 1_780_000_000_000_u64;
+
+    delete_tenant_keys(client, tenant_corrupt).await?;
+    delete_tenant_keys(client, tenant_overflow).await?;
+
+    let test_result: Result<(), Box<dyn std::error::Error>> = async {
+        // 1. Acquire a valid paid lease (reserved = 1_000, spent = 0).
+        let lease_req = LeaseRequest {
+            tenant: tenant_corrupt,
+            provider_id: "openai".to_owned(),
+            key_id: "corrupt-k1".to_owned(),
+            lease_id: "corrupt-lease-1".to_owned(),
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+            now_ms,
+            rpm_limit: Some(100),
+            tpm_limit: None,
+            rpd_limit: None,
+            estimated_tokens: 100,
+            preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
+            half_open_probes: 1,
+            is_paid: true,
+            budget_cap_micro_usd: Some(5_000),
+            reserve_micro_usd: 1_000,
+        };
+        assert_eq!(
+            store.lease_and_reserve(&lease_req).await?,
+            LeaseOutcome::Leased {
+                reserved_micro_usd: 1_000
+            }
+        );
+
+        let outcome_req = OutcomeRequest {
+            tenant: tenant_corrupt,
+            provider_id: "openai".to_owned(),
+            key_id: "corrupt-k1".to_owned(),
+            lease_id: "corrupt-lease-1".to_owned(),
+            now_ms,
+            reserved_micro_usd: 1_000,
+            actual_micro_usd: 400,
+            budget_cap_micro_usd: Some(5_000),
+            estimated_tokens: 100,
+            actual_tokens: 100,
+            outcome: UpstreamOutcomeKind::Success,
+            failure_threshold: 3,
+            cooldown_ms: 10_000,
+        };
+        let outcome_keys = OutcomeKeys::build(
+            tenant_corrupt,
+            "openai",
+            "corrupt-k1",
+            now_ms,
+            "corrupt-lease-1",
+        )?;
+
+        // Intentionally corrupt KEYS[2] (key state) with a Redis LIST!
+        {
+            let mut conn = client.get_multiplexed_async_connection().await?;
+            let _: usize = redis::cmd("DEL")
+                .arg(&outcome_keys.state)
+                .query_async(&mut conn)
+                .await?;
+            let _: usize = redis::cmd("RPUSH")
+                .arg(&outcome_keys.state)
+                .arg("wrong-type-entry")
+                .query_async(&mut conn)
+                .await?;
+
+            // Direct Lua invocation MUST return ERR_CORRUPT_KEY_TYPE BEFORE any mutation.
+            let script = LuaScript::new(RECORD_OUTCOME_LUA);
+            let prefix = tenant_corrupt.prefix();
+            let now_s = now_ms.to_string();
+            let raw_err = script
+                .invoke_async::<(i64, i64, i64, i64, i64, i64)>(
+                    &mut conn,
+                    &[
+                        outcome_keys.budget.as_str(),
+                        outcome_keys.state.as_str(),
+                        outcome_keys.tpm.as_str(),
+                        outcome_keys.budget_leases.as_str(),
+                        outcome_keys.probe_leases.as_str(),
+                        outcome_keys.settled.as_str(),
+                        outcome_keys.budget_lease_exp.as_str(),
+                        outcome_keys.probe_lease_exp.as_str(),
+                    ],
+                    &[
+                        prefix.as_str(),
+                        now_s.as_str(),
+                        "1000",
+                        "400",
+                        "100",
+                        "100",
+                        "0",
+                        "3",
+                        "10000",
+                        "corrupt-lease-1",
+                        "5000",
+                    ],
+                )
+                .await
+                .expect_err("corrupted KEYS[2] LIST MUST fail in record_outcome.lua");
+            assert!(
+                raw_err.code() == Some("ERR_CORRUPT_KEY_TYPE")
+                    || raw_err.detail() == Some("ERR_CORRUPT_KEY_TYPE"),
+                "expected ERR_CORRUPT_KEY_TYPE, got {raw_err:?}"
+            );
+        }
+
+        // Store-level record_outcome MUST also fail cleanly AND leave spent/reserved untouched!
+        assert_eq!(
+            store.record_outcome(&outcome_req).await,
+            Err(QuotaStoreError::ProtocolError)
+        );
+        assert_eq!(
+            store.budget_snapshot(tenant_corrupt).await?,
+            BudgetSnapshot {
+                spent_micro_usd: 0,
+                reserved_micro_usd: 1_000,
+            }
+        );
+
+        // Repair KEYS[2] and retry record_outcome: charges 400 once, refunds 600, zero double-charge!
+        {
+            let mut conn = client.get_multiplexed_async_connection().await?;
+            let _: usize = redis::cmd("DEL")
+                .arg(&outcome_keys.state)
+                .query_async(&mut conn)
+                .await?;
+        }
+        assert_eq!(
+            store.record_outcome(&outcome_req).await?,
+            OutcomeResult {
+                refunded_micro_usd: 600,
+                breaker_opened: false,
+                key_disabled_alert: false,
+                already_settled: false,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 400,
+            }
+        );
+        assert_eq!(
+            store.budget_snapshot(tenant_corrupt).await?,
+            BudgetSnapshot {
+                spent_micro_usd: 400,
+                reserved_micro_usd: 0,
+            }
+        );
+        // Replay MUST be an idempotent no-op with zero double-charge!
+        assert_eq!(
+            store.record_outcome(&outcome_req).await?,
+            OutcomeResult {
+                refunded_micro_usd: 600,
+                breaker_opened: false,
+                key_disabled_alert: false,
+                already_settled: true,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 400,
+            }
+        );
+        assert_eq!(
+            store.budget_snapshot(tenant_corrupt).await?,
+            BudgetSnapshot {
+                spent_micro_usd: 400,
+                reserved_micro_usd: 0,
+            }
+        );
+
+        // 2. Pre-check spent_micro_usd + actual_micro_usd <= MAX_LUA_SAFE_INT before any write!
+        {
+            let mut conn = client.get_multiplexed_async_connection().await?;
+            let budget_key = tenant_overflow.key("budget")?;
+            let near_max = MAX_LUA_SAFE_INT - 500;
+            let _: usize = redis::cmd("HSET")
+                .arg(&budget_key)
+                .arg("spent_micro_usd")
+                .arg(near_max.to_string())
+                .query_async(&mut conn)
+                .await?;
+
+            let ov_lease = LeaseRequest {
+                tenant: tenant_overflow,
+                provider_id: "openai".to_owned(),
+                key_id: "ov-k1".to_owned(),
+                lease_id: "ov-lease-1".to_owned(),
+                lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+                now_ms,
+                rpm_limit: Some(100),
+                tpm_limit: None,
+                rpd_limit: None,
+                estimated_tokens: 10,
+                preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
+                half_open_probes: 1,
+                is_paid: true,
+                budget_cap_micro_usd: Some(MAX_LUA_SAFE_INT),
+                reserve_micro_usd: 500,
+            };
+            assert_eq!(
+                store.lease_and_reserve(&ov_lease).await?,
+                LeaseOutcome::Leased {
+                    reserved_micro_usd: 500
+                }
+            );
+
+            // Actual cost 501 pushes spent to MAX_LUA_SAFE_INT + 1 -> MUST fail BEFORE releasing reservation!
+            let ov_out = OutcomeRequest {
+                tenant: tenant_overflow,
+                provider_id: "openai".to_owned(),
+                key_id: "ov-k1".to_owned(),
+                lease_id: "ov-lease-1".to_owned(),
+                now_ms,
+                reserved_micro_usd: 500,
+                actual_micro_usd: 501,
+                budget_cap_micro_usd: Some(MAX_LUA_SAFE_INT),
+                estimated_tokens: 10,
+                actual_tokens: 10,
+                outcome: UpstreamOutcomeKind::Success,
+                failure_threshold: 3,
+                cooldown_ms: 10_000,
+            };
+            assert_eq!(
+                store.record_outcome(&ov_out).await,
+                Err(QuotaStoreError::ProtocolError)
+            );
+            assert_eq!(
+                store.budget_snapshot(tenant_overflow).await?,
+                BudgetSnapshot {
+                    spent_micro_usd: near_max,
+                    reserved_micro_usd: 500,
+                }
+            );
+        }
+
+        Ok(())
+    }
+    .await;
+
+    delete_tenant_keys(client, tenant_corrupt).await?;
+    delete_tenant_keys(client, tenant_overflow).await?;
     test_result
 }

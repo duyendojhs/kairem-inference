@@ -7,7 +7,17 @@ use crate::lua::{MAX_LUA_SAFE_INT, OutcomeRequest, QuotaStore, UpstreamOutcomeKi
 use crate::redis::{KeyError, TenantNamespace, validate_segment};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+
+pub use crate::postgres_outbox::PostgresSettlementOutbox;
+
+/// Object-safe boxed future type used by [`SettlementOutbox`] async methods.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Default bounded page size used by [`reconcile_pending_settlements`].
+pub const DEFAULT_RECONCILE_BATCH_LIMIT: usize = 256;
 
 /// Errors returned by durable settlement outbox operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +83,7 @@ impl PendingSettlementRecord {
             estimated_tokens: req.estimated_tokens.min(MAX_LUA_SAFE_INT),
             actual_tokens: req.actual_tokens.min(MAX_LUA_SAFE_INT),
             outcome: req.outcome,
-            failure_threshold: req.failure_threshold.max(1),
+            failure_threshold: req.failure_threshold.clamp(1, i32::MAX as u32),
             cooldown_ms: req.cooldown_ms,
         }
     }
@@ -99,13 +109,20 @@ impl PendingSettlementRecord {
     }
 }
 
-fn validate_pending_record(record: &PendingSettlementRecord) -> Result<(), SettlementOutboxError> {
+pub(crate) fn validate_pending_record(
+    record: &PendingSettlementRecord,
+) -> Result<(), SettlementOutboxError> {
     validate_segment(&record.provider_id)?;
     validate_segment(&record.key_id)?;
     validate_segment(&record.lease_id)?;
-    if record.failure_threshold == 0 {
+    if record.failure_threshold == 0 || i32::try_from(record.failure_threshold).is_err() {
         return Err(SettlementOutboxError::InvalidRecord(
-            "failure_threshold must be >= 1",
+            "failure_threshold must be within 1..=i32::MAX",
+        ));
+    }
+    if record.budget_cap_micro_usd == Some(0) {
+        return Err(SettlementOutboxError::InvalidRecord(
+            "budget_cap_micro_usd must be >= 1 when set",
         ));
     }
     if record.occurred_at_ms > MAX_LUA_SAFE_INT
@@ -128,69 +145,82 @@ fn validate_pending_record(record: &PendingSettlementRecord) -> Result<(), Settl
     }
 }
 
-/// Object-safe durable settlement outbox boundary (models `kairem.settlement_outbox`).
+/// Object-safe async durable settlement outbox boundary (models `kairem.settlement_outbox`).
 pub trait SettlementOutbox: Send + Sync {
     /// Enqueues a pending settlement record idempotently by `(tenant, lease_id)`.
     ///
     /// Returns `Ok(true)` if inserted, or `Ok(false)` if `(tenant, lease_id)` already exists.
-    fn enqueue_pending(
-        &self,
+    fn enqueue_pending<'a>(
+        &'a self,
         record: PendingSettlementRecord,
-    ) -> Result<bool, SettlementOutboxError>;
+    ) -> BoxFuture<'a, Result<bool, SettlementOutboxError>>;
 
-    /// Lists all unreconciled pending settlement records strictly scoped to `tenant`.
-    fn list_pending(
-        &self,
+    /// Lists up to `limit` unreconciled pending settlement records strictly scoped to `tenant`.
+    fn list_pending<'a>(
+        &'a self,
         tenant: TenantNamespace,
-    ) -> Result<Vec<PendingSettlementRecord>, SettlementOutboxError>;
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<PendingSettlementRecord>, SettlementOutboxError>>;
 
-    /// Lists all tenants currently holding at least one pending settlement record.
-    fn list_pending_tenants(&self) -> Result<Vec<TenantNamespace>, SettlementOutboxError>;
-
-    /// Marks `(tenant, lease_id)` as reconciled at `reconciled_at_ms`.
+    /// Marks `(tenant, lease_id)` as reconciled.
     ///
     /// Returns `Ok(true)` if transitioned from `pending` to `reconciled`, `Ok(false)` otherwise.
-    fn mark_reconciled(
-        &self,
+    fn mark_reconciled<'a>(
+        &'a self,
         tenant: TenantNamespace,
-        lease_id: &str,
-        reconciled_at_ms: u64,
-    ) -> Result<bool, SettlementOutboxError>;
+        lease_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, SettlementOutboxError>>;
+
+    /// Lists up to `limit` tenants currently holding at least one pending settlement record.
+    fn list_tenants_with_pending<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<TenantNamespace>, SettlementOutboxError>>;
+
+    /// Verifies that the underlying durable outbox storage is reachable and writable.
+    fn health_check<'a>(&'a self) -> BoxFuture<'a, Result<(), SettlementOutboxError>>;
 }
 
 impl<T: SettlementOutbox + ?Sized> SettlementOutbox for Arc<T> {
-    fn enqueue_pending(
-        &self,
+    fn enqueue_pending<'a>(
+        &'a self,
         record: PendingSettlementRecord,
-    ) -> Result<bool, SettlementOutboxError> {
+    ) -> BoxFuture<'a, Result<bool, SettlementOutboxError>> {
         (**self).enqueue_pending(record)
     }
 
-    fn list_pending(
-        &self,
+    fn list_pending<'a>(
+        &'a self,
         tenant: TenantNamespace,
-    ) -> Result<Vec<PendingSettlementRecord>, SettlementOutboxError> {
-        (**self).list_pending(tenant)
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<PendingSettlementRecord>, SettlementOutboxError>> {
+        (**self).list_pending(tenant, limit)
     }
 
-    fn list_pending_tenants(&self) -> Result<Vec<TenantNamespace>, SettlementOutboxError> {
-        (**self).list_pending_tenants()
+    fn mark_reconciled<'a>(
+        &'a self,
+        tenant: TenantNamespace,
+        lease_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, SettlementOutboxError>> {
+        (**self).mark_reconciled(tenant, lease_id)
     }
 
-    fn mark_reconciled(
-        &self,
-        tenant: TenantNamespace,
-        lease_id: &str,
-        reconciled_at_ms: u64,
-    ) -> Result<bool, SettlementOutboxError> {
-        (**self).mark_reconciled(tenant, lease_id, reconciled_at_ms)
+    fn list_tenants_with_pending<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<TenantNamespace>, SettlementOutboxError>> {
+        (**self).list_tenants_with_pending(limit)
+    }
+
+    fn health_check<'a>(&'a self) -> BoxFuture<'a, Result<(), SettlementOutboxError>> {
+        (**self).health_check()
     }
 }
 
 #[derive(Debug, Clone)]
 struct OutboxRow {
     record: PendingSettlementRecord,
-    reconciled_at_ms: Option<u64>,
+    reconciled: bool,
 }
 
 #[derive(Default)]
@@ -224,9 +254,7 @@ impl InMemorySettlementOutbox {
     pub fn pending_count(&self, tenant: TenantNamespace) -> usize {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.by_tenant.get(&tenant).map_or(0, |rows| {
-            rows.values()
-                .filter(|row| row.reconciled_at_ms.is_none())
-                .count()
+            rows.values().filter(|row| !row.reconciled).count()
         })
     }
 }
@@ -242,93 +270,116 @@ impl fmt::Debug for InMemorySettlementOutbox {
 }
 
 impl SettlementOutbox for InMemorySettlementOutbox {
-    fn enqueue_pending(
-        &self,
+    fn enqueue_pending<'a>(
+        &'a self,
         record: PendingSettlementRecord,
-    ) -> Result<bool, SettlementOutboxError> {
-        validate_pending_record(&record)?;
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.unavailable {
-            return Err(SettlementOutboxError::OutboxUnavailable);
-        }
-        let tenant = record.tenant;
-        let lease_id = record.lease_id.clone();
-        let rows = guard.by_tenant.entry(tenant).or_default();
-        if rows.contains_key(&lease_id) {
-            return Ok(false);
-        }
-        rows.insert(
-            lease_id.clone(),
-            OutboxRow {
-                record,
-                reconciled_at_ms: None,
-            },
-        );
-        guard
-            .insertion_order
-            .entry(tenant)
-            .or_default()
-            .push(lease_id);
-        Ok(true)
+    ) -> BoxFuture<'a, Result<bool, SettlementOutboxError>> {
+        Box::pin(async move {
+            validate_pending_record(&record)?;
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.unavailable {
+                return Err(SettlementOutboxError::OutboxUnavailable);
+            }
+            let tenant = record.tenant;
+            let lease_id = record.lease_id.clone();
+            let rows = guard.by_tenant.entry(tenant).or_default();
+            if rows.contains_key(&lease_id) {
+                return Ok(false);
+            }
+            rows.insert(
+                lease_id.clone(),
+                OutboxRow {
+                    record,
+                    reconciled: false,
+                },
+            );
+            guard
+                .insertion_order
+                .entry(tenant)
+                .or_default()
+                .push(lease_id);
+            Ok(true)
+        })
     }
 
-    fn list_pending(
-        &self,
+    fn list_pending<'a>(
+        &'a self,
         tenant: TenantNamespace,
-    ) -> Result<Vec<PendingSettlementRecord>, SettlementOutboxError> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.unavailable {
-            return Err(SettlementOutboxError::OutboxUnavailable);
-        }
-        let Some(rows) = guard.by_tenant.get(&tenant) else {
-            return Ok(Vec::new());
-        };
-        let Some(order) = guard.insertion_order.get(&tenant) else {
-            return Ok(Vec::new());
-        };
-        Ok(order
-            .iter()
-            .filter_map(|lease_id| rows.get(lease_id))
-            .filter(|row| row.reconciled_at_ms.is_none())
-            .map(|row| row.record.clone())
-            .collect())
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<PendingSettlementRecord>, SettlementOutboxError>> {
+        Box::pin(async move {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.unavailable {
+                return Err(SettlementOutboxError::OutboxUnavailable);
+            }
+            let Some(rows) = guard.by_tenant.get(&tenant) else {
+                return Ok(Vec::new());
+            };
+            let Some(order) = guard.insertion_order.get(&tenant) else {
+                return Ok(Vec::new());
+            };
+            Ok(order
+                .iter()
+                .filter_map(|lease_id| rows.get(lease_id))
+                .filter(|row| !row.reconciled)
+                .take(limit)
+                .map(|row| row.record.clone())
+                .collect())
+        })
     }
 
-    fn list_pending_tenants(&self) -> Result<Vec<TenantNamespace>, SettlementOutboxError> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.unavailable {
-            return Err(SettlementOutboxError::OutboxUnavailable);
-        }
-        Ok(guard
-            .by_tenant
-            .iter()
-            .filter(|(_, rows)| rows.values().any(|row| row.reconciled_at_ms.is_none()))
-            .map(|(tenant, _)| *tenant)
-            .collect())
-    }
-
-    fn mark_reconciled(
-        &self,
+    fn mark_reconciled<'a>(
+        &'a self,
         tenant: TenantNamespace,
-        lease_id: &str,
-        reconciled_at_ms: u64,
-    ) -> Result<bool, SettlementOutboxError> {
-        validate_segment(lease_id)?;
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.unavailable {
-            return Err(SettlementOutboxError::OutboxUnavailable);
-        }
-        let Some(rows) = guard.by_tenant.get_mut(&tenant) else {
-            return Ok(false);
-        };
-        let Some(row) = rows.get_mut(lease_id) else {
-            return Ok(false);
-        };
-        if row.reconciled_at_ms.is_some() {
-            return Ok(false);
-        }
-        row.reconciled_at_ms = Some(reconciled_at_ms);
-        Ok(true)
+        lease_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, SettlementOutboxError>> {
+        Box::pin(async move {
+            validate_segment(lease_id)?;
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.unavailable {
+                return Err(SettlementOutboxError::OutboxUnavailable);
+            }
+            let Some(rows) = guard.by_tenant.get_mut(&tenant) else {
+                return Ok(false);
+            };
+            let Some(row) = rows.get_mut(lease_id) else {
+                return Ok(false);
+            };
+            if row.reconciled {
+                return Ok(false);
+            }
+            row.reconciled = true;
+            Ok(true)
+        })
+    }
+
+    fn list_tenants_with_pending<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<TenantNamespace>, SettlementOutboxError>> {
+        Box::pin(async move {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.unavailable {
+                return Err(SettlementOutboxError::OutboxUnavailable);
+            }
+            Ok(guard
+                .by_tenant
+                .iter()
+                .filter(|(_, rows)| rows.values().any(|row| !row.reconciled))
+                .take(limit)
+                .map(|(tenant, _)| *tenant)
+                .collect())
+        })
+    }
+
+    fn health_check<'a>(&'a self) -> BoxFuture<'a, Result<(), SettlementOutboxError>> {
+        Box::pin(async move {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.unavailable {
+                return Err(SettlementOutboxError::OutboxUnavailable);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -341,7 +392,7 @@ pub struct ReconcileReport {
     pub failed: usize,
 }
 
-/// Replays all pending settlement records in `outbox` against `store.record_outcome(...)`
+/// Replays pending settlement records in `outbox` against `store.record_outcome(...)`
 /// and marks successfully settled records as reconciled.
 ///
 /// Records whose `record_outcome` call fails remain pending in `outbox` for a future pass.
@@ -354,11 +405,15 @@ where
     O: SettlementOutbox + ?Sized,
     S: QuotaStore,
 {
-    let tenants = outbox.list_pending_tenants()?;
+    let tenants = outbox
+        .list_tenants_with_pending(DEFAULT_RECONCILE_BATCH_LIMIT)
+        .await?;
     let mut report = ReconcileReport::default();
 
     for tenant in tenants {
-        let pending = outbox.list_pending(tenant)?;
+        let pending = outbox
+            .list_pending(tenant, DEFAULT_RECONCILE_BATCH_LIMIT)
+            .await?;
         for record in pending {
             report.attempted += 1;
             let outcome_req = record.to_outcome_request(now_ms);
@@ -367,7 +422,10 @@ where
                     if res.already_settled {
                         report.already_settled += 1;
                     }
-                    if outbox.mark_reconciled(record.tenant, &record.lease_id, now_ms)? {
+                    if outbox
+                        .mark_reconciled(record.tenant, &record.lease_id)
+                        .await?
+                    {
                         report.reconciled += 1;
                     }
                 }
@@ -411,85 +469,93 @@ mod tests {
         }
     }
 
-    #[test]
-    fn outbox_enforces_idempotency_tenant_isolation_and_validation() {
+    #[tokio::test]
+    async fn outbox_enforces_idempotency_tenant_isolation_limits_and_validation() {
         let outbox = InMemorySettlementOutbox::new();
         let t_a = tenant(1);
         let t_b = tenant(2);
+
+        assert_eq!(outbox.health_check().await, Ok(()));
 
         let rec_a = sample_record(1, "lease-1", 1_200);
         let dup_a = sample_record(1, "lease-1", 9_999);
         let rec_b = sample_record(2, "lease-1", 800);
 
-        assert_eq!(outbox.enqueue_pending(rec_a.clone()), Ok(true));
-        assert_eq!(outbox.enqueue_pending(dup_a), Ok(false));
-        assert_eq!(outbox.enqueue_pending(rec_b.clone()), Ok(true));
+        assert_eq!(outbox.enqueue_pending(rec_a.clone()).await, Ok(true));
+        assert_eq!(outbox.enqueue_pending(dup_a).await, Ok(false));
+        assert_eq!(outbox.enqueue_pending(rec_b.clone()).await, Ok(true));
 
-        // Same lease_id in distinct tenants stays strictly isolated.
-        assert_eq!(outbox.list_pending(t_a), Ok(vec![rec_a.clone()]));
-        assert_eq!(outbox.list_pending(t_b), Ok(vec![rec_b.clone()]));
-        assert_eq!(outbox.list_pending(tenant(3)), Ok(Vec::new()));
-        assert_eq!(outbox.list_pending_tenants(), Ok(vec![t_a, t_b]));
+        // Same lease_id in distinct tenants stays strictly isolated and honors limits.
+        assert_eq!(outbox.list_pending(t_a, 10).await, Ok(vec![rec_a.clone()]));
+        assert_eq!(outbox.list_pending(t_a, 0).await, Ok(Vec::new()));
+        assert_eq!(outbox.list_pending(t_b, 10).await, Ok(vec![rec_b.clone()]));
+        assert_eq!(outbox.list_pending(tenant(3), 10).await, Ok(Vec::new()));
+        assert_eq!(
+            outbox.list_tenants_with_pending(10).await,
+            Ok(vec![t_a, t_b])
+        );
+        assert_eq!(outbox.list_tenants_with_pending(1).await, Ok(vec![t_a]));
         assert_eq!(outbox.pending_count(t_a), 1);
         assert_eq!(outbox.pending_count(t_b), 1);
         assert_eq!(outbox.pending_count(tenant(3)), 0);
 
         // Marking reconciled for tenant A does not affect tenant B and is idempotent.
+        assert_eq!(outbox.mark_reconciled(t_a, "lease-1").await, Ok(true));
+        assert_eq!(outbox.mark_reconciled(t_a, "lease-1").await, Ok(false));
+        assert_eq!(outbox.mark_reconciled(t_a, "unknown").await, Ok(false));
         assert_eq!(
-            outbox.mark_reconciled(t_a, "lease-1", 1_700_000_005_000),
-            Ok(true)
-        );
-        assert_eq!(
-            outbox.mark_reconciled(t_a, "lease-1", 1_700_000_006_000),
-            Ok(false)
-        );
-        assert_eq!(
-            outbox.mark_reconciled(t_a, "unknown", 1_700_000_006_000),
-            Ok(false)
-        );
-        assert_eq!(
-            outbox.mark_reconciled(tenant(3), "lease-1", 1_700_000_006_000),
+            outbox.mark_reconciled(tenant(3), "lease-1").await,
             Ok(false)
         );
         assert_eq!(outbox.pending_count(t_a), 0);
         assert_eq!(outbox.pending_count(t_b), 1);
-        assert_eq!(outbox.list_pending(t_a), Ok(Vec::new()));
-        assert_eq!(outbox.list_pending(t_b), Ok(vec![rec_b.clone()]));
-        assert_eq!(outbox.list_pending_tenants(), Ok(vec![t_b]));
+        assert_eq!(outbox.list_pending(t_a, 10).await, Ok(Vec::new()));
+        assert_eq!(outbox.list_pending(t_b, 10).await, Ok(vec![rec_b.clone()]));
+        assert_eq!(outbox.list_tenants_with_pending(10).await, Ok(vec![t_b]));
 
         // Re-enqueuing an already-reconciled (tenant, lease_id) is also idempotent (ignored).
-        assert_eq!(outbox.enqueue_pending(rec_a), Ok(false));
+        assert_eq!(outbox.enqueue_pending(rec_a).await, Ok(false));
         assert_eq!(outbox.pending_count(t_a), 0);
 
-        // Arc<T> delegation works identically.
+        // Arc<T> delegation works identically across all 5 methods.
         let arc_outbox = Arc::new(outbox.clone());
-        assert_eq!(arc_outbox.list_pending(t_b), Ok(vec![rec_b]));
-        assert_eq!(arc_outbox.list_pending_tenants(), Ok(vec![t_b]));
+        assert_eq!(arc_outbox.health_check().await, Ok(()));
+        assert_eq!(arc_outbox.list_pending(t_b, 10).await, Ok(vec![rec_b]));
         assert_eq!(
-            arc_outbox.enqueue_pending(sample_record(2, "lease-2", 500)),
-            Ok(true)
+            arc_outbox.list_tenants_with_pending(10).await,
+            Ok(vec![t_b])
         );
         assert_eq!(
-            arc_outbox.mark_reconciled(t_b, "lease-2", 1_700_000_007_000),
+            arc_outbox
+                .enqueue_pending(sample_record(2, "lease-2", 500))
+                .await,
             Ok(true)
         );
+        assert_eq!(arc_outbox.list_pending(t_b, 1).await.unwrap().len(), 1);
+        assert_eq!(arc_outbox.mark_reconciled(t_b, "lease-2").await, Ok(true));
 
-        // OutboxUnavailable propagates across all methods.
+        // OutboxUnavailable propagates across all 5 methods.
         outbox.set_unavailable(true);
         assert_eq!(
-            outbox.enqueue_pending(sample_record(1, "lease-unavail", 100)),
+            outbox.health_check().await,
             Err(SettlementOutboxError::OutboxUnavailable)
         );
         assert_eq!(
-            outbox.list_pending(t_a),
+            outbox
+                .enqueue_pending(sample_record(1, "lease-unavail", 100))
+                .await,
             Err(SettlementOutboxError::OutboxUnavailable)
         );
         assert_eq!(
-            outbox.list_pending_tenants(),
+            outbox.list_pending(t_a, 10).await,
             Err(SettlementOutboxError::OutboxUnavailable)
         );
         assert_eq!(
-            outbox.mark_reconciled(t_b, "lease-1", 1_700_000_008_000),
+            outbox.list_tenants_with_pending(10).await,
+            Err(SettlementOutboxError::OutboxUnavailable)
+        );
+        assert_eq!(
+            outbox.mark_reconciled(t_b, "lease-1").await,
             Err(SettlementOutboxError::OutboxUnavailable)
         );
         outbox.set_unavailable(false);
@@ -497,7 +563,7 @@ mod tests {
         // Validation guards.
         let mut bad = sample_record(1, "bad:lease", 100);
         assert_eq!(
-            outbox.enqueue_pending(bad.clone()),
+            outbox.enqueue_pending(bad.clone()).await,
             Err(SettlementOutboxError::InvalidKey(
                 KeyError::InvalidResourceDelimiter
             ))
@@ -505,7 +571,7 @@ mod tests {
         bad.lease_id = "ok-lease".to_owned();
         bad.provider_id = "bad:prov".to_owned();
         assert_eq!(
-            outbox.enqueue_pending(bad.clone()),
+            outbox.enqueue_pending(bad.clone()).await,
             Err(SettlementOutboxError::InvalidKey(
                 KeyError::InvalidResourceDelimiter
             ))
@@ -513,18 +579,33 @@ mod tests {
         bad.provider_id = "openai".to_owned();
         bad.key_id = "".to_owned();
         assert_eq!(
-            outbox.enqueue_pending(bad.clone()),
+            outbox.enqueue_pending(bad.clone()).await,
             Err(SettlementOutboxError::InvalidKey(KeyError::EmptyResource))
         );
         bad.key_id = "paid-1".to_owned();
         bad.failure_threshold = 0;
         assert_eq!(
-            outbox.enqueue_pending(bad.clone()),
+            outbox.enqueue_pending(bad.clone()).await,
             Err(SettlementOutboxError::InvalidRecord(
-                "failure_threshold must be >= 1"
+                "failure_threshold must be within 1..=i32::MAX"
+            ))
+        );
+        bad.failure_threshold = u32::MAX;
+        assert_eq!(
+            outbox.enqueue_pending(bad.clone()).await,
+            Err(SettlementOutboxError::InvalidRecord(
+                "failure_threshold must be within 1..=i32::MAX"
             ))
         );
         bad.failure_threshold = 1;
+        bad.budget_cap_micro_usd = Some(0);
+        assert_eq!(
+            outbox.enqueue_pending(bad.clone()).await,
+            Err(SettlementOutboxError::InvalidRecord(
+                "budget_cap_micro_usd must be >= 1 when set"
+            ))
+        );
+        bad.budget_cap_micro_usd = Some(5_000);
         for field in 0..7 {
             let mut over = bad.clone();
             match field {
@@ -537,7 +618,7 @@ mod tests {
                 _ => over.cooldown_ms = MAX_LUA_SAFE_INT + 1,
             }
             assert_eq!(
-                outbox.enqueue_pending(over),
+                outbox.enqueue_pending(over).await,
                 Err(SettlementOutboxError::InvalidRecord(
                     "numeric settlement parameter exceeds Lua 5.1 exact integer range"
                 ))
@@ -554,20 +635,20 @@ mod tests {
         max_ok.estimated_tokens = MAX_LUA_SAFE_INT;
         max_ok.actual_tokens = MAX_LUA_SAFE_INT;
         max_ok.cooldown_ms = 0;
-        assert_eq!(outbox.enqueue_pending(max_ok), Ok(true));
+        assert_eq!(outbox.enqueue_pending(max_ok).await, Ok(true));
 
         let mut max_cooldown_ok = bad.clone();
         max_cooldown_ok.lease_id = "max-cooldown-ok".to_owned();
         max_cooldown_ok.occurred_at_ms = 0;
         max_cooldown_ok.cooldown_ms = MAX_LUA_SAFE_INT;
-        assert_eq!(outbox.enqueue_pending(max_cooldown_ok), Ok(true));
+        assert_eq!(outbox.enqueue_pending(max_cooldown_ok).await, Ok(true));
 
         let mut sum_overflow = bad;
         sum_overflow.lease_id = "sum-overflow".to_owned();
         sum_overflow.occurred_at_ms = MAX_LUA_SAFE_INT;
         sum_overflow.cooldown_ms = 1;
         assert_eq!(
-            outbox.enqueue_pending(sum_overflow),
+            outbox.enqueue_pending(sum_overflow).await,
             Err(SettlementOutboxError::InvalidRecord(
                 "occurred_at_ms + cooldown_ms exceeds Lua 5.1 exact integer range"
             ))
@@ -658,8 +739,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(outbox.enqueue_pending(r1), Ok(true));
-        assert_eq!(outbox.enqueue_pending(r2), Ok(true));
+        assert_eq!(outbox.enqueue_pending(r1).await, Ok(true));
+        assert_eq!(outbox.enqueue_pending(r2).await, Ok(true));
 
         // While store is unavailable, reconcile records failures and keeps both pending.
         store.set_unavailable(true);

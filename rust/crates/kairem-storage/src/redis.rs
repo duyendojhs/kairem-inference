@@ -46,6 +46,37 @@ impl TenantNamespace {
         Ok(Self(raw))
     }
 
+    /// Returns the raw big-endian 16-byte tenant UUID bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> [u8; 16] {
+        self.0.to_be_bytes()
+    }
+
+    /// Formats the tenant identifier as a canonical lowercase hyphenated UUID string.
+    #[must_use]
+    pub fn to_uuid_string(&self) -> String {
+        let b = self.as_bytes();
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            b[4],
+            b[5],
+            b[6],
+            b[7],
+            b[8],
+            b[9],
+            b[10],
+            b[11],
+            b[12],
+            b[13],
+            b[14],
+            b[15]
+        )
+    }
+
     /// Canonical tenant key prefix sharing a single Redis Cluster hash slot.
     #[must_use]
     pub fn prefix(&self) -> String {
@@ -322,6 +353,11 @@ mod tests {
         assert_eq!(
             tenant.prefix(),
             "kairem:v1:{0000000000000000000000000000001a}:"
+        );
+        assert_eq!(tenant.as_bytes(), 0x1a_u128.to_be_bytes());
+        assert_eq!(
+            tenant.to_uuid_string(),
+            "00000000-0000-0000-0000-00000000001a"
         );
         assert!(validate_segment("openai").is_ok());
         assert!(validate_segment("key-1_a.b").is_ok());

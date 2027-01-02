@@ -7,4 +7,5 @@ pub mod byok;
 pub mod ledger;
 pub mod lua;
 pub mod outbox;
+pub mod postgres_outbox;
 pub mod redis;

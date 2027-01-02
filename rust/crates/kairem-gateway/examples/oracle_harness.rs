@@ -384,6 +384,7 @@ const fn gateway_error_variant(err: &GatewayRouteError) -> &'static str {
         GatewayRouteError::UpstreamFailedAfterFirstByte { .. } => "UpstreamFailedAfterFirstByte",
         GatewayRouteError::UpstreamNonRetryable { .. } => "UpstreamNonRetryable",
         GatewayRouteError::SettlementFailed { .. } => "SettlementFailed",
+        GatewayRouteError::SettlementOutboxUnavailable { .. } => "SettlementOutboxUnavailable",
         GatewayRouteError::PricingOverflow => "PricingOverflow",
         GatewayRouteError::InvalidRequest => "InvalidRequest",
         GatewayRouteError::InvalidTenant => "InvalidTenant",
@@ -411,6 +412,12 @@ fn format_alerts(alerts: &[OperatorAlert]) -> Vec<String> {
                 actual_micro_usd,
                 ..
             } => format!("SettlementPending:{provider_id}:{key_id}:{actual_micro_usd}"),
+            OperatorAlert::OutboxUnavailable {
+                provider_id,
+                key_id,
+                actual_micro_usd,
+                ..
+            } => format!("OutboxUnavailable:{provider_id}:{key_id}:{actual_micro_usd}"),
         })
         .collect()
 }
@@ -675,6 +682,9 @@ fn error_for_variant(name: &str) -> Option<GatewayRouteError> {
             alerts: Vec::new(),
         }),
         "SettlementFailed" => Some(GatewayRouteError::SettlementFailed { alerts: Vec::new() }),
+        "SettlementOutboxUnavailable" => {
+            Some(GatewayRouteError::SettlementOutboxUnavailable { alerts: Vec::new() })
+        }
         "PricingOverflow" => Some(GatewayRouteError::PricingOverflow),
         "InvalidRequest" => Some(GatewayRouteError::InvalidRequest),
         "InvalidTenant" => Some(GatewayRouteError::InvalidTenant),

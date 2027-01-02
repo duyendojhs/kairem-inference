@@ -744,10 +744,11 @@ where
         &self.auth
     }
 
-    /// Returns the attached [`SettlementOutbox`], if any.
+    /// Returns the attached [`SettlementOutbox`], if any (single source of truth: prefers explicit
+    /// runtime outbox override and falls back to [`GatewayRouter::outbox`]).
     #[must_use]
     pub fn outbox(&self) -> Option<&Arc<dyn SettlementOutbox>> {
-        self.outbox.as_ref()
+        self.outbox.as_ref().or_else(|| self.router.outbox())
     }
 
     /// Returns the attached [`NodeTunnelHub`], if any.
@@ -756,7 +757,8 @@ where
         self.tunnel_hub.as_ref()
     }
 
-    /// Evaluates gateway readiness (`GET /readyz`), failing closed when the quota store is unreachable.
+    /// Evaluates gateway readiness (`GET /readyz`), failing closed when the quota store or
+    /// attached durable settlement outbox is unreachable.
     pub async fn is_ready(&self) -> bool {
         if let Some(ref check) = self.ready_check {
             return check().await;
@@ -764,12 +766,22 @@ where
         let Ok(probe_tenant) = TenantNamespace::try_new(HEALTH_PROBE_TENANT_ID) else {
             return false;
         };
-        self.router
+        if self
+            .router
             .router()
             .store()
             .budget_snapshot(probe_tenant)
             .await
-            .is_ok()
+            .is_err()
+        {
+            return false;
+        }
+        if let Some(outbox) = self.outbox()
+            && outbox.health_check().await.is_err()
+        {
+            return false;
+        }
+        true
     }
 
     fn now_ms(&self) -> u64 {
@@ -954,12 +966,16 @@ where
                 }
                 _ = ticker.tick() => {
                     let now_ms = runtime.now_ms();
-                    let _ = reconcile_pending_settlements(
-                        outbox.as_ref(),
-                        runtime.router().router().store(),
-                        now_ms,
-                    )
-                    .await;
+                    if runtime.router().router().outbox().is_some() {
+                        let _ = runtime.router().router().reconcile_outbox(now_ms).await;
+                    } else {
+                        let _ = reconcile_pending_settlements(
+                            outbox.as_ref(),
+                            runtime.router().router().store(),
+                            now_ms,
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -1773,7 +1789,10 @@ const fn redacted_route_error_json(err: &GatewayRouteError) -> &'static str {
         | GatewayRouteError::BudgetStoreUnavailable
         | GatewayRouteError::NoEligibleCandidate
         | GatewayRouteError::RetriesExhausted { .. }
-        | GatewayRouteError::SettlementFailed { .. } => r#"{"error":"service_unavailable"}"#,
+        | GatewayRouteError::SettlementFailed { .. }
+        | GatewayRouteError::SettlementOutboxUnavailable { .. } => {
+            r#"{"error":"service_unavailable"}"#
+        }
         GatewayRouteError::UpstreamFailedAfterFirstByte { .. } => r#"{"error":"bad_gateway"}"#,
         GatewayRouteError::UpstreamNonRetryable { .. } => r#"{"error":"upstream_error"}"#,
         GatewayRouteError::PricingOverflow => r#"{"error":"internal_error"}"#,
