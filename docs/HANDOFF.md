@@ -1,11 +1,11 @@
-# Sprint S5 / S5.1 Engineering Handoff Baseline
+# Sprint S6 & v1.0 Release Readiness Engineering Handoff Baseline
 
 - **Repository:** `duyendojhs/kairem-inference` (Single Owner: `@duyendojhs`)
 - **Contract Baseline:** [`docs/BUILD-CONTRACT.md`](BUILD-CONTRACT.md) **v1.0 (Frozen for S0–S6)**
 - **Snapshot Date:** `2027-01-02`
-- **Verified `main` SHA (Pre-Handoff):** `1060759`
+- **Verified `main` SHA (Pre-Handoff):** `9f22b24`
 
-## 1. Completed Milestones (`S0`, `S0.1`, `S0.2`, `S1`, `S2`, `S2.1`, `S3`, `S3.1`, `S4`, `S4.1`, `S5`, `S5.1`)
+## 1. Completed Milestones (`S0`, `S0.1`, `S0.2`, `S1`, `S2`, `S2.1`, `S3`, `S3.1`, `S4`, `S4.1`, `S5`, `S5.1`, `S6`)
 
 ### Sprint S0 / S0.1 / S0.2 — Governance, Architecture & Big-Tech CI/CD Baseline
 - Frozen Build Contract (`I-01..I-19`, `D-01..D-12`, `S0–S6`), Apache-2.0 `LICENSE`, `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md`, 13-crate DAG architecture, `ADR-001..ADR-012`, `docs/traceability.md`, extensible `.ai/` agent ownership & 10 Big-Tech playbooks, Docker Compose dev/prod skeletons (`compose.yml`, `compose.prod.yml`), Node 24 SHA-pinned CI/Security/Nightly/Scorecard workflows, zero-dep Python AST mutation engine (`94.8%` kill score), Big-Tech Dependabot policy, OpenSSF Best Practices **Passing** badge (`#19123`), and `main` branch + tag protection rulesets.
@@ -35,8 +35,6 @@
 | Sprint S4 Exit Gate (`I-11` Full & Nightly Kani Expansion) | Real end-to-end offline mTLS + WSS + mock Ollama/vLLM invariant suite `rust/tests/invariants/i11_node_outbound.rs` (covering cross-dialect Anthropic->Ollama, OpenAI fast-path vLLM, cross-tenant & T-04 auth rejection matrix, `< 50ms` revocation & abort local GPU halts, `< 2s` transient reconnect recovery, 2-node prefix affinity, and static zero-listener guard), `invariant-matrix.json` promotion (`18/19` active), and Nightly `rust-kani` expansion (`19/19` proofs across 8 crates) | #189 |
 | Sprint S4.1 Hardening — Tunnel Liveness, Storage/Router Fail-Closed & Payload Authz (`I-08`, `I-09`, `I-11`, `I-17`) | Bidirectional Hub `Heartbeat`/`HeartbeatAck`, inbound idle eviction & active credential expiry (`#194`); O(log N) ZSET lease reaping, fail-closed post-dispatch settlement (`SettlementPending`) & conservative post-first-byte paid billing, `lease_ttl_ms > max_request_timeout_ms` Kani proof (`20/20`), and Tier-1 over-cap alert suppression (`#195`); zero-DOM payload model authorization (`verify_payload_model`), local bridge & hub stream deadlines, and UTF-8 URL validation safety (`#196`); plus E2E regression expansion (`i11_node_outbound.rs`, `i17_zero_unintended_spend.rs`) & Handoff/Changelog alignment (`#197`) | #194, #195, #196, #197 |
 
-> **Deployment Boundary Note:** `kairem-gateway` (HTTP routing + mTLS WSS tunnel hub) is currently verified at the library + real-socket E2E boundary (`http_routing_e2e.rs`, `i11_node_outbound.rs`); the deployable HTTP/WSS server binary (`TcpListener`/Axum serve) is wired in Sprint S6 per [`docs/BUILD-CONTRACT.md`](BUILD-CONTRACT.md).
-
 ### Sprint S5 & S5.1 — Python Reference Oracle, Differential Parity, Perf Benchmarks, Billing Integrity & Storage Mutation Gate (`I-15` Full, `I-19` Full)
 
 | Area | Key Deliverables | PRs |
@@ -47,9 +45,18 @@
 | Sprint S5 Exit Gate — CI/Nightly Wiring & Matrix Promotion (`I-13`, `I-15`, `I-19`) | Path-filtered `python-oracle` CI job (ruff, `>= 80%` branch coverage, live parity + 4-floor bench + `I-13` JUnit zero-skip) wired into `CI Gate` (`check_ci_gate_logic.py`), Nightly `rust-mutation` expansion to `7` crates (`kairem-storage` added) and full `I-19` verification, promotion of `I-15` to `full`, narrowing `I-13` pending scope to S6 Frontend only, and S5 Handoff/Changelog update | #205 |
 | Sprint S5.1 Hardening — Billing Integrity, Idle Wakeups & Fair/Concurrent Benchmarks (`I-02`, `I-03`, `I-10`, `I-11`, `I-17`, `I-19`) | Removed `50ms` idle session expiry wakeup cap in `NodeTunnelHub` (`#214`); preserved full idempotent settlement summary (`refunded_micro_usd` + alerts) in `record_outcome.lua` & `InMemoryQuotaStore`, enforced fail-closed post-dispatch `PricingOverflow` (including `> MAX_LUA_SAFE_INT`), added PostgreSQL `0005_settlement_outbox.sql` (`7` FORCE RLS tables, column-scoped `UPDATE (status, reconciled_at)`) + `kairem_storage::outbox::reconcile_pending_settlements` wired into `Router`, optimized Redis key builders & killed 4 actionable storage mutants (`#215`); enforced 100% symmetric `B4` measurement boundaries, added Tier-2 zero-CVE Performance Oracle (`FastAPI + uvloop + pydantic_core` + pooled `httpx`, excluding `orjson <= 3.13.0` due to unpatched Critical/High CVEs) running `B5` concurrent HTTP SSE proxy benchmarks (`c = 1, 8, 32`) in Nightly, and expanded differential corpus to `73` cases (`#216`) | #214, #215, #216 |
 
-## 2. Verified Sprint S5 / S5.1 Exit Gate Evidence (Pre-Handoff `main` @ `1060759`)
+### Sprint S6 — Deployable Gateway Server, Next.js 16 Frontend, Hardened VPS Compose & v1.0 Exit Gate (`I-13` Full — `19/19` Active & Full)
 
-### Active Invariant Verifiers (`docs/04-quality/invariant-matrix.json`, `19/19` Active, Zero Skips)
+| Area | Key Deliverables | PRs / Issue |
+| :--- | :--- | :--- |
+| Hardened VPS Production Compose & Non-Root Dockerfiles (`I-01`, `I-02`, `I-04`, `I-16`) | Hardened `compose.prod.yml` with read-only filesystems, dropped capabilities, loopback bindings, non-root multi-stage `infra/docker/gateway.Dockerfile` & `infra/docker/frontend.Dockerfile`, `scripts/ci/verify_compose_env.py` (`48` self-tests, `100%` AST mutation score), and `docs/05-operations/vps-production-runbook.md` | #222 |
+| Next.js 16 Public Surface & Control Plane (`I-01`, `I-02`, `I-13`, `I-16`) | Standalone Next.js 16 (`output: "standalone"`) public site (`kairem.com`) & control plane (`app.kairem.com` under `/app`) with strict CSP/security headers, 0 npm CVEs, and `25` zero-skip Vitest tests emitting `frontend/junit.xml` | #223 |
+| Deployable `kairem-gateway` Server Binary & Chaos Failover (`I-05`, `I-06`, `I-08`, `I-09`, `I-11`, `I-17`) | Deployable `kairem-gateway` HTTP/1.1 + mTLS WSS server binary (`--check-config`, `/healthz`, `/readyz`, 4 inference dialects, `< 50ms` abort propagation, `SettlementOutbox` background reconciler, graceful shutdown) and `12` offline chaos/failover integration tests (`server_chaos.rs`) | #224 |
+| Sprint S6 Exit Gate — Frontend CI, 62-Provider Probe & `I-13` Full Promotion (`I-13` Full, `I-14`, `I-15`, `I-16`) | Path-filtered `frontend` CI job (lint, typecheck, zero-skip Vitest JUnit, standalone build) wired into `CI Gate` (`check_ci_gate_logic.py`), pure-stdlib 62-provider protocol conformance probe (`benchmarks/rust-vs-python/provider_probe.py`) + frontend zero-skip verification in Nightly, `.ai/ownership.json` `docs/05-operations/**` ownership, and promotion of `I-13` to `full` (**`19/19` Active and `19/19` Full**) | Issue #221 |
+
+## 2. Verified Sprint S6 Exit Gate Evidence (Pre-Handoff `main` @ `9f22b24`)
+
+### Active Invariant Verifiers (`docs/04-quality/invariant-matrix.json`, `19/19` Active, `19/19` Full, Zero Skips)
 - **`I-01` (Active / Full):** `rust/tests/invariants/i01_zpr.rs`, `rust/crates/kairem-gateway/tests/zpr_dispatch.rs`
 - **`I-02` (Active / Full):** `rust/tests/invariants/i02_secret_redaction.rs`, `rust/tests/invariants/i01_zpr.rs`
 - **`I-03` (Active / Full):** `rust/tests/invariants/i03_tenant_isolation.rs`, `rust/crates/kairem-gateway/tests/auth_boundary.rs`, `rust/crates/kairem-storage/tests/tenant_schema.sql`, `rust/crates/kairem-storage/examples/redis_smoke.rs`, `rust/crates/kairem-storage/src/lua.rs`
@@ -62,7 +69,7 @@
 - **`I-10` (Active / Full):** `rust/tests/invariants/i10_audit_chain.rs`, `rust/crates/kairem-storage/tests/tenant_schema.sql`
 - **`I-11` (Active / Full):** `rust/tests/invariants/i11_node_outbound.rs`
 - **`I-12` (Active / Full):** `rust/tests/invariants/i12_offline_deterministic.rs`
-- **`I-13` (Active / Partial — S6 Frontend JUnit pending):** `scripts/ci/check_no_skips.py`, `rust/tests/invariants/i12_offline_deterministic.rs`
+- **`I-13` (Active / Full):** `scripts/ci/check_no_skips.py`, `rust/tests/invariants/i12_offline_deterministic.rs`, `frontend/vitest.config.ts`
 - **`I-14` (Active / Full):** `scripts/ci/check_invariants.py`
 - **`I-15` (Active / Full):** `scripts/ci/run_checks.py`, `scripts/ci/check_mutations.py`, `benchmarks/rust-vs-python/mutation_gate.py`, `scripts/verify.sh`
 - **`I-16` (Active / Full):** `scripts/ci/check_action_shas.py`, `scripts/ci/check_single_owner.py`, `scripts/ci/check_path_ownership.py`, `scripts/ci/check_rust_boundaries.py`
@@ -73,11 +80,12 @@
 ### Formal Verification & Nightly Quality Gates
 - **Kani Bounded Model Checking (`20/20` proofs verified across 8 crates):** `kairem-ir`, `kairem-security`, `kairem-sse`, `kairem-gateway`, `kairem-profiles`, `kairem-registry`, `kairem-router`, `kairem-node`.
 - **Nightly `cargo-mutants` Coverage (`floor = 80%`, `7` crates):** `kairem-ir`, `kairem-sse`, `kairem-security`, `kairem-profiles`, `kairem-registry`, `kairem-router`, `kairem-storage`.
+- **Nightly Conformance & Frontend Verification:** `benchmarks/rust-vs-python/provider_probe.py` (62-provider offline conformance + zero-skip JUnit XML), `frontend` lint/typecheck/zero-skip Vitest JUnit/standalone build, and `benchmarks/rust-vs-python/bench_http_b5.py`.
 - **Governance & Crate Boundaries (`I-14`, `I-16`):** `scripts/ci/run_checks.py --self-test`, `scripts/ci/run_checks.py --mode governance`, and `scripts/ci/check_rust_boundaries.py`.
 
-## 3. Next Execution Gate: Sprint S6 Kickoff Pointers
+## 3. v1.0 Production Readiness & Release Checklist
 
-- **Milestone S6 (`Web App, Deployable Gateway Binary, Production Compose, Chaos & Release Hardening` — `I-13` Full):**
-  - Wire deployable `kairem-gateway` HTTP/WSS production server binary (`TcpListener`/Axum serve connecting `GatewayRouter`, `NodeTunnelHub`, and PostgreSQL/Redis runtime lifecycle).
-  - Build Next.js 16 frontend (`kairem.com` landing/docs & `app.kairem.com` dashboard/chatbox/BYOK/key-pool/local-node console) with JUnit XML zero-skip CI enforcement (`I-13` promotion to `full`).
-  - Finalize production VPS `compose.prod.yml` hardening, chaos & failover drills (Redis/gateway/node restarts), scheduled live provider health probes, and v1.0 release readiness.
+- **VPS Production Rollout:** Provision the host following [`docs/05-operations/vps-production-runbook.md`](05-operations/vps-production-runbook.md), generate production `.env` secrets, validate with `python3 scripts/ci/verify_compose_env.py` and `kairem-gateway --check-config`, and launch `compose.prod.yml` with non-root read-only containers.
+- **Cloudflare DNS & Tunnel Cutover:** Bind `kairem.com` (public surface), `app.kairem.com` (control plane), and `api.kairem.com` / mTLS WSS tunnel ingress behind Cloudflare DNS/Zero Trust Tunnel with strict TLS 1.3 and origin lockdown.
+- **Live PostgreSQL 16 & Redis 7 Runtime Activation:** Apply SQL migrations `0001..0005` (`FORCE ROW LEVEL SECURITY` on all 7 tenant tables), provision least-privilege Redis 7 tenant ACL prefixes, verify `/healthz` and `/readyz`, and confirm background `SettlementOutbox` reconciliation metrics.
+- **Signed `v1.0.0` Release Tag:** After a green `main` CI Gate, Security Gate, and Nightly Verification run across all `19/19` Full invariants, promote `[Unreleased]` in `CHANGELOG.md` to `[1.0.0]` and cut a signed annotated tag `v1.0.0` under tag protection rulesets.

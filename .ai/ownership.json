@@ -69,7 +69,7 @@
     },
     {
       "id": "wrk-infra", "tier": "flash", "lead": "lead-app-ops",
-      "paths": ["compose.yml", "compose.prod.yml", "infra/**", "scripts/ci/verify_compose_env.py"]
+      "paths": ["compose.yml", "compose.prod.yml", "infra/**", "docs/05-operations/**", "scripts/ci/verify_compose_env.py"]
     },
     {
       "id": "wrk-metatest", "tier": "inherit", "lead": "lead-app-ops",

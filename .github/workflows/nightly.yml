@@ -72,7 +72,32 @@ jobs:
             --rust-bin target/release/examples/oracle_harness \
             --concurrencies 1,8,32 \
             --requests 120
-      # Sprint S6 plug-in: Scheduled 62-provider live health and protocol conformance probe.
+      - name: Run 62-provider protocol conformance probe & zero-skip JUnit check
+        run: |
+          set -euo pipefail
+          python3 benchmarks/rust-vs-python/provider_probe.py --self-test
+          python3 benchmarks/rust-vs-python/provider_probe.py \
+            --junit "$RUNNER_TEMP/nightly-provider-probe-junit.xml"
+          python3 scripts/ci/check_no_skips.py --junit "$RUNNER_TEMP/nightly-provider-probe-junit.xml"
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'frontend/package-lock.json'
+      - name: Verify Frontend lint, typecheck, zero-skip Vitest JUnit & standalone build
+        working-directory: frontend
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm run lint
+          npm run typecheck
+          npm test
+          python3 ../scripts/ci/check_no_skips.py --junit junit.xml
+          rm -f junit.xml
+          npm run build
 
   rust-mutation:
     name: Rust Mutation Floor (${{ matrix.crate }})
