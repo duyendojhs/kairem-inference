@@ -1,4 +1,6 @@
-# Local development and CI full-stack service skeleton.
+# Local development and CI full-stack service topology.
+# Default `docker compose up -d` starts PostgreSQL 16 and Redis 7 on loopback.
+# Add `--profile app` to build and run containerized kairem-gateway and kairem-web locally.
 
 services:
   postgres:
@@ -31,6 +33,45 @@ services:
       timeout: 3s
       retries: 10
       start_period: 5s
+
+  kairem-gateway:
+    build:
+      context: .
+      dockerfile: infra/docker/gateway.Dockerfile
+    profiles: ["app"]
+    environment:
+      KAIREM_GATEWAY_BIND_ADDR: ${KAIREM_GATEWAY_BIND_ADDR:-0.0.0.0:8080}
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      REDIS_URL: ${REDIS_URL:?set REDIS_URL}
+      KAIREM_MASTER_ENCRYPTION_KEY: ${KAIREM_MASTER_ENCRYPTION_KEY:?set KAIREM_MASTER_ENCRYPTION_KEY}
+      KAIREM_API_KEY_HMAC_SECRET: ${KAIREM_API_KEY_HMAC_SECRET:?set KAIREM_API_KEY_HMAC_SECRET}
+      KAIREM_AUDIT_HMAC_SECRET: ${KAIREM_AUDIT_HMAC_SECRET:?set KAIREM_AUDIT_HMAC_SECRET}
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  kairem-web:
+    build:
+      context: .
+      dockerfile: infra/docker/frontend.Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-https://api.kairem.com}
+    profiles: ["app"]
+    environment:
+      NODE_ENV: production
+      PORT: ${KAIREM_WEB_PORT:-3000}
+      HOSTNAME: 0.0.0.0
+      NEXT_TELEMETRY_DISABLED: "1"
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-https://api.kairem.com}
+    ports:
+      - "127.0.0.1:${KAIREM_WEB_PORT:-3000}:3000"
+    depends_on:
+      kairem-gateway:
+        condition: service_healthy
 
 volumes:
   pg_data:

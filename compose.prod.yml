@@ -1,9 +1,14 @@
-# Production VPS topology (standalone; no host-exposed DB/cache ports).
+# Production VPS topology (ADR-010 S6 hardened: zero host-exposed ports,
+# non-root read-only app containers, dropped capabilities, and resource limits).
 
 services:
   postgres:
     image: postgres:16.6-alpine
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 2.0
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-kairem}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
@@ -22,6 +27,10 @@ services:
   redis:
     image: redis:7.4-alpine
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
     command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD}
     environment:
       REDISCLI_AUTH: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
@@ -36,24 +45,89 @@ services:
       retries: 10
       start_period: 5s
 
+  kairem-gateway:
+    image: ghcr.io/duyendojhs/kairem-gateway:${KAIREM_IMAGE_TAG:-0.1.0}
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    mem_limit: 512m
+    cpus: 2.0
+    environment:
+      KAIREM_GATEWAY_BIND_ADDR: ${KAIREM_GATEWAY_BIND_ADDR:-0.0.0.0:8080}
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      REDIS_URL: ${REDIS_URL:?set REDIS_URL}
+      KAIREM_MASTER_ENCRYPTION_KEY: ${KAIREM_MASTER_ENCRYPTION_KEY:?set KAIREM_MASTER_ENCRYPTION_KEY}
+      KAIREM_API_KEY_HMAC_SECRET: ${KAIREM_API_KEY_HMAC_SECRET:?set KAIREM_API_KEY_HMAC_SECRET}
+      KAIREM_AUDIT_HMAC_SECRET: ${KAIREM_AUDIT_HMAC_SECRET:?set KAIREM_AUDIT_HMAC_SECRET}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - kairem_internal
+      - kairem_edge
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  kairem-web:
+    image: ghcr.io/duyendojhs/kairem-web:${KAIREM_IMAGE_TAG:-0.1.0}
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /app/.next/cache:rw,noexec,nosuid,size=64m
+    mem_limit: 512m
+    cpus: 1.0
+    environment:
+      NODE_ENV: production
+      PORT: ${KAIREM_WEB_PORT:-3000}
+      HOSTNAME: 0.0.0.0
+      NEXT_TELEMETRY_DISABLED: "1"
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-https://api.kairem.com}
+    depends_on:
+      kairem-gateway:
+        condition: service_healthy
+    networks:
+      - kairem_edge
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
   cloudflared:
     image: cloudflare/cloudflared:2025.11.1
     restart: unless-stopped
     profiles: ["tunnel"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: 0.5
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN}
     networks:
       - kairem_edge
-
-  # Sprint S3 integration point: `kairem-gateway` Rust service plugs in here:
-  #   kairem-gateway:
-  #     image: ghcr.io/duyendojhs/kairem-gateway:<git-sha>
-  #     restart: unless-stopped
-  #     depends_on:
-  #       postgres: { condition: service_healthy }
-  #       redis: { condition: service_healthy }
-  #     networks: [kairem_internal, kairem_edge]
 
 networks:
   kairem_internal:
