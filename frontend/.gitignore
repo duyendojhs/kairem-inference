@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.*
+
+# Next.js build output
+.next/
+out/
+next-env.d.ts
+
+# Test & coverage artifacts
+junit.xml
+coverage/
+*.tsbuildinfo
+
+# Local env files
+.env
+.env*.local
