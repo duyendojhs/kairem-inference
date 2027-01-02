@@ -54,6 +54,11 @@ Security fixes and vulnerability advisories are tracked in dedicated `### Securi
     - Upgraded Redis/in-memory lease reaping to bounded O(log N) ZSET indexing, enforced fail-closed post-dispatch paid settlement (`RouteError::SettlementFailed`, `OperatorAlert::SettlementPending`) and conservative post-first-byte paid billing, added Kani proof `prove_lease_ttl_strictly_exceeds_max_request_timeout` (`20/20` proofs across 8 crates), and suppressed `BudgetCapExceeded` alert spam on `Tier1Free` calls (`#195`).
     - Enforced zero-DOM payload model authorization (`verify_payload_model`) rejecting mismatched or duplicate-key smuggled models before touching local GPUs, added explicit `kairem-node` bridge and `NodeTunnelHub` stream deadlines, and hardened UTF-8 URL validation safety (`#196`).
     - Expanded `i11_node_outbound.rs` and `i17_zero_unintended_spend.rs` with S4.1 end-to-end regression coverage and aligned `docs/HANDOFF.md` and `CHANGELOG.md` (`#193`).
+- **Sprint S5 — Python Reference Oracle, Differential Parity, Performance Floors & Storage Mutation Gate (`I-15` Full, `I-19` Full):**
+  - Added `#![forbid(unsafe_code)]` Rust `oracle_harness` example (`kairem-gateway`) and pure-stdlib Python 3.12 `benchmarks/rust-vs-python/bench_suite.py` enforcing all 4 `I-19` hard floors (`100%` parity, `>= 2.0x` RPS, `<= 1/3` p99 latency overhead, `<= 1/3` Linux Peak RSS) (`#202`).
+  - Implemented pure-stdlib Python 3.12 Reference Oracle (`ml/oracle/{ir_oracle,stream_oracle,router_oracle,corpus,verify_parity}.py`) proving `100%` differential parity across `39/39` corpus cases (`43/43` with `--with-bench`), `>= 80%` branch coverage, zero-skip JUnit XML reporting, and promoted `I-19` to `active` / `full` (`19/19` active invariants) (`#203`).
+  - Hardened `kairem-storage` unit tests with RAII non-blocking `MockRedisServer`, raising `cargo-mutants` kill rate from `74.1%` (`2` timeouts) to `98.33%` (`0` timeouts) (`#204`).
+  - Wired path-filtered `python-oracle` CI job (ruff, `>= 80%` branch coverage, live parity + benchmarks + `I-13` JUnit zero-skip) into `CI Gate`, expanded Nightly `rust-mutation` to `7` crates (`kairem-storage` added) and full `I-19` verification, promoted `I-15` to `full`, narrowed `I-13` pending scope to S6 Frontend only, and updated `docs/HANDOFF.md` (`#201`).
 
 ### Security
 

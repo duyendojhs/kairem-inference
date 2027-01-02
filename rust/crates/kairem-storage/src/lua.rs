@@ -1125,15 +1125,43 @@ impl fmt::Debug for InMemoryQuotaStore {
     }
 }
 
+fn validate_in_memory_segments(
+    provider_id: &str,
+    key_id: &str,
+    lease_id: &str,
+    now_ms: Option<u64>,
+) -> Result<(), QuotaStoreError> {
+    validate_segment(provider_id)?;
+    validate_segment(key_id)?;
+    validate_segment(lease_id)?;
+    let key_base_len = 5_usize
+        .saturating_add(provider_id.len())
+        .saturating_add(key_id.len());
+    let max_suffix_len = match now_ms {
+        Some(ts) => {
+            let bucket_digits = minute_bucket(ts)
+                .checked_ilog10()
+                .map_or(1, |d| d as usize + 1);
+            16_usize.max(5_usize.saturating_add(bucket_digits))
+        }
+        None => 16_usize,
+    };
+    if key_base_len.saturating_add(max_suffix_len) > 128
+        || 8_usize.saturating_add(lease_id.len()) > 128
+    {
+        return Err(QuotaStoreError::InvalidKey(KeyError::ResourceTooLong));
+    }
+    Ok(())
+}
+
 impl QuotaStore for InMemoryQuotaStore {
     async fn lease_and_reserve(&self, req: &LeaseRequest) -> Result<LeaseOutcome, QuotaStoreError> {
         validate_lease_request(req)?;
-        let keys = LeaseKeys::build(
-            req.tenant,
+        validate_in_memory_segments(
             &req.provider_id,
             &req.key_id,
-            req.now_ms,
             &req.lease_id,
+            Some(req.now_ms),
         )?;
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1227,7 +1255,7 @@ impl QuotaStore for InMemoryQuotaStore {
             .probe_leases
             .get(&scope)
             .is_some_and(|probes| probes.contains_key(&req.lease_id));
-        let already_settled = guard.is_settled(req.tenant, &keys.settled, req.now_ms);
+        let already_settled = guard.is_settled(req.tenant, &req.lease_id, req.now_ms);
         if dup_budget || dup_probe || already_settled {
             return Err(QuotaStoreError::DuplicateLease);
         }
@@ -1371,12 +1399,11 @@ impl QuotaStore for InMemoryQuotaStore {
 
     async fn record_outcome(&self, req: &OutcomeRequest) -> Result<OutcomeResult, QuotaStoreError> {
         validate_outcome_request(req)?;
-        let keys = OutcomeKeys::build(
-            req.tenant,
+        validate_in_memory_segments(
             &req.provider_id,
             &req.key_id,
-            req.now_ms,
             &req.lease_id,
+            Some(req.now_ms),
         )?;
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1386,7 +1413,7 @@ impl QuotaStore for InMemoryQuotaStore {
         guard.record_tenant_now(req.tenant, req.now_ms);
 
         // 0. Idempotency claim (with SETTLED_MARKER_TTL_SECS parity).
-        if !guard.claim_settled(req.tenant, keys.settled, req.now_ms) {
+        if !guard.claim_settled(req.tenant, req.lease_id.clone(), req.now_ms) {
             let current_spent = guard
                 .budgets
                 .get(&req.tenant)
@@ -1527,7 +1554,7 @@ impl QuotaStore for InMemoryQuotaStore {
     }
 
     async fn release_lease(&self, req: &ReleaseRequest) -> Result<ReleaseResult, QuotaStoreError> {
-        let keys = ReleaseKeys::build(req.tenant, &req.provider_id, &req.key_id, &req.lease_id)?;
+        validate_in_memory_segments(&req.provider_id, &req.key_id, &req.lease_id, None)?;
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.unavailable {
@@ -1539,7 +1566,7 @@ impl QuotaStore for InMemoryQuotaStore {
             .get(&req.tenant)
             .copied()
             .unwrap_or_else(current_unix_ms);
-        if !guard.claim_settled(req.tenant, keys.settled, now_ms) {
+        if !guard.claim_settled(req.tenant, req.lease_id.clone(), now_ms) {
             return Ok(ReleaseResult {
                 released_micro_usd: 0,
                 released_probe: false,
@@ -3655,5 +3682,36 @@ mod tests {
         after.failure_threshold = 100;
         after.cooldown_ms = 10_000;
         assert!(store.record_outcome(&after).await.unwrap().breaker_opened);
+    }
+
+    #[test]
+    fn validate_in_memory_segments_matches_redis_resource_length_bounds() {
+        // Exact 128-byte boundary for `key:<p>:<k>:probe_lease_exp` (5 + 53 + 54 + 16 = 128)
+        let p53 = "p".repeat(53);
+        let k54 = "k".repeat(54);
+        let k55 = "k".repeat(55);
+        assert!(validate_in_memory_segments(&p53, &k54, "l1", None).is_ok());
+        assert_eq!(
+            validate_in_memory_segments(&p53, &k55, "l1", None),
+            Err(QuotaStoreError::InvalidKey(KeyError::ResourceTooLong))
+        );
+
+        // Exact 128-byte boundary for `settled:<lease_id>` (8 + 120 = 128 vs 8 + 121 = 129)
+        let l120 = "a".repeat(120);
+        let l121 = "a".repeat(121);
+        assert!(validate_in_memory_segments("p", "k", &l120, None).is_ok());
+        assert_eq!(
+            validate_in_memory_segments("p", "k", &l121, None),
+            Err(QuotaStoreError::InvalidKey(KeyError::ResourceTooLong))
+        );
+
+        // 12-digit minute bucket (`5 + 12 = 17 > 16`): 5 + 53 + 53 + 17 = 128 OK, 5 + 53 + 54 + 17 = 129 ERR.
+        let far_future_ms = 100_000_000_000_u64 * 60_000;
+        let k53 = "k".repeat(53);
+        assert!(validate_in_memory_segments(&p53, &k53, "l1", Some(far_future_ms)).is_ok());
+        assert_eq!(
+            validate_in_memory_segments(&p53, &k54, "l1", Some(far_future_ms)),
+            Err(QuotaStoreError::InvalidKey(KeyError::ResourceTooLong))
+        );
     }
 }
