@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Enforce the cargo-mutants >= 80% mutation-kill gate for core Rust crates (ADR-012, I-15)."""
 from __future__ import annotations
-import argparse, json, subprocess, sys, tempfile
+import argparse, json, os, subprocess, sys, tempfile
 from pathlib import Path
 
 FIELDS = ("caught", "missed", "timeout", "unviable", "total_mutants")
@@ -20,10 +20,25 @@ def passes(report: dict[str, object], min_kill_rate: int = 80) -> bool:
     viable = caught + missed
     return viable > 0 and timeout == 0 and viable + unviable == total and caught * 100 >= min_kill_rate * viable
 
-def verify(crate: str, min_kill_rate: int = 80, timeout_secs: int = 300) -> int:
+def verify(crate: str, min_kill_rate: int = 80, timeout_secs: int = 300, jobs: int | None = None) -> int:
     """Run cargo-mutants for `crate` and enforce `min_kill_rate` against outcomes.json."""
-    if not crate or crate.startswith("-") or not _valid_floor(min_kill_rate) or isinstance(timeout_secs, bool) or not isinstance(timeout_secs, int) or timeout_secs <= 0:
-        print(f"ERROR: invalid arguments crate={crate!r} min_kill_rate={min_kill_rate!r} timeout_secs={timeout_secs!r}", file=sys.stderr)
+    worker_jobs = min(os.cpu_count() or 1, 2) if jobs is None else jobs
+    if (
+        not crate
+        or crate.startswith("-")
+        or not _valid_floor(min_kill_rate)
+        or isinstance(timeout_secs, bool)
+        or not isinstance(timeout_secs, int)
+        or timeout_secs <= 0
+        or isinstance(worker_jobs, bool)
+        or not isinstance(worker_jobs, int)
+        or worker_jobs <= 0
+    ):
+        print(
+            f"ERROR: invalid arguments crate={crate!r} min_kill_rate={min_kill_rate!r} "
+            f"timeout_secs={timeout_secs!r} jobs={worker_jobs!r}",
+            file=sys.stderr,
+        )
         return 1
     ws = Path(__file__).resolve().parents[2] / "rust"
     cwd = ws if (ws / "Cargo.toml").is_file() else None
@@ -33,6 +48,8 @@ def verify(crate: str, min_kill_rate: int = 80, timeout_secs: int = 300) -> int:
             "mutants",
             "-p",
             crate,
+            "-j",
+            str(worker_jobs),
             "--exclude-re",
             "kani_proofs::|kani_scan::",
             "--output",
@@ -73,6 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--min-kill-rate", type=int, default=80)
     p.add_argument("--timeout-secs", type=int, default=300)
+    p.add_argument("--jobs", type=int, default=None)
     p.add_argument("crate", nargs="?", help="Target workspace crate name (required unless --self-test).")
     return p
 
@@ -99,6 +117,8 @@ def run_self_tests() -> int:
     ]
     parsed = build_parser().parse_args([])
     cases.append(("neg_cli_missing_crate_no_index_error", not parsed.self_test and not parsed.crate, True))
+    cases.append(("neg_invalid_jobs_zero", verify("kairem-ir", jobs=0) == 1, True))
+    cases.append(("neg_invalid_jobs_bool", verify("kairem-ir", jobs=True) == 1, True))
     for name, actual, expected in cases:
         print(f"[self-test] {'PASS' if actual is expected else 'FAIL'}: {name} (actual={actual}, expected={expected})")
     return 0 if all(actual is expected for _, actual, expected in cases) else 1
@@ -110,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         return run_self_tests()
     if not args.crate:
         parser.error("the following arguments are required: crate (unless --self-test is set)")
-    return verify(crate=args.crate, min_kill_rate=args.min_kill_rate, timeout_secs=args.timeout_secs)
+    return verify(crate=args.crate, min_kill_rate=args.min_kill_rate, timeout_secs=args.timeout_secs, jobs=args.jobs)
 
 if __name__ == "__main__":
     sys.exit(main())

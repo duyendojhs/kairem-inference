@@ -238,7 +238,7 @@ mod tests {
                     }
                 };
                 let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
                 let Ok(reader_stream) = stream.try_clone() else {
                     return 1;
                 };
