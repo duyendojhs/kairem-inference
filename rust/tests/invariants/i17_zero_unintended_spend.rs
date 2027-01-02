@@ -24,7 +24,10 @@ use kairem_router::{
 };
 use kairem_security::auth::{ActiveKey, Authenticator};
 use kairem_security::{Uuid, Zeroizing};
-use kairem_storage::lua::{InMemoryQuotaStore, QuotaStore};
+use kairem_storage::lua::{DEFAULT_LEASE_TTL_MS, InMemoryQuotaStore, QuotaStore};
+use kairem_storage::outbox::{
+    InMemorySettlementOutbox, ReconcileReport, SettlementOutbox, reconcile_pending_settlements,
+};
 use kairem_storage::redis::TenantNamespace;
 
 const TOKEN_A: &str = "krm_live_i17_tenant_a_token";
@@ -783,5 +786,225 @@ async fn post_dispatch_settlement_failure_locks_reservation_and_free_tier_never_
             "Tier1Free call must never emit BudgetCapExceeded alert spam: {:?}",
             free_res.alerts
         );
+    }
+}
+
+#[tokio::test]
+async fn durable_outbox_reconciles_paid_spend_after_redis_outage_and_lease_ttl_expiry() {
+    let mut reg = ModelRegistry::new();
+    reg.register(make_endpoint("groq", "free-1", CostTier::Tier1Free, 100))
+        .expect("free");
+    reg.register(make_endpoint("openai", "paid-1", CostTier::Tier2Paid, 100))
+        .expect("paid");
+
+    // PaidOnly cap = 2_000 micro-USD.
+    let policy_paid =
+        CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(2_000))])
+            .expect("paid policy");
+    let handle = RouterHandle::new(RoutingSnapshot::new(policy_paid.clone(), reg.clone()));
+    let store = InMemoryQuotaStore::new();
+    let outbox = InMemorySettlementOutbox::new();
+    let router = Router::with_virtual_clock(handle.clone(), store.clone())
+        .with_settlement_outbox(outbox.clone());
+
+    // 1. Paid dispatch succeeds (reserves 2_000, actual = 1_500), then Redis suffers outage during settlement.
+    let store_for_cb = store.clone();
+    let err = router
+        .dispatch(&make_route_req(BASE_NOW_MS), |target| {
+            assert_eq!(target.endpoint.cost_tier, CostTier::Tier2Paid);
+            assert_eq!(target.reserved_micro_usd, 2_000);
+            store_for_cb.set_unavailable(true);
+            async {
+                UpstreamOutcome::Success {
+                    value: "paid-ok",
+                    actual_prompt_tokens: 1_000,
+                    actual_output_tokens: 250,
+                }
+            }
+        })
+        .await
+        .expect_err("Redis outage during paid settlement must fail closed");
+
+    let pending_lease_id = match err {
+        RouteError::SettlementFailed { alerts } => {
+            assert_eq!(alerts.len(), 1);
+            match &alerts[0] {
+                OperatorAlert::SettlementPending {
+                    tenant,
+                    provider_id,
+                    key_id,
+                    lease_id,
+                    actual_micro_usd: 1_500,
+                } => {
+                    assert_eq!(*tenant, tenant_a_ns());
+                    assert_eq!(provider_id, "openai");
+                    assert_eq!(key_id, "paid-1");
+                    lease_id.clone()
+                }
+                other => panic!("expected SettlementPending alert, got {other:?}"),
+            }
+        }
+        other => panic!("expected RouteError::SettlementFailed, got {other:?}"),
+    };
+
+    // Durable outbox captured the exact pending settlement record.
+    let pending = outbox
+        .list_pending(tenant_a_ns())
+        .expect("list pending outbox records");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].lease_id, pending_lease_id);
+    assert_eq!(pending[0].reserved_micro_usd, 2_000);
+    assert_eq!(pending[0].actual_micro_usd, 1_500);
+
+    // 2. Redis recovers AFTER clock advances past DEFAULT_LEASE_TTL_MS (300_000ms + 1_000ms),
+    //    and a lease call triggers lazy TTL reaping of the expired reservation!
+    store.set_unavailable(false);
+    let t_after_ttl = BASE_NOW_MS + DEFAULT_LEASE_TTL_MS + 1_000;
+    let policy_free = CompiledPolicy::compile_rules(vec![make_rule(SpendMode::StrictFree, None)])
+        .expect("free policy");
+    handle.swap(RoutingSnapshot::new(policy_free, reg.clone()));
+    router
+        .dispatch(&make_route_req(t_after_ttl), |_| async {
+            UpstreamOutcome::Success {
+                value: "trigger-reap",
+                actual_prompt_tokens: 10,
+                actual_output_tokens: 5,
+            }
+        })
+        .await
+        .expect("free call triggers lazy lease reaping");
+
+    // Reservation was reaped before settlement ran (reserved=0, spent=0).
+    let reaped_snap = store
+        .budget_snapshot(tenant_a_ns())
+        .await
+        .expect("reaped snapshot");
+    assert_eq!(reaped_snap.reserved_micro_usd, 0);
+    assert_eq!(reaped_snap.spent_micro_usd, 0);
+
+    // 3. Reconciler replays pending outbox record -> exact actual spend (1_500) is recorded!
+    let report = reconcile_pending_settlements(&outbox, &store, t_after_ttl)
+        .await
+        .expect("reconciliation succeeds");
+    assert_eq!(
+        report,
+        ReconcileReport {
+            attempted: 1,
+            reconciled: 1,
+            already_settled: 0,
+            failed: 0,
+        }
+    );
+    assert_eq!(outbox.pending_count(tenant_a_ns()), 0);
+
+    let reconciled_snap = store
+        .budget_snapshot(tenant_a_ns())
+        .await
+        .expect("reconciled snapshot");
+    assert_eq!(reconciled_snap.spent_micro_usd, 1_500);
+    assert_eq!(reconciled_snap.reserved_micro_usd, 0);
+
+    // 4. Second reconcile pass is an idempotent no-op.
+    let second_report = reconcile_pending_settlements(&outbox, &store, t_after_ttl + 500)
+        .await
+        .expect("second reconcile succeeds");
+    assert_eq!(second_report, ReconcileReport::default());
+    assert_eq!(
+        store
+            .budget_snapshot(tenant_a_ns())
+            .await
+            .expect("post-noop snapshot")
+            .spent_micro_usd,
+        1_500
+    );
+
+    // 5. Next paid request exceeding remaining cap (1_500 + 2_000 > 2_000) is rejected fail-closed!
+    handle.swap(RoutingSnapshot::new(policy_paid, reg));
+    let blocked = router
+        .dispatch::<(), _, _>(&make_route_req(t_after_ttl + 1_000), |_| async {
+            panic!("must not dispatch paid request exceeding reconciled cap");
+        })
+        .await
+        .expect_err("reconciled spend must block over-cap paid dispatch");
+    assert_eq!(blocked, RouteError::BudgetExceeded);
+}
+
+#[tokio::test]
+async fn post_dispatch_paid_pricing_overflow_never_releases_reservation_and_emits_settlement_pending()
+ {
+    for is_success in [true, false] {
+        let mut reg = ModelRegistry::new();
+        reg.register(make_endpoint("openai", "paid-1", CostTier::Tier2Paid, 100))
+            .expect("paid");
+        let policy =
+            CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(2_000))])
+                .expect("policy");
+        let store = InMemoryQuotaStore::new();
+        let outbox = InMemorySettlementOutbox::new();
+        let router = Router::with_virtual_clock(
+            RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+            store.clone(),
+        )
+        .with_settlement_outbox(outbox.clone());
+
+        let err = router
+            .dispatch(&make_route_req(BASE_NOW_MS), |target| {
+                assert_eq!(target.reserved_micro_usd, 2_000);
+                async move {
+                    if is_success {
+                        UpstreamOutcome::Success {
+                            value: "overflow-success",
+                            actual_prompt_tokens: u64::MAX,
+                            actual_output_tokens: u64::MAX,
+                        }
+                    } else {
+                        UpstreamOutcome::Failed {
+                            status: 500,
+                            first_byte_emitted: true,
+                            actual_prompt_tokens: u64::MAX,
+                            actual_output_tokens: u64::MAX,
+                        }
+                    }
+                }
+            })
+            .await
+            .expect_err("post-dispatch paid pricing overflow must fail closed");
+
+        match err {
+            RouteError::SettlementFailed { alerts } => {
+                assert!(alerts.iter().any(|alert| matches!(
+                    alert,
+                    OperatorAlert::SettlementPending {
+                        tenant,
+                        provider_id,
+                        key_id,
+                        actual_micro_usd: 2_000,
+                        ..
+                    } if *tenant == tenant_a_ns()
+                        && provider_id == "openai"
+                        && key_id == "paid-1"
+                )));
+            }
+            other => panic!("expected RouteError::SettlementFailed, got {other:?}"),
+        }
+
+        // Zero unintended release: reservation remains locked at 2_000 and blocks further paid spend.
+        let snap = store
+            .budget_snapshot(tenant_a_ns())
+            .await
+            .expect("snapshot");
+        assert_eq!(snap.reserved_micro_usd, 2_000);
+        assert_eq!(snap.spent_micro_usd, 0);
+        assert_eq!(outbox.pending_count(tenant_a_ns()), 1);
+
+        let blocked = router
+            .dispatch::<(), _, _>(&make_route_req(BASE_NOW_MS + 10), |_| async {
+                panic!(
+                    "locked reservation from post-dispatch overflow must block further paid spend"
+                );
+            })
+            .await
+            .expect_err("locked reservation blocks over-cap spend");
+        assert_eq!(blocked, RouteError::BudgetExceeded);
     }
 }

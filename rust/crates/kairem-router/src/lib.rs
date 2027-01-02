@@ -33,6 +33,9 @@ mod tests {
         RequiredCapabilities,
     };
     use kairem_storage::lua::{InMemoryQuotaStore, QuotaStore};
+    use kairem_storage::outbox::{
+        InMemorySettlementOutbox, SettlementOutbox, reconcile_pending_settlements,
+    };
     use kairem_storage::redis::TenantNamespace;
 
     use super::*;
@@ -1526,8 +1529,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_call_pricing_overflow_synchronously_releases_reservation_and_half_open_probe() {
-        for is_success in [true, false] {
+    async fn post_call_pricing_overflow_releases_only_pre_first_byte_failed_and_fails_closed_for_paid_dispatch()
+     {
+        // 1. Pre-first-byte Failed pricing overflow releases reservation & half-open probe cleanly.
+        {
             let mut reg = ModelRegistry::new();
             reg.register(make_endpoint(
                 "openai",
@@ -1543,10 +1548,12 @@ mod tests {
             rule.breaker = CircuitBreakerPolicy::try_new(1, 5_000, 1).unwrap();
             let policy = CompiledPolicy::compile_rules(vec![rule]).unwrap();
             let store = InMemoryQuotaStore::new();
+            let outbox = InMemorySettlementOutbox::new();
             let router = Router::with_virtual_clock(
                 RouterHandle::new(RoutingSnapshot::new(policy, reg)),
                 store.clone(),
-            );
+            )
+            .with_settlement_outbox(outbox.clone());
 
             // Open breaker first so the overflowing call runs as a half-open probe.
             let _ = router
@@ -1564,27 +1571,20 @@ mod tests {
             let mut probe_req = make_req(TENANT_A);
             probe_req.now_ms = BASE_NOW_MS + 6_000;
             let err = router
-                .dispatch(&probe_req, |_| async move {
-                    if is_success {
-                        UpstreamOutcome::Success {
-                            value: "overflow",
-                            actual_prompt_tokens: u64::MAX,
-                            actual_output_tokens: u64::MAX,
-                        }
-                    } else {
-                        UpstreamOutcome::Failed {
-                            status: 500,
-                            first_byte_emitted: false,
-                            actual_prompt_tokens: u64::MAX,
-                            actual_output_tokens: u64::MAX,
-                        }
+                .dispatch::<&str, _, _>(&probe_req, |_| async {
+                    UpstreamOutcome::Failed {
+                        status: 500,
+                        first_byte_emitted: false,
+                        actual_prompt_tokens: u64::MAX,
+                        actual_output_tokens: u64::MAX,
                     }
                 })
                 .await
-                .expect_err("post-call pricing overflow");
+                .expect_err("pre-first-byte failed pricing overflow");
             assert_eq!(err, RouteError::PricingOverflow);
+            assert_eq!(outbox.pending_count(tenant_ns(TENANT_A)), 0);
 
-            // Synchronously released BEFORE returning Err(PricingOverflow) — no sleep needed!
+            // Synchronously released BEFORE returning Err(PricingOverflow).
             let snap = store.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
             assert_eq!(snap.reserved_micro_usd, 0);
             assert_eq!(snap.spent_micro_usd, 0);
@@ -1601,6 +1601,376 @@ mod tests {
                 .await
                 .expect("must lease immediately after synchronous release");
             assert_eq!(ok.value, "ok");
+        }
+
+        // 2. Post-dispatch paid Success AND post-first-byte paid Failed pricing overflow MUST fail
+        //    closed (never release_now!), enqueue conservative PendingSettlementRecord, and return
+        //    RouteError::SettlementFailed with OperatorAlert::SettlementPending.
+        for is_success in [true, false] {
+            let mut reg = ModelRegistry::new();
+            reg.register(make_endpoint(
+                "openai",
+                "paid-1",
+                CostTier::Tier2Paid,
+                None,
+                100,
+            ))
+            .unwrap();
+
+            let policy =
+                CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(2_000))])
+                    .unwrap();
+            let store = InMemoryQuotaStore::new();
+            let outbox = InMemorySettlementOutbox::new();
+            let router = Router::with_virtual_clock(
+                RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+                store.clone(),
+            )
+            .with_settlement_outbox(outbox.clone());
+
+            let err = router
+                .dispatch(&make_req(TENANT_A), |_| async move {
+                    if is_success {
+                        UpstreamOutcome::Success {
+                            value: "overflow",
+                            actual_prompt_tokens: u64::MAX,
+                            actual_output_tokens: u64::MAX,
+                        }
+                    } else {
+                        UpstreamOutcome::Failed {
+                            status: 502,
+                            first_byte_emitted: true,
+                            actual_prompt_tokens: u64::MAX,
+                            actual_output_tokens: u64::MAX,
+                        }
+                    }
+                })
+                .await
+                .expect_err("post-dispatch paid pricing overflow must fail closed");
+
+            match err {
+                RouteError::SettlementFailed { alerts } => {
+                    assert_eq!(alerts.len(), 1);
+                    assert!(matches!(
+                        &alerts[0],
+                        OperatorAlert::SettlementPending {
+                            tenant,
+                            provider_id,
+                            key_id,
+                            actual_micro_usd: 2_000,
+                            ..
+                        } if *tenant == tenant_ns(TENANT_A)
+                            && provider_id == "openai"
+                            && key_id == "paid-1"
+                    ));
+                }
+                other => panic!("expected SettlementFailed, got {other:?}"),
+            }
+
+            // Reservation MUST remain locked (zero unintended release!).
+            let locked = store.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+            assert_eq!(locked.reserved_micro_usd, 2_000);
+            assert_eq!(locked.spent_micro_usd, 0);
+
+            // Durable outbox holds conservative pending settlement with actual == reserved (2_000).
+            let pending = outbox.list_pending(tenant_ns(TENANT_A)).unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].reserved_micro_usd, 2_000);
+            assert_eq!(pending[0].actual_micro_usd, 2_000);
+
+            // Reconciliation settles conservative floor cleanly and unlocks reservation into spent.
+            let report = reconcile_pending_settlements(&outbox, &store, BASE_NOW_MS + 1_000)
+                .await
+                .unwrap();
+            assert_eq!(report.reconciled, 1);
+            assert_eq!(report.failed, 0);
+            let settled = store.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+            assert_eq!(settled.reserved_micro_usd, 0);
+            assert_eq!(settled.spent_micro_usd, 2_000);
+        }
+
+        // 3. Post-dispatch paid cost where MAX_LUA_SAFE_INT < cost <= u64::MAX (i.e. Some(cost)
+        //    outside Lua 5.1 exact integer range) MUST also route into the fail-closed overflow
+        //    path: SettlementFailed + SettlementPending + durable outbox enqueue (never refunded!).
+        {
+            let ep = make_endpoint("openai", "paid-1", CostTier::Tier2Paid, None, 100);
+            let over_lua_tokens = kairem_storage::lua::MAX_LUA_SAFE_INT + 1;
+            assert_eq!(
+                ep.pricing.worst_case_micro_usd(over_lua_tokens, 0),
+                Some(over_lua_tokens),
+                "test inputs must exercise Some(cost) > MAX_LUA_SAFE_INT rather than None"
+            );
+
+            let mut reg = ModelRegistry::new();
+            reg.register(ep).unwrap();
+            let policy =
+                CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(2_000))])
+                    .unwrap();
+            let store = InMemoryQuotaStore::new();
+            let outbox = InMemorySettlementOutbox::new();
+            let router = Router::with_virtual_clock(
+                RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+                store.clone(),
+            )
+            .with_settlement_outbox(outbox.clone());
+
+            let err = router
+                .dispatch(&make_req(TENANT_A), |_| async move {
+                    UpstreamOutcome::Success {
+                        value: "over-lua-safe-int",
+                        actual_prompt_tokens: over_lua_tokens,
+                        actual_output_tokens: 0,
+                    }
+                })
+                .await
+                .expect_err("cost > MAX_LUA_SAFE_INT must fail closed with SettlementFailed");
+
+            match err {
+                RouteError::SettlementFailed { alerts } => {
+                    assert_eq!(alerts.len(), 1);
+                    assert!(matches!(
+                        &alerts[0],
+                        OperatorAlert::SettlementPending {
+                            tenant,
+                            provider_id,
+                            key_id,
+                            actual_micro_usd: 2_000,
+                            ..
+                        } if *tenant == tenant_ns(TENANT_A)
+                            && provider_id == "openai"
+                            && key_id == "paid-1"
+                    ));
+                }
+                other => panic!("expected RouteError::SettlementFailed, got {other:?}"),
+            }
+
+            let locked = store.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+            assert_eq!(locked.reserved_micro_usd, 2_000);
+            assert_eq!(locked.spent_micro_usd, 0);
+
+            let pending = outbox.list_pending(tenant_ns(TENANT_A)).unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].actual_micro_usd, 2_000);
+            assert_eq!(
+                pending[0].actual_tokens,
+                kairem_storage::lua::MAX_LUA_SAFE_INT
+            );
+
+            let report = reconcile_pending_settlements(&outbox, &store, BASE_NOW_MS + 1_000)
+                .await
+                .unwrap();
+            assert_eq!(report.reconciled, 1);
+            assert_eq!(report.failed, 0);
+            let settled = store.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+            assert_eq!(settled.reserved_micro_usd, 0);
+            assert_eq!(settled.spent_micro_usd, 2_000);
+        }
+    }
+
+    #[derive(Clone)]
+    struct CommitThenFailOnceStore {
+        inner: InMemoryQuotaStore,
+        failed_once: Arc<std::sync::atomic::AtomicBool>,
+        outcome_calls: Arc<AtomicUsize>,
+    }
+
+    impl CommitThenFailOnceStore {
+        fn new(inner: InMemoryQuotaStore) -> Self {
+            Self {
+                inner,
+                failed_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                outcome_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl QuotaStore for CommitThenFailOnceStore {
+        async fn lease_and_reserve(
+            &self,
+            req: &kairem_storage::lua::LeaseRequest,
+        ) -> Result<kairem_storage::lua::LeaseOutcome, kairem_storage::lua::QuotaStoreError>
+        {
+            self.inner.lease_and_reserve(req).await
+        }
+
+        async fn record_outcome(
+            &self,
+            req: &kairem_storage::lua::OutcomeRequest,
+        ) -> Result<kairem_storage::lua::OutcomeResult, kairem_storage::lua::QuotaStoreError>
+        {
+            self.outcome_calls.fetch_add(1, Ordering::SeqCst);
+            let committed = self.inner.record_outcome(req).await?;
+            if !self.failed_once.swap(true, Ordering::SeqCst) {
+                return Err(kairem_storage::lua::QuotaStoreError::StoreUnavailable);
+            }
+            Ok(committed)
+        }
+
+        async fn release_lease(
+            &self,
+            req: &kairem_storage::lua::ReleaseRequest,
+        ) -> Result<kairem_storage::lua::ReleaseResult, kairem_storage::lua::QuotaStoreError>
+        {
+            self.inner.release_lease(req).await
+        }
+
+        async fn budget_snapshot(
+            &self,
+            tenant: TenantNamespace,
+        ) -> Result<kairem_storage::lua::BudgetSnapshot, kairem_storage::lua::QuotaStoreError>
+        {
+            self.inner.budget_snapshot(tenant).await
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_then_fail_once_retry_preserves_refund_alerts_and_single_charge() {
+        // Case 1: Partial refund preserved across commit-then-disconnect retry, charged once.
+        {
+            let mut reg = ModelRegistry::new();
+            reg.register(make_endpoint(
+                "openai",
+                "paid-1",
+                CostTier::Tier2Paid,
+                None,
+                100,
+            ))
+            .unwrap();
+            let policy =
+                CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(5_000))])
+                    .unwrap();
+            let inner = InMemoryQuotaStore::new();
+            let store = CommitThenFailOnceStore::new(inner.clone());
+            let router = Router::with_virtual_clock(
+                RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+                store.clone(),
+            );
+
+            let res = router
+                .dispatch(&make_req(TENANT_A), |_| async {
+                    UpstreamOutcome::Success {
+                        value: "partial-refund-ok",
+                        actual_prompt_tokens: 500,
+                        actual_output_tokens: 250,
+                    }
+                })
+                .await
+                .expect("retry succeeds and preserves refund");
+            assert_eq!(store.outcome_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(res.reserved_micro_usd, 2_000);
+            assert_eq!(res.actual_micro_usd, 1_000);
+            assert_eq!(res.refunded_micro_usd, 1_000);
+            assert!(res.alerts.is_empty());
+
+            let snap = inner.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+            assert_eq!(snap.spent_micro_usd, 1_000);
+            assert_eq!(snap.reserved_micro_usd, 0);
+        }
+
+        // Case 2: BudgetCapExceeded alert preserved across commit-then-disconnect retry, charged once.
+        {
+            let mut reg = ModelRegistry::new();
+            reg.register(make_endpoint(
+                "openai",
+                "paid-1",
+                CostTier::Tier2Paid,
+                None,
+                100,
+            ))
+            .unwrap();
+            let policy =
+                CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(2_000))])
+                    .unwrap();
+            let inner = InMemoryQuotaStore::new();
+            let store = CommitThenFailOnceStore::new(inner.clone());
+            let router = Router::with_virtual_clock(
+                RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+                store.clone(),
+            );
+
+            let res = router
+                .dispatch(&make_req(TENANT_A), |_| async {
+                    UpstreamOutcome::Success {
+                        value: "over-cap-retry-ok",
+                        actual_prompt_tokens: 2_000,
+                        actual_output_tokens: 1_000,
+                    }
+                })
+                .await
+                .expect("retry preserves BudgetCapExceeded alert");
+            assert_eq!(store.outcome_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(res.actual_micro_usd, 4_000);
+            assert_eq!(res.refunded_micro_usd, 0);
+            assert_eq!(
+                res.alerts,
+                vec![OperatorAlert::BudgetCapExceeded {
+                    tenant: tenant_ns(TENANT_A),
+                    spent_micro_usd: 4_000,
+                    cap_micro_usd: 2_000,
+                }]
+            );
+
+            let snap = inner.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+            assert_eq!(snap.spent_micro_usd, 4_000);
+            assert_eq!(snap.reserved_micro_usd, 0);
+        }
+
+        // Case 3: KeyDisabled + BudgetCapExceeded alerts preserved on paid 401 failure retry.
+        {
+            let mut reg = ModelRegistry::new();
+            reg.register(make_endpoint(
+                "openai",
+                "paid-auth",
+                CostTier::Tier2Paid,
+                None,
+                100,
+            ))
+            .unwrap();
+            let policy =
+                CompiledPolicy::compile_rules(vec![make_rule(SpendMode::PaidOnly, Some(2_000))])
+                    .unwrap();
+            let inner = InMemoryQuotaStore::new();
+            let store = CommitThenFailOnceStore::new(inner.clone());
+            let router = Router::with_virtual_clock(
+                RouterHandle::new(RoutingSnapshot::new(policy, reg)),
+                store.clone(),
+            );
+
+            let err = router
+                .dispatch::<&str, _, _>(&make_req(TENANT_A), |_| async {
+                    UpstreamOutcome::Failed {
+                        status: 401,
+                        first_byte_emitted: false,
+                        actual_prompt_tokens: 2_500,
+                        actual_output_tokens: 0,
+                    }
+                })
+                .await
+                .expect_err("401 non-retryable with preserved alerts");
+            assert_eq!(store.outcome_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                err,
+                RouteError::UpstreamNonRetryable {
+                    status: 401,
+                    alerts: vec![
+                        OperatorAlert::KeyDisabled {
+                            tenant: tenant_ns(TENANT_A),
+                            provider_id: "openai".to_owned(),
+                            key_id: "paid-auth".to_owned(),
+                            status: 401,
+                        },
+                        OperatorAlert::BudgetCapExceeded {
+                            tenant: tenant_ns(TENANT_A),
+                            spent_micro_usd: 2_500,
+                            cap_micro_usd: 2_000,
+                        },
+                    ],
+                }
+            );
+
+            let snap = inner.budget_snapshot(tenant_ns(TENANT_A)).await.unwrap();
+            assert_eq!(snap.spent_micro_usd, 2_500);
+            assert_eq!(snap.reserved_micro_usd, 0);
         }
     }
 

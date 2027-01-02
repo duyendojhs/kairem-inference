@@ -951,11 +951,11 @@ async fn assert_live_lease_lifecycle(
                 new_spent_micro_usd: 250,
             }
         );
-        // Replay MUST be a complete no-op: no double spend, no stealing idem-2's 400, no 2nd failure!
+        // Replay MUST be a complete no-op on state while preserving refunded_micro_usd & flags!
         assert_eq!(
             store.record_outcome(&out1).await?,
             OutcomeResult {
-                refunded_micro_usd: 0,
+                refunded_micro_usd: 350,
                 breaker_opened: false,
                 key_disabled_alert: false,
                 already_settled: true,
@@ -1046,6 +1046,33 @@ async fn assert_live_lease_lifecycle(
                 released_micro_usd: 0,
                 released_probe: false,
                 already_settled: true,
+            }
+        );
+        // Late record_outcome after release_lease ("R" marker) returns zeros + already_settled.
+        let late_after_release = OutcomeRequest {
+            tenant: t_release,
+            provider_id: "anthropic".to_owned(),
+            key_id: "rel-k1".to_owned(),
+            lease_id: "rel-probe-1".to_owned(),
+            now_ms: probe_t + 1,
+            reserved_micro_usd: 500,
+            actual_micro_usd: 400,
+            budget_cap_micro_usd: Some(1_000),
+            estimated_tokens: 10,
+            actual_tokens: 10,
+            outcome: UpstreamOutcomeKind::PermanentAuthError,
+            failure_threshold: 1,
+            cooldown_ms: 5_000,
+        };
+        assert_eq!(
+            store.record_outcome(&late_after_release).await?,
+            OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: false,
+                already_settled: true,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 0,
             }
         );
         assert_eq!(
@@ -1246,6 +1273,56 @@ async fn assert_live_lease_lifecycle(
                 key_disabled_alert: false,
                 already_settled: false,
                 budget_cap_exceeded: true,
+                new_spent_micro_usd: 1_300,
+            }
+        );
+        // Replaying over-cap outcome against live Redis 7 preserves budget_cap_exceeded & new_spent!
+        assert_eq!(
+            store.record_outcome(&over_out).await?,
+            OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: false,
+                already_settled: true,
+                budget_cap_exceeded: true,
+                new_spent_micro_usd: 1_300,
+            }
+        );
+        // Replaying PermanentAuthError outcome against live Redis 7 preserves key_disabled_alert!
+        let auth_replay = OutcomeRequest {
+            tenant: t_overcap,
+            provider_id: "openai".to_owned(),
+            key_id: "over-auth-k2".to_owned(),
+            lease_id: "over-auth-1".to_owned(),
+            now_ms,
+            reserved_micro_usd: 0,
+            actual_micro_usd: 0,
+            budget_cap_micro_usd: Some(1_000),
+            estimated_tokens: 10,
+            actual_tokens: 10,
+            outcome: UpstreamOutcomeKind::PermanentAuthError,
+            failure_threshold: 3,
+            cooldown_ms: 10_000,
+        };
+        assert_eq!(
+            store.record_outcome(&auth_replay).await?,
+            OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: true,
+                already_settled: false,
+                budget_cap_exceeded: false,
+                new_spent_micro_usd: 1_300,
+            }
+        );
+        assert_eq!(
+            store.record_outcome(&auth_replay).await?,
+            OutcomeResult {
+                refunded_micro_usd: 0,
+                breaker_opened: false,
+                key_disabled_alert: true,
+                already_settled: true,
+                budget_cap_exceeded: false,
                 new_spent_micro_usd: 1_300,
             }
         );

@@ -9,9 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kairem_profiles::{DEFAULT_PREEMPTIVE_PCT, RetryPolicy, SpendMode};
 use kairem_registry::{CostTier, ModelEndpoint, RequiredCapabilities};
 use kairem_storage::lua::{
-    LeaseOutcome, LeaseRequest, OutcomeRequest, OutcomeResult, QuotaStore, QuotaStoreError,
-    ReleaseRequest, UpstreamOutcomeKind,
+    LeaseOutcome, LeaseRequest, MAX_LUA_SAFE_INT, OutcomeRequest, OutcomeResult, QuotaStore,
+    QuotaStoreError, ReleaseRequest, UpstreamOutcomeKind,
 };
+use kairem_storage::outbox::{PendingSettlementRecord, SettlementOutbox};
 use kairem_storage::redis::TenantNamespace;
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -372,6 +373,7 @@ struct LeasedTarget<'a, S: QuotaStore + Clone + Send + Sync + 'static> {
 pub struct Router<S: QuotaStore + Clone + Send + Sync + 'static> {
     handle: RouterHandle,
     store: S,
+    outbox: Option<Arc<dyn SettlementOutbox>>,
     preemptive_pct: u8,
     max_request_timeout_ms: u64,
     use_system_clock: bool,
@@ -387,6 +389,7 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
         Self {
             handle,
             store,
+            outbox: None,
             preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
             max_request_timeout_ms: DEFAULT_MAX_REQUEST_TIMEOUT_MS,
             use_system_clock: true,
@@ -401,11 +404,20 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
         Self {
             handle,
             store,
+            outbox: None,
             preemptive_pct: DEFAULT_PREEMPTIVE_PCT,
             max_request_timeout_ms: DEFAULT_MAX_REQUEST_TIMEOUT_MS,
             use_system_clock: false,
             apply_backoff_sleep: false,
         }
+    }
+
+    /// Attaches a durable [`SettlementOutbox`] so failed post-dispatch paid settlements and
+    /// post-dispatch paid pricing overflows are persisted for background reconciliation (`I-17`).
+    #[must_use]
+    pub fn with_settlement_outbox<O: SettlementOutbox + 'static>(mut self, outbox: O) -> Self {
+        self.outbox = Some(Arc::new(outbox));
+        self
     }
 
     /// Configures whether retry backoff delays actually sleep via `tokio::time::sleep`.
@@ -447,6 +459,12 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
         &self.store
     }
 
+    fn enqueue_pending_settlement(&self, record: PendingSettlementRecord) {
+        if let Some(ref outbox) = self.outbox {
+            let _ = outbox.enqueue_pending(record);
+        }
+    }
+
     async fn settle_outcome(
         &self,
         outcome_req: &OutcomeRequest,
@@ -473,9 +491,12 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                     guard.disarm();
                     return Ok(res);
                 }
-                // Fail-closed (I-17): keep reservation locked until reconciliation/TTL so budget
-                // cannot be double-spent by concurrent requests.
+                // Fail-closed (I-17): keep reservation locked and record durable pending settlement
+                // so budget cannot be double-spent even if the Redis lease TTL expires before recovery.
                 guard.disarm();
+                self.enqueue_pending_settlement(PendingSettlementRecord::from_outcome_request(
+                    outcome_req,
+                ));
                 alerts.push(OperatorAlert::SettlementPending {
                     tenant: outcome_req.tenant,
                     provider_id: outcome_req.provider_id.clone(),
@@ -705,10 +726,37 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                             .pricing
                             .worst_case_micro_usd(actual_prompt_tokens, actual_output_tokens)
                         {
-                            Some(cost) => cost,
-                            None => {
-                                guard.release_now().await;
-                                return Err(RouteError::PricingOverflow);
+                            Some(cost) if cost <= MAX_LUA_SAFE_INT => cost,
+                            _ => {
+                                // Fail-closed (I-17): paid dispatch already succeeded upstream;
+                                // never refund the reservation to $0 on post-dispatch pricing overflow
+                                // (including costs exceeding Lua 5.1 exact integer bounds).
+                                guard.disarm();
+                                self.enqueue_pending_settlement(PendingSettlementRecord {
+                                    tenant: req.tenant,
+                                    provider_id: ep.provider_id.clone(),
+                                    key_id: ep.key_id.clone(),
+                                    lease_id: lease_id.clone(),
+                                    occurred_at_ms: now_ms,
+                                    reserved_micro_usd,
+                                    actual_micro_usd: reserved_micro_usd,
+                                    budget_cap_micro_usd,
+                                    estimated_tokens: estimated_tokens.min(MAX_LUA_SAFE_INT),
+                                    actual_tokens: actual_prompt_tokens
+                                        .saturating_add(actual_output_tokens)
+                                        .min(MAX_LUA_SAFE_INT),
+                                    outcome: UpstreamOutcomeKind::Success,
+                                    failure_threshold: rule.breaker.failure_threshold,
+                                    cooldown_ms: rule.breaker.cooldown_ms,
+                                });
+                                alerts.push(OperatorAlert::SettlementPending {
+                                    tenant: req.tenant,
+                                    provider_id: ep.provider_id.clone(),
+                                    key_id: ep.key_id.clone(),
+                                    lease_id,
+                                    actual_micro_usd: reserved_micro_usd,
+                                });
+                                return Err(RouteError::SettlementFailed { alerts });
                             }
                         }
                     } else {
@@ -776,13 +824,39 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> Router<S> {
                             .pricing
                             .worst_case_micro_usd(actual_prompt_tokens, actual_output_tokens)
                         {
-                            Some(cost) => cost,
-                            None => {
+                            Some(cost) if cost <= MAX_LUA_SAFE_INT => cost,
+                            _ => {
                                 if first_byte_emitted {
+                                    // Fail-closed (I-17): paid bytes were already emitted upstream;
+                                    // keep reservation locked and persist conservative pending settlement.
                                     guard.disarm();
-                                } else {
-                                    guard.release_now().await;
+                                    self.enqueue_pending_settlement(PendingSettlementRecord {
+                                        tenant: req.tenant,
+                                        provider_id: ep.provider_id.clone(),
+                                        key_id: ep.key_id.clone(),
+                                        lease_id: lease_id.clone(),
+                                        occurred_at_ms: now_ms,
+                                        reserved_micro_usd,
+                                        actual_micro_usd: reserved_micro_usd,
+                                        budget_cap_micro_usd,
+                                        estimated_tokens: estimated_tokens.min(MAX_LUA_SAFE_INT),
+                                        actual_tokens: actual_prompt_tokens
+                                            .saturating_add(actual_output_tokens)
+                                            .min(MAX_LUA_SAFE_INT),
+                                        outcome: classify_failure_outcome(status),
+                                        failure_threshold: rule.breaker.failure_threshold,
+                                        cooldown_ms: rule.breaker.cooldown_ms,
+                                    });
+                                    alerts.push(OperatorAlert::SettlementPending {
+                                        tenant: req.tenant,
+                                        provider_id: ep.provider_id.clone(),
+                                        key_id: ep.key_id.clone(),
+                                        lease_id,
+                                        actual_micro_usd: reserved_micro_usd,
+                                    });
+                                    return Err(RouteError::SettlementFailed { alerts });
                                 }
+                                guard.release_now().await;
                                 return Err(RouteError::PricingOverflow);
                             }
                         };
@@ -880,6 +954,7 @@ impl<S: QuotaStore + Clone + Send + Sync + 'static> fmt::Debug for Router<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Router")
             .field("handle", &self.handle)
+            .field("has_settlement_outbox", &self.outbox.is_some())
             .field("preemptive_pct", &self.preemptive_pct)
             .field("max_request_timeout_ms", &self.max_request_timeout_ms)
             .field("use_system_clock", &self.use_system_clock)

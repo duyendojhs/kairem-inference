@@ -600,6 +600,7 @@ dependencies = [
  "kairem-security",
  "redis",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
