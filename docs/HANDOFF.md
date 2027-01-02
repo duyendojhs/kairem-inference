@@ -1,11 +1,11 @@
-# Sprint S4 / S4.1 Engineering Handoff Baseline
+# Sprint S5 Engineering Handoff Baseline
 
 - **Repository:** `duyendojhs/kairem-inference` (Single Owner: `@duyendojhs`)
 - **Contract Baseline:** [`docs/BUILD-CONTRACT.md`](BUILD-CONTRACT.md) **v1.0 (Frozen for S0–S6)**
 - **Snapshot Date:** `2027-01-02`
-- **Verified `main` SHA (Pre-Handoff):** `f8b07d6`
+- **Verified `main` SHA (Pre-Handoff):** `1b5a445`
 
-## 1. Completed Milestones (`S0`, `S0.1`, `S0.2`, `S1`, `S2`, `S2.1`, `S3`, `S3.1`, `S4`, `S4.1`)
+## 1. Completed Milestones (`S0`, `S0.1`, `S0.2`, `S1`, `S2`, `S2.1`, `S3`, `S3.1`, `S4`, `S4.1`, `S5`)
 
 ### Sprint S0 / S0.1 / S0.2 — Governance, Architecture & Big-Tech CI/CD Baseline
 - Frozen Build Contract (`I-01..I-19`, `D-01..D-12`, `S0–S6`), Apache-2.0 `LICENSE`, `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md`, 13-crate DAG architecture, `ADR-001..ADR-012`, `docs/traceability.md`, extensible `.ai/` agent ownership & 10 Big-Tech playbooks, Docker Compose dev/prod skeletons (`compose.yml`, `compose.prod.yml`), Node 24 SHA-pinned CI/Security/Nightly/Scorecard workflows, zero-dep Python AST mutation engine (`94.8%` kill score), Big-Tech Dependabot policy, OpenSSF Best Practices **Passing** badge (`#19123`), and `main` branch + tag protection rulesets.
@@ -37,7 +37,16 @@
 
 > **Deployment Boundary Note:** `kairem-gateway` (HTTP routing + mTLS WSS tunnel hub) is currently verified at the library + real-socket E2E boundary (`http_routing_e2e.rs`, `i11_node_outbound.rs`); the deployable HTTP/WSS server binary (`TcpListener`/Axum serve) is wired in Sprint S6 per [`docs/BUILD-CONTRACT.md`](BUILD-CONTRACT.md).
 
-## 2. Verified Sprint S4 / S4.1 Exit Gate Evidence (Pre-Handoff `main` @ `f8b07d6`)
+### Sprint S5 — Python Reference Oracle, Differential Parity, Perf Benchmarks & Storage Mutation Gate (`I-15` Full, `I-19` Full)
+
+| Area | Key Deliverables | PRs |
+| :--- | :--- | :--- |
+| Rust Oracle Harness & 4-Floor Benchmark Suite (`I-19`) | `#![forbid(unsafe_code)]` Rust binary example `rust/crates/kairem-gateway/examples/oracle_harness.rs` (`parity-ir`, `parity-stream`, `parity-router`, `parity-errors`, `bench <B1..B4>`) paired with pure-stdlib Python 3.12 `benchmarks/rust-vs-python/bench_suite.py` (`15/15` self-tests) enforcing all 4 `I-19` hard floors (`100%` parity, `>= 2.0x` RPS, `<= 1/3` p99 overhead, `<= 1/3` Linux Peak RSS) | #202 |
+| Pure-Python 3.12 Reference Oracle & Differential Corpus (`I-19` Full) | Stdlib-only `ml/oracle/` (`ir_oracle.py`, `stream_oracle.py`, `router_oracle.py`, `corpus.py`, `verify_parity.py`) proving `100%` exact parity across `39/39` differential cases (`43/43` with `--with-bench`), `>= 80%` branch coverage, `15/15` fault-detecting self-tests, zero-skip JUnit XML output, and promotion of `I-19` to `active` / `full` (`19/19` active invariants) | #203 |
+| `kairem-storage` Mutation Gate Hardening (`I-15` Full) | Test-only hardening of `kairem-storage` (`redis.rs`, `lua.rs`, `audit.rs`, `byok.rs`) with RAII non-blocking `MockRedisServer` raising `cargo-mutants` kill rate from `74.1%` (`2` timeouts) to `98.33%` (`0` timeouts) | #204 |
+| Sprint S5 Exit Gate — CI/Nightly Wiring & Matrix Promotion (`I-13`, `I-15`, `I-19`) | Path-filtered `python-oracle` CI job (ruff, `>= 80%` branch coverage, live parity + 4-floor bench + `I-13` JUnit zero-skip) wired into `CI Gate` (`check_ci_gate_logic.py`), Nightly `rust-mutation` expansion to `7` crates (`kairem-storage` added) and full `I-19` verification, promotion of `I-15` to `full`, narrowing `I-13` pending scope to S6 Frontend only, and S5 Handoff/Changelog update | #201 (Exit Gate) |
+
+## 2. Verified Sprint S5 Exit Gate Evidence (Pre-Handoff `main` @ `1b5a445`)
 
 ### Active Invariant Verifiers (`docs/04-quality/invariant-matrix.json`, `19/19` Active, Zero Skips)
 - **`I-01` (Active / Full):** `rust/tests/invariants/i01_zpr.rs`, `rust/crates/kairem-gateway/tests/zpr_dispatch.rs`
@@ -52,9 +61,9 @@
 - **`I-10` (Active / Full):** `rust/tests/invariants/i10_audit_chain.rs`, `rust/crates/kairem-storage/tests/tenant_schema.sql`
 - **`I-11` (Active / Full):** `rust/tests/invariants/i11_node_outbound.rs`
 - **`I-12` (Active / Full):** `rust/tests/invariants/i12_offline_deterministic.rs`
-- **`I-13` (Active / Partial — S5 Python/FE JUnit pending):** `scripts/ci/check_no_skips.py`, `rust/tests/invariants/i12_offline_deterministic.rs`
+- **`I-13` (Active / Partial — S6 Frontend JUnit pending):** `scripts/ci/check_no_skips.py`, `rust/tests/invariants/i12_offline_deterministic.rs`
 - **`I-14` (Active / Full):** `scripts/ci/check_invariants.py`
-- **`I-15` (Active / Partial — S5 `kairem-storage` pending):** `scripts/ci/run_checks.py`, `scripts/ci/check_mutations.py`, `benchmarks/rust-vs-python/mutation_gate.py`, `scripts/verify.sh`
+- **`I-15` (Active / Full):** `scripts/ci/run_checks.py`, `scripts/ci/check_mutations.py`, `benchmarks/rust-vs-python/mutation_gate.py`, `scripts/verify.sh`
 - **`I-16` (Active / Full):** `scripts/ci/check_action_shas.py`, `scripts/ci/check_single_owner.py`, `scripts/ci/check_path_ownership.py`, `scripts/ci/check_rust_boundaries.py`
 - **`I-17` (Active / Full):** `rust/tests/invariants/i17_zero_unintended_spend.rs`
 - **`I-18` (Active / Full):** `rust/tests/invariants/i18_key_pool_parity.rs`
@@ -62,12 +71,12 @@
 
 ### Formal Verification & Nightly Quality Gates
 - **Kani Bounded Model Checking (`20/20` proofs verified across 8 crates):** `kairem-ir`, `kairem-security`, `kairem-sse`, `kairem-gateway`, `kairem-profiles`, `kairem-registry`, `kairem-router`, `kairem-node`.
-- **Nightly `cargo-mutants` Coverage (`floor = 80%`):** `kairem-ir`, `kairem-sse`, `kairem-security`, `kairem-profiles`, `kairem-registry`, `kairem-router`.
+- **Nightly `cargo-mutants` Coverage (`floor = 80%`, `7` crates):** `kairem-ir`, `kairem-sse`, `kairem-security`, `kairem-profiles`, `kairem-registry`, `kairem-router`, `kairem-storage`.
 - **Governance & Crate Boundaries (`I-14`, `I-16`):** `scripts/ci/run_checks.py --self-test`, `scripts/ci/run_checks.py --mode governance`, and `scripts/ci/check_rust_boundaries.py`.
 
-## 3. Next Execution Gate: Sprint S5 Kickoff Pointers
+## 3. Next Execution Gate: Sprint S6 Kickoff Pointers
 
-- **Milestone S5 (`Python Reference Oracle, Differential Parity, Perf Benchmarks & Mutation Expansion` — `I-15`, `I-19`):**
-  - Implement offline Python Reference Oracle (`ml/oracle/verify_parity.py`) and differential corpus verifying 100% parity between Rust (`kairem-ir`, `kairem-sse`, codecs, `kairem-router`) and Python reference semantics across streaming, tool calls, usage, and routing decisions.
-  - Enforce `I-19` performance floors (Rust vs Python B1/B3 throughput & latency budgets) and expand `I-13` zero-skip JUnit XML enforcement to Python Oracle and Frontend test suites.
-  - Expand `I-15` `cargo-mutants` release gate coverage to `kairem-storage` and promote `I-19` to `active` / `full` in `docs/04-quality/invariant-matrix.json`.
+- **Milestone S6 (`Web App, Deployable Gateway Binary, Production Compose, Chaos & Release Hardening` — `I-13` Full):**
+  - Wire deployable `kairem-gateway` HTTP/WSS production server binary (`TcpListener`/Axum serve connecting `GatewayRouter`, `NodeTunnelHub`, and PostgreSQL/Redis runtime lifecycle).
+  - Build Next.js 16 frontend (`kairem.com` landing/docs & `app.kairem.com` dashboard/chatbox/BYOK/key-pool/local-node console) with JUnit XML zero-skip CI enforcement (`I-13` promotion to `full`).
+  - Finalize production VPS `compose.prod.yml` hardening, chaos & failover drills (Redis/gateway/node restarts), scheduled live provider health probes, and v1.0 release readiness.

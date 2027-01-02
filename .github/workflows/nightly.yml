@@ -33,9 +33,13 @@ jobs:
           set -euo pipefail
           python3 scripts/ci/run_checks.py --self-test
           python3 scripts/ci/run_checks.py --mode all
-          ruff check --select F,E71,E72,E9,B,W scripts/ci benchmarks/rust-vs-python
+          ruff check --select F,E71,E72,E9,B,W scripts/ci ml benchmarks/rust-vs-python
           python3 benchmarks/rust-vs-python/mutation_gate.py --self-test
           python3 benchmarks/rust-vs-python/smoke.py --self-test
+          python3 benchmarks/rust-vs-python/bench_suite.py --self-test
+          coverage erase
+          coverage run --branch --source=ml/oracle ml/oracle/verify_parity.py --self-test
+          coverage report --show-missing --fail-under=80
           python3 scripts/ci/run_checks.py --mode mutation
           docker compose --env-file .env.example -f compose.yml config -q
           docker compose --env-file .env.example -f compose.prod.yml config -q
@@ -47,13 +51,20 @@ jobs:
         with:
           workspaces: rust
           save-if: false
-      - name: Build and run offline B1/B3 Rust-vs-Python benchmark smoke (I-19)
+      - name: Build and run offline I-19 parity, benchmark floors & I-13 JUnit zero-skip
         working-directory: rust
         run: |
           set -euo pipefail
           cargo fetch --locked
           cargo build --release --frozen --example bench_smoke
+          cargo build --release --frozen -p kairem-gateway --example oracle_harness
           python3 ../benchmarks/rust-vs-python/smoke.py --samples 2000
+          python3 ../ml/oracle/verify_parity.py \
+            --rust-bin target/release/examples/oracle_harness \
+            --with-bench \
+            --samples 400 \
+            --junit "$RUNNER_TEMP/nightly-oracle-junit.xml"
+          python3 ../scripts/ci/check_no_skips.py --junit "$RUNNER_TEMP/nightly-oracle-junit.xml"
       # Sprint S6 plug-in: Scheduled 62-provider live health and protocol conformance probe.
 
   rust-mutation:
@@ -63,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [kairem-ir, kairem-sse, kairem-security, kairem-profiles, kairem-registry, kairem-router]
+        crate: [kairem-ir, kairem-sse, kairem-security, kairem-profiles, kairem-registry, kairem-router, kairem-storage]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
