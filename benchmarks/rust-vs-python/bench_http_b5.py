@@ -2,7 +2,7 @@
 """B5 Concurrent HTTP/1.1 SSE Proxy Benchmark (ADR-012, I-19).
 
 Benchmarks the Rust `kairem-gateway` concurrent HTTP SSE proxy (`oracle_harness serve-b5`)
-against the Tier-2 High-Performance Python Oracle (`FastAPI + uvloop + orjson + pooled httpx`)
+against the Tier-2 High-Performance Python Oracle (`FastAPI + uvloop + pydantic_core + pooled httpx`)
 across concurrency levels (default `c = 1, 8, 32`) against a fast, offline loopback mock
 Anthropic SSE upstream server (zero external network calls, I-12; zero skips, I-13).
 
@@ -811,7 +811,7 @@ def run_b5_benchmark(
         rs_cmd = [str(rust_bin), "serve-b5", str(rs_port), upstream_url]
 
         py_results, py_rss = _benchmark_target(
-            "python-fastapi-uvloop-orjson",
+            "python-fastapi-uvloop-pydantic-core",
             py_cmd,
             py_env,
             py_port,
@@ -1091,7 +1091,7 @@ def run_self_tests() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="B5 concurrent HTTP/1.1 SSE proxy benchmark (Rust vs FastAPI+uvloop+orjson)."
+        description="B5 concurrent HTTP/1.1 SSE proxy benchmark (Rust vs FastAPI+uvloop+pydantic_core)."
     )
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--mock-upstream", type=int, default=None, help=argparse.SUPPRESS)

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Tier-2 High-Performance Python HTTP SSE Proxy Oracle (ADR-012, I-19).
 
-Idiomatic async FastAPI + uvloop + orjson + pooled httpx.AsyncClient proxy used
-by `benchmarks/rust-vs-python/bench_http_b5.py` (B5) to benchmark the Rust
-`kairem-gateway` HTTP/1.1 SSE proxy (`oracle_harness serve-b5`) against a
-realistic production-tuned Python web stack.
+Idiomatic async FastAPI + uvloop + pydantic_core (Rust-compiled JSON) + pooled
+httpx.AsyncClient proxy used by `benchmarks/rust-vs-python/bench_http_b5.py` (B5)
+to benchmark the Rust `kairem-gateway` HTTP/1.1 SSE proxy (`oracle_harness serve-b5`)
+against a realistic production-tuned Python web stack with zero known CVEs.
 
 Endpoints:
 - `GET /healthz` -> `200 OK` `{"status":"ok"}`
 - `POST /v1/chat/completions` -> translates OpenAI JSON request to Anthropic
   JSON request, streams upstream Anthropic SSE from `KAIREM_B5_UPSTREAM_URL`
-  through an orjson-accelerated `Anthropic -> OpenAI` SSE translator matching
+  through a `pydantic_core`-accelerated `Anthropic -> OpenAI` SSE translator matching
   `ml/oracle/ir_oracle.py` and `ml/oracle/stream_oracle.py` semantics 100%.
 """
 
@@ -24,9 +24,9 @@ import sys
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import ORJSONResponse, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 import httpx
-import orjson
+import pydantic_core
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -62,11 +62,20 @@ def _extract_oai_text(content: Any) -> str | None:
     return "\n".join(parts)
 
 
-def translate_openai_to_anthropic_orjson(req_bytes: bytes) -> bytes:
-    """Fast orjson OpenAI -> Anthropic request translator matching `ml/oracle/ir_oracle.py`."""
+class FastJsonResponse(Response):
+    """Zero-CVE Rust-compiled JSON response using FastAPI's `pydantic_core.to_json`."""
+
+    media_type = "application/json"
+
+    def render(self, content: Any) -> bytes:
+        return pydantic_core.to_json(content)
+
+
+def translate_openai_to_anthropic_fast_json(req_bytes: bytes) -> bytes:
+    """Fast pydantic_core OpenAI -> Anthropic request translator matching `ml/oracle/ir_oracle.py`."""
     try:
-        wire = orjson.loads(req_bytes)
-    except orjson.JSONDecodeError as exc:
+        wire = pydantic_core.from_json(req_bytes)
+    except ValueError as exc:
         raise OracleCodecError("invalid_json", str(exc)) from exc
     if not isinstance(wire, dict):
         raise OracleCodecError("invalid_json", "root must be object")
@@ -148,8 +157,8 @@ def translate_openai_to_anthropic_orjson(req_bytes: bytes) -> bytes:
             if not isinstance(args_raw, str):
                 raise OracleCodecError("invalid_json", "tool_call arguments must be string")
             try:
-                args_obj = orjson.loads(args_raw)
-            except orjson.JSONDecodeError as exc:
+                args_obj = pydantic_core.from_json(args_raw)
+            except ValueError as exc:
                 raise OracleCodecError("invalid_json", str(exc)) from exc
             blocks.append(
                 {
@@ -193,11 +202,11 @@ def translate_openai_to_anthropic_orjson(req_bytes: bytes) -> bytes:
         out["temperature"] = float(wire["temperature"])
     if wire.get("stream"):
         out["stream"] = True
-    return orjson.dumps(out)
+    return pydantic_core.to_json(out)
 
 
 def _sse_data_frame(payload: dict[str, Any]) -> bytes:
-    return b"data: " + orjson.dumps(payload) + b"\n\n"
+    return b"data: " + pydantic_core.to_json(payload) + b"\n\n"
 
 
 def _anth_usage_from_dict(u: dict[str, Any]) -> Usage:
@@ -221,7 +230,7 @@ def _oai_usage_dict(usage: Usage) -> dict[str, Any]:
 
 
 class FastAnthropicToOpenAiStream:
-    """orjson-accelerated Anthropic -> OpenAI SSE translator matching `ml/oracle/stream_oracle.py`."""
+    """pydantic_core-accelerated Anthropic -> OpenAI SSE translator matching `ml/oracle/stream_oracle.py`."""
 
     __slots__ = ("decoder", "usage", "observed_frames", "saw_done", "sealed")
 
@@ -259,8 +268,8 @@ class FastAnthropicToOpenAiStream:
         if not trimmed:
             return
         try:
-            ev = orjson.loads(trimmed)
-        except orjson.JSONDecodeError as exc:
+            ev = pydantic_core.from_json(trimmed)
+        except ValueError as exc:
             raise OracleCodecError("invalid_json", str(exc)) from exc
         if not isinstance(ev, dict):
             raise OracleCodecError("invalid_json", "expected JSON object")
@@ -507,7 +516,7 @@ async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         await client.aclose()
 
 
-app = FastAPI(lifespan=lifespan, default_response_class=ORJSONResponse)
+app = FastAPI(lifespan=lifespan, default_response_class=FastJsonResponse)
 
 
 @app.get("/healthz")
@@ -519,7 +528,7 @@ async def healthz() -> dict[str, str]:
 async def chat_completions(request: Request) -> StreamingResponse:
     raw_body = await request.body()
     try:
-        anth_payload = translate_openai_to_anthropic_orjson(raw_body)
+        anth_payload = translate_openai_to_anthropic_fast_json(raw_body)
     except OracleCodecError as exc:
         raise HTTPException(status_code=400, detail={"error": exc.error_kind}) from exc
 
