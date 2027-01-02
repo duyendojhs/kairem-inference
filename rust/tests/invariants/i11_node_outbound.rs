@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 use http::Request;
 use kairem_gateway::abort::abort_channel;
 use kairem_gateway::pipeline::codec_for;
-use kairem_gateway::tunnel::{NodeTunnelHub, TunnelHubError, build_mtls_server_config};
+use kairem_gateway::tunnel::{
+    NodeTunnelHub, NodeTunnelHubConfig, TunnelHubError, build_mtls_server_config,
+};
 use kairem_ir::tunnel::{LocalBackendKind, LocalModelSpec};
 use kairem_ir::{Dialect, FinishReason, ProtocolCodec, StreamEvent};
 use kairem_node::config::{
@@ -1613,12 +1615,16 @@ async fn idle_node_survives_via_hub_heartbeat_and_active_credential_expiry_evict
 
     let virtual_clock = Arc::new(AtomicU64::new(BASE_NOW_MS));
     let clock_ref = Arc::clone(&virtual_clock);
-    let hub = NodeTunnelHub::new(
+    let hub = NodeTunnelHub::with_config(
         Arc::new(RwLock::new(node_auth)),
         PrefixAffinityKey::new([0x77; 32]),
+        NodeTunnelHubConfig {
+            heartbeat_interval_ms: 40,
+            idle_timeout_ms: Some(160),
+            expiry_check_cap_ms: Some(25),
+            ..NodeTunnelHubConfig::default()
+        },
     )
-    .with_heartbeat_interval_ms(40)
-    .with_idle_timeout_ms(160)
     .with_clock(Arc::new(move || clock_ref.load(Ordering::SeqCst)));
 
     let vllm_sse = b"data: {\"id\":\"chatcmpl-hb\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"alive-after-idle\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n".to_vec();

@@ -40,7 +40,6 @@ use crate::pipeline::{GatewayRoute, ProtocolError, StreamTranslator, translate_r
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_STREAM_TOTAL_TIMEOUT_MS: u64 = 240_000;
-const EXPIRY_CHECK_CAP_MS: u64 = 50;
 const OUTBOUND_DATA_QUEUE_CAPACITY: usize = 64;
 const PRIORITY_CONTROL_QUEUE_CAPACITY: usize = 256;
 const INBOUND_STREAM_QUEUE_CAPACITY: usize = 256;
@@ -423,16 +422,46 @@ impl fmt::Debug for NodeStreamHandle {
     }
 }
 
+/// Configuration parameters for [`NodeTunnelHub`] session lifecycle and streaming timeouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeTunnelHubConfig {
+    /// Advertised heartbeat interval in milliseconds (clamped to `>= 1`).
+    pub heartbeat_interval_ms: u64,
+    /// Inbound idle liveness timeout in milliseconds.
+    ///
+    /// When `None`, defaults to `heartbeat_interval_ms.saturating_mul(3).max(1)`.
+    pub idle_timeout_ms: Option<u64>,
+    /// Per-stream chunk idle timeout in milliseconds (clamped to `>= 1`).
+    pub stream_idle_timeout_ms: u64,
+    /// Total wall-clock timeout per stream in milliseconds (clamped to `>= 1`).
+    pub stream_total_timeout_ms: u64,
+    /// Optional upper bound on the active-session expiry-check sleep in milliseconds.
+    ///
+    /// Defaults to `None` so idle sessions wake only at `heartbeat_interval_ms` or credential
+    /// `expires_at_ms`. Set `Some(cap_ms)` in mock-clock tests where virtual time jumps ahead
+    /// without real wall-clock time passing.
+    pub expiry_check_cap_ms: Option<u64>,
+}
+
+impl Default for NodeTunnelHubConfig {
+    fn default() -> Self {
+        Self {
+            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            idle_timeout_ms: None,
+            stream_idle_timeout_ms: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+            stream_total_timeout_ms: DEFAULT_STREAM_TOTAL_TIMEOUT_MS,
+            expiry_check_cap_ms: None,
+        }
+    }
+}
+
 /// Multi-tenant mTLS WebSocket reverse-tunnel hub for local `kairem-node` inference workers.
 #[derive(Clone)]
 pub struct NodeTunnelHub {
     auth: Arc<RwLock<NodeAuthenticator>>,
     sessions: Arc<RwLock<HashMap<Uuid, Arc<NodeSession>>>>,
     affinity_key: PrefixAffinityKey,
-    heartbeat_interval_ms: u64,
-    idle_timeout_ms: Option<u64>,
-    stream_idle_timeout_ms: u64,
-    stream_total_timeout_ms: u64,
+    config: NodeTunnelHubConfig,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     next_generation: Arc<AtomicU64>,
     next_request_id: Arc<AtomicU64>,
@@ -443,27 +472,48 @@ impl fmt::Debug for NodeTunnelHub {
         let active_sessions = self.sessions.read().map(|g| g.len()).unwrap_or(0);
         f.debug_struct("NodeTunnelHub")
             .field("active_sessions", &active_sessions)
-            .field("heartbeat_interval_ms", &self.heartbeat_interval_ms)
+            .field("heartbeat_interval_ms", &self.config.heartbeat_interval_ms)
             .field("idle_timeout_ms", &self.effective_idle_timeout_ms())
-            .field("stream_idle_timeout_ms", &self.stream_idle_timeout_ms)
-            .field("stream_total_timeout_ms", &self.stream_total_timeout_ms)
+            .field(
+                "stream_idle_timeout_ms",
+                &self.config.stream_idle_timeout_ms,
+            )
+            .field(
+                "stream_total_timeout_ms",
+                &self.config.stream_total_timeout_ms,
+            )
+            .field("expiry_check_cap_ms", &self.config.expiry_check_cap_ms)
             .field("affinity_key", &self.affinity_key)
             .finish()
     }
 }
 
 impl NodeTunnelHub {
-    /// Creates a new tunnel hub backed by `auth` and tenant-isolated `affinity_key`.
+    /// Creates a new tunnel hub backed by `auth` and tenant-isolated `affinity_key`
+    /// using [`NodeTunnelHubConfig::default`].
     #[must_use]
     pub fn new(auth: Arc<RwLock<NodeAuthenticator>>, affinity_key: PrefixAffinityKey) -> Self {
+        Self::with_config(auth, affinity_key, NodeTunnelHubConfig::default())
+    }
+
+    /// Creates a new tunnel hub backed by `auth`, tenant-isolated `affinity_key`, and `config`.
+    #[must_use]
+    pub fn with_config(
+        auth: Arc<RwLock<NodeAuthenticator>>,
+        affinity_key: PrefixAffinityKey,
+        config: NodeTunnelHubConfig,
+    ) -> Self {
         Self {
             auth,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             affinity_key,
-            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
-            idle_timeout_ms: None,
-            stream_idle_timeout_ms: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
-            stream_total_timeout_ms: DEFAULT_STREAM_TOTAL_TIMEOUT_MS,
+            config: NodeTunnelHubConfig {
+                heartbeat_interval_ms: config.heartbeat_interval_ms.max(1),
+                idle_timeout_ms: config.idle_timeout_ms.map(|ms| ms.max(1)),
+                stream_idle_timeout_ms: config.stream_idle_timeout_ms.max(1),
+                stream_total_timeout_ms: config.stream_total_timeout_ms.max(1),
+                expiry_check_cap_ms: config.expiry_check_cap_ms.map(|ms| ms.max(1)),
+            },
             clock: Arc::new(default_clock_ms),
             next_generation: Arc::new(AtomicU64::new(0)),
             next_request_id: Arc::new(AtomicU64::new(0)),
@@ -481,7 +531,7 @@ impl NodeTunnelHub {
     /// Overrides the advertised heartbeat interval in milliseconds (clamped to `>= 1`).
     #[must_use]
     pub fn with_heartbeat_interval_ms(mut self, interval_ms: u64) -> Self {
-        self.heartbeat_interval_ms = interval_ms.max(1);
+        self.config.heartbeat_interval_ms = interval_ms.max(1);
         self
     }
 
@@ -490,27 +540,35 @@ impl NodeTunnelHub {
     /// When unset, defaults to `heartbeat_interval_ms.saturating_mul(3).max(1)`.
     #[must_use]
     pub fn with_idle_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.idle_timeout_ms = Some(timeout_ms.max(1));
+        self.config.idle_timeout_ms = Some(timeout_ms.max(1));
         self
     }
 
     /// Overrides the per-stream chunk idle timeout in milliseconds (clamped to `>= 1`).
     #[must_use]
     pub fn with_stream_idle_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.stream_idle_timeout_ms = timeout_ms.max(1);
+        self.config.stream_idle_timeout_ms = timeout_ms.max(1);
         self
     }
 
     /// Overrides the total wall-clock timeout per stream in milliseconds (clamped to `>= 1`).
     #[must_use]
     pub fn with_stream_total_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.stream_total_timeout_ms = timeout_ms.max(1);
+        self.config.stream_total_timeout_ms = timeout_ms.max(1);
+        self
+    }
+
+    /// Overrides the optional upper bound on active-session expiry-check sleep in milliseconds.
+    #[must_use]
+    pub fn with_expiry_check_cap_ms(mut self, cap_ms: Option<u64>) -> Self {
+        self.config.expiry_check_cap_ms = cap_ms.map(|ms| ms.max(1));
         self
     }
 
     fn effective_idle_timeout_ms(&self) -> u64 {
-        self.idle_timeout_ms
-            .unwrap_or_else(|| self.heartbeat_interval_ms.saturating_mul(3))
+        self.config
+            .idle_timeout_ms
+            .unwrap_or_else(|| self.config.heartbeat_interval_ms.saturating_mul(3))
             .max(1)
     }
 
@@ -648,8 +706,9 @@ impl NodeTunnelHub {
         }
 
         let sessions_ref = Arc::clone(&self.sessions);
-        let heartbeat_interval_ms = self.heartbeat_interval_ms;
+        let heartbeat_interval_ms = self.config.heartbeat_interval_ms;
         let idle_timeout_ms = self.effective_idle_timeout_ms();
+        let expiry_check_cap_ms = self.config.expiry_check_cap_ms;
         let clock_ref = Arc::clone(&self.clock);
         tokio::spawn(run_session_pump(
             ws_stream,
@@ -660,6 +719,7 @@ impl NodeTunnelHub {
             shutdown_rx,
             heartbeat_interval_ms,
             idle_timeout_ms,
+            expiry_check_cap_ms,
             clock_ref,
         ));
 
@@ -816,8 +876,8 @@ impl NodeTunnelHub {
         let bridge_guard = Arc::clone(&cancel_guard);
         let mut caller_abort = abort_signal;
         let response_route = GatewayRoute::direct(target_dialect, ingress_dialect);
-        let stream_idle_timeout = Duration::from_millis(self.stream_idle_timeout_ms);
-        let stream_total_timeout = Duration::from_millis(self.stream_total_timeout_ms);
+        let stream_idle_timeout = Duration::from_millis(self.config.stream_idle_timeout_ms);
+        let stream_total_timeout = Duration::from_millis(self.config.stream_total_timeout_ms);
         tokio::spawn(async move {
             let mut translator = StreamTranslator::new(response_route);
             let now = tokio::time::Instant::now();
@@ -1074,6 +1134,18 @@ impl NodeTunnelHub {
     }
 }
 
+pub(crate) fn compute_expiry_check_wait_ms(
+    remaining_ms: u64,
+    heartbeat_interval_ms: u64,
+    cap_ms: Option<u64>,
+) -> u64 {
+    let wait_ms = remaining_ms.min(heartbeat_interval_ms.max(1)).max(1);
+    match cap_ms {
+        Some(cap) => wait_ms.min(cap.max(1)),
+        None => wait_ms,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session_pump<S>(
     ws_stream: tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<S>>,
@@ -1084,6 +1156,7 @@ async fn run_session_pump<S>(
     shutdown_rx: watch::Receiver<ShutdownSignal>,
     heartbeat_interval_ms: u64,
     idle_timeout_ms: u64,
+    expiry_check_cap_ms: Option<u64>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1107,9 +1180,11 @@ async fn run_session_pump<S>(
                 break;
             }
             let remaining_ms = reader_session.expires_at_ms.saturating_sub(now_ms);
-            let expiry_check_ms = remaining_ms
-                .min(heartbeat_interval_ms.max(1))
-                .clamp(1, EXPIRY_CHECK_CAP_MS);
+            let expiry_check_ms = compute_expiry_check_wait_ms(
+                remaining_ms,
+                heartbeat_interval_ms,
+                expiry_check_cap_ms,
+            );
             let inactivity_sleep = tokio::time::sleep_until(inactivity_deadline);
             let expiry_sleep = tokio::time::sleep(Duration::from_millis(expiry_check_ms));
             tokio::pin!(inactivity_sleep);
@@ -1458,4 +1533,36 @@ fn default_clock_ms() -> u64 {
         return 0;
     };
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_expiry_check_wait_ms_respects_production_and_optional_cap() {
+        assert_eq!(
+            compute_expiry_check_wait_ms(3_600_000, 15_000, None),
+            15_000
+        );
+        assert_eq!(compute_expiry_check_wait_ms(120, 15_000, None), 120);
+        assert_eq!(compute_expiry_check_wait_ms(0, 15_000, None), 1);
+        assert_eq!(
+            compute_expiry_check_wait_ms(3_600_000, 15_000, Some(25)),
+            25
+        );
+        assert_eq!(compute_expiry_check_wait_ms(10, 15_000, Some(25)), 10);
+        assert_eq!(compute_expiry_check_wait_ms(3_600_000, 15_000, Some(0)), 1);
+        assert_eq!(compute_expiry_check_wait_ms(500, 0, None), 1);
+    }
+
+    #[test]
+    fn node_tunnel_hub_config_default_disables_expiry_check_cap() {
+        let cfg = NodeTunnelHubConfig::default();
+        assert_eq!(cfg.expiry_check_cap_ms, None);
+        assert_eq!(cfg.heartbeat_interval_ms, DEFAULT_HEARTBEAT_INTERVAL_MS);
+        assert_eq!(cfg.idle_timeout_ms, None);
+        assert_eq!(cfg.stream_idle_timeout_ms, DEFAULT_STREAM_IDLE_TIMEOUT_MS);
+        assert_eq!(cfg.stream_total_timeout_ms, DEFAULT_STREAM_TOTAL_TIMEOUT_MS);
+    }
 }

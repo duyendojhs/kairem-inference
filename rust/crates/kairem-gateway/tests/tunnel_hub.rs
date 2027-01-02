@@ -12,7 +12,9 @@ use futures_util::{SinkExt, StreamExt};
 use http::Request;
 use kairem_gateway::abort::abort_channel;
 use kairem_gateway::pipeline::codec_for;
-use kairem_gateway::tunnel::{NodeTunnelHub, TunnelHubError, build_mtls_server_config};
+use kairem_gateway::tunnel::{
+    NodeTunnelHub, NodeTunnelHubConfig, TunnelHubError, build_mtls_server_config,
+};
 use kairem_ir::tunnel::{LocalBackendKind, LocalModelSpec, MAX_TUNNEL_FRAME_BYTES, TunnelFrame};
 use kairem_ir::{Dialect, FinishReason, ProtocolCodec, StreamEvent};
 use kairem_router::PrefixAffinityKey;
@@ -1748,9 +1750,13 @@ async fn active_session_credential_expiry_emits_revoke_closes_session_and_reject
         expires_at_ms,
         Vec::new(),
     );
-    let hub = NodeTunnelHub::new(
+    let hub = NodeTunnelHub::with_config(
         Arc::new(RwLock::new(auth)),
         PrefixAffinityKey::new([0xC3; 32]),
+        NodeTunnelHubConfig {
+            expiry_check_cap_ms: Some(25),
+            ..NodeTunnelHubConfig::default()
+        },
     )
     .with_clock(Arc::new(move || clock_reader.load(Ordering::SeqCst)));
 
